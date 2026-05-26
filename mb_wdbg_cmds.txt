@@ -1,0 +1,7 @@
+break *0x4e7f2c
+cont
+print $ebx
+print *(int*)$ebx
+print *(int*)($ebx+4)
+print *(int*)($ebx+8)
+quit

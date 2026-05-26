@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""
+Moon Breakers UberNet stub v6.
+Changes over v5:
+  - Full diagnostic logging: all headers, complete bodies, responses sent,
+    thread IDs, millisecond timestamps, sequence numbers.
+  - Logs to stdout AND ./ubernet_stub.log (always, no flag needed).
+  - WebSocket frames fully decoded (opcode, mask, payload text).
+  - Unhandled routes log full detail before responding.
+"""
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+import json, time, hashlib, base64, threading, socket as _socket, sys, os, struct
+
+# ── Logging ────────────────────────────────────────────────────────────────────
+
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ubernet_stub.log")
+_log_lock = threading.Lock()
+_req_counter = 0
+
+# Set to N seconds to pause UserInfo response (attach winedbg during the hold).
+# Set to 0 for normal operation.
+DEBUG_HOLD = 0
+
+def _log(msg: str):
+    line = msg + "\n"
+    with _log_lock:
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except Exception:
+            pass  # stdout pipe may be closed — keep going to file
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+
+def _ts() -> str:
+    return time.strftime("%H:%M:%S") + f".{int(time.time()*1000)%1000:03d}"
+
+def _tid() -> str:
+    return f"T{threading.current_thread().ident & 0xFFFF:04x}"
+
+# ── WebSocket server ────────────────────────────────────────────────────────────
+
+def _decode_ws_frame(data: bytes):
+    """Return (opcode, payload_bytes) or None on incomplete frame."""
+    if len(data) < 2:
+        return None
+    b0, b1 = data[0], data[1]
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    plen = b1 & 0x7F
+    offset = 2
+    if plen == 126:
+        if len(data) < 4: return None
+        plen = struct.unpack_from(">H", data, 2)[0]; offset = 4
+    elif plen == 127:
+        if len(data) < 10: return None
+        plen = struct.unpack_from(">Q", data, 2)[0]; offset = 10
+    if masked:
+        if len(data) < offset + 4 + plen: return None
+        mask = data[offset:offset+4]; offset += 4
+        payload = bytes(data[offset+i] ^ mask[i%4] for i in range(plen))
+    else:
+        if len(data) < offset + plen: return None
+        payload = data[offset:offset+plen]
+    return opcode, payload
+
+_OPCODES = {0:"continuation", 1:"text", 2:"binary", 8:"close", 9:"ping", 10:"pong"}
+
+def _ws_server():
+    s = _socket.socket()
+    s.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", 9091))
+    s.listen(5)
+    _log(f"[WS] Listening on :9091")
+    while True:
+        conn, addr = s.accept()
+        _log(f"[WS] Connection from {addr}")
+        try:
+            raw = conn.recv(4096).decode("utf-8", errors="replace")
+            hdrs = {l.split(": ")[0]: l.split(": ")[1].strip()
+                    for l in raw.split("\r\n")[1:] if ": " in l}
+            key = hdrs.get("Sec-WebSocket-Key", "")
+            if key:
+                accept = base64.b64encode(
+                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                ).decode()
+                conn.send(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+                )
+                _log(f"[WS] Handshake OK — headers: {hdrs}")
+                buf = b""
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    result = _decode_ws_frame(buf)
+                    if result:
+                        opcode, payload = result
+                        name = _OPCODES.get(opcode, str(opcode))
+                        try:
+                            text = payload.decode("utf-8")
+                        except Exception:
+                            text = payload.hex()
+                        _log(f"[WS] Frame op={name} len={len(payload)}: {text[:200]}")
+                        buf = b""
+        except Exception as e:
+            _log(f"[WS] Error: {e}")
+        finally:
+            conn.close()
+            _log(f"[WS] Connection closed {addr}")
+
+threading.Thread(target=_ws_server, daemon=True).start()
+
+# ── HTTP server ─────────────────────────────────────────────────────────────────
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+def _hex_dump(b: bytes, prefix: str = "    ") -> str:
+    """Hex+ASCII dump (16 bytes per line)."""
+    lines = []
+    for i in range(0, len(b), 16):
+        chunk = b[i:i+16]
+        hex_part = " ".join(f"{c:02x}" for c in chunk).ljust(48)
+        ascii_part = "".join(chr(c) if 32 <= c < 127 else "." for c in chunk)
+        lines.append(f"{prefix}{i:04x}  {hex_part}  {ascii_part}")
+    return "\n".join(lines)
+
+class UberNetStub(BaseHTTPRequestHandler):
+    # HTTP/1.1 — keep-alive; curl reuses one connection (game opened all reqs on one).
+    protocol_version = "HTTP/1.1"
+
+    def read_body(self) -> bytes:
+        n = int(self.headers.get("Content-Length", 0))
+        return self.rfile.read(n) if n else b""
+
+    def _log_request(self, body: bytes = b"") -> int:
+        global _req_counter
+        with _log_lock:
+            _req_counter += 1
+            seq = _req_counter
+        lines = [
+            f"\n{'─'*70}",
+            f"[{_ts()}] [{_tid()}] REQ #{seq:04d}  {self.command} {self.path}",
+            f"{'─'*70}",
+        ]
+        for k, v in self.headers.items():
+            lines.append(f"  {k}: {v}")
+        if body:
+            body_str = body.decode("utf-8", errors="replace")
+            # Try pretty-printing JSON
+            try:
+                parsed = json.loads(body_str)
+                body_str = json.dumps(parsed, indent=2)
+            except Exception:
+                pass
+            lines.append(f"  ── body ({len(body)}b) ──")
+            for line in body_str.splitlines():
+                lines.append(f"    {line}")
+        _log("\n".join(lines))
+        return seq
+
+    def _log_response(self, seq: int, code: int, data):
+        body_str = json.dumps(data, indent=2)
+        lines = [
+            f"  ── response #{seq:04d}  HTTP {code} ──",
+        ]
+        for line in body_str.splitlines():
+            lines.append(f"    {line}")
+        lines.append(f"{'─'*70}")
+        _log("\n".join(lines))
+
+    def send_json(self, code: int, data, seq: int = 0):
+        self._log_response(seq, code, data)
+        body = json.dumps(data, separators=(",", ":")).encode()
+        # Hex dump exact bytes (incl. any hidden BOM, whitespace, etc.)
+        _log(f"  ── response #{seq:04d} bytes ({len(body)}b) ──\n{_hex_dump(body)}")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ── POST ───────────────────────────────────────────────────────────────────
+
+    def do_POST(self):
+        body = self.read_body()
+        seq = self._log_request(body)
+
+        if "Authenticate" in self.path:
+            self.send_json(200, {
+                "Registered":    True,
+                "SessionTicket": "stubtoken123",
+                "TicketIsValid": True,
+                "UberId":        "1",
+                "UserInfo": {
+                    "UberName":        "Player1",
+                    "DisplayName":     "Player1",
+                    "UberId":          "1",
+                    "VirtualCurrency": None,
+                    "TicketIsValid":   True,
+                    "UserTitleData":   {},
+                },
+                "Data":          {},
+                "Provider":      "Steam",
+                "Canceled":      False,
+            }, seq)
+            return
+
+        if "GetGameServerRegions" in self.path:
+            self.send_json(200, {
+                "result": "Success",
+                "Regions": [{
+                    "Name": "local", "Available": True,
+                    "PingUrl": "http://127.0.0.1:8080/ping",
+                    "GameCount": 1, "GamePlayersCount": 1,
+                }],
+            }, seq)
+            return
+
+        if "Matchmake" in self.path:
+            self.send_json(200, {
+                "Ticket":         "gameticket123",
+                "ServerHostname": "127.0.0.1",
+                "ServerPort":     9090,
+                "WebSocketPort":  9091,
+            }, seq)
+            return
+
+        if "poll" in self.path:
+            self.send_json(200, {"result": "Success", "notifications": []}, seq)
+            return
+
+        if "login" in self.path:
+            self.send_json(200, {
+                "Registered":    True,
+                "SessionTicket": "stubtoken123",
+                "uber_id":       "1",
+                "uber_name":     "Player1",
+                "DisplayName":   "Player1",
+                "game":          "roids",
+                "Canceled":      False,
+            }, seq)
+            return
+
+        if "register" in self.path:
+            self.send_json(200, {"result": "Success"}, seq)
+            return
+
+        _log(f"  [UNHANDLED POST #{seq:04d}] {self.path}")
+        self.send_json(200, {"result": "Success", "notifications": []}, seq)
+
+    # ── GET ────────────────────────────────────────────────────────────────────
+
+    def do_GET(self):
+        body = self.read_body()
+        seq = self._log_request(body)
+
+        if "GetGameServerRegions" in self.path:
+            self.send_json(200, {
+                "result": "Success",
+                "Regions": [{
+                    "Name": "local", "Available": True,
+                    "PingUrl": "http://127.0.0.1:8080/ping",
+                    "GameCount": 1, "GamePlayersCount": 1,
+                }],
+            }, seq)
+            return
+
+        if "login" in self.path:
+            html = b"<html><body><h2>Auth complete. You can close this tab.</h2></body></html>"
+            self._log_response(seq, 200, {"html": "(login page)"})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if "UserInfo" in self.path:
+            if DEBUG_HOLD:
+                _log(f"  [DEBUG_HOLD] UserInfo paused {DEBUG_HOLD}s — attach winedbg now!")
+                _log(f"    winedbg --gdb")
+                _log(f"    (gdb) break *0x4f296c")
+                _log(f"    (gdb) continue")
+                time.sleep(DEBUG_HOLD)
+                _log(f"  [DEBUG_HOLD] Releasing UserInfo response")
+            _user = {
+                "UberName":        "Player1",
+                "DisplayName":     "Player1",
+                "UberId":          "1",
+                "VirtualCurrency": None,
+                "TicketIsValid":   True,
+                "UserTitleData":   {},
+            }
+            self.send_json(200, {
+                "result": "Success",
+                **_user,
+            }, seq)
+            return
+
+        if "PurchasableItems" in self.path:
+            if DEBUG_HOLD:
+                _log(f"  [DEBUG_HOLD] PurchasableItems paused {DEBUG_HOLD}s")
+                time.sleep(DEBUG_HOLD)
+                _log(f"  [DEBUG_HOLD] Releasing PurchasableItems")
+            self.send_json(200, {"result": "Success", "Catalog": []}, seq)
+            return
+
+        if "UserInventory" in self.path:
+            if DEBUG_HOLD:
+                _log(f"  [DEBUG_HOLD] UserInventory paused {DEBUG_HOLD}s")
+                time.sleep(DEBUG_HOLD)
+                _log(f"  [DEBUG_HOLD] Releasing UserInventory")
+            self.send_json(200, {"result": "Success", "Inventory": [], "Catalog": []}, seq)
+            return
+
+        if "Profile" in self.path and "Update" not in self.path:
+            if DEBUG_HOLD:
+                _log(f"  [DEBUG_HOLD] Profile paused {DEBUG_HOLD}s")
+                time.sleep(DEBUG_HOLD)
+                _log(f"  [DEBUG_HOLD] Releasing Profile")
+            self.send_json(200, {
+                "result":            "Success",
+                "ProfileItems":      [],
+                "CustomizationData": [],
+                "KeyBindings":       [],
+            }, seq)
+            return
+
+        if "GetTitleData" in self.path:
+            self.send_json(200, {"result": "Success", "Data": {}}, seq)
+            return
+
+        _log(f"  [UNHANDLED GET #{seq:04d}] {self.path}")
+        self.send_json(200, {"result": "Success"}, seq)
+
+    def log_message(self, *a):
+        pass  # suppress default access log — our _log_request covers it
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    # Truncate log file on fresh start
+    with open(LOG_FILE, "w") as f:
+        f.write(f"# ubernet_stub v6 started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    _log(f"UberNet stub v6  —  HTTP :8080  WS :9091")
+    _log(f"Logging to: {LOG_FILE}")
+    _log(f"Launch game: mb.exe http://localhost:8080\n")
+    s = ThreadingHTTPServer(("0.0.0.0", 8080), UberNetStub)
+    try:
+        s.serve_forever()
+    except KeyboardInterrupt:
+        _log("\n[stub] Shutting down.")

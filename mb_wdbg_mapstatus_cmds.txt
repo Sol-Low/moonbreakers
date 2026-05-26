@@ -1,0 +1,11 @@
+break *0x4f8650
+cont
+print $ecx
+print *(int*)($ecx+0x18)
+cont
+print $ecx
+print *(int*)($ecx+0x18)
+cont
+print $ecx
+print *(int*)($ecx+0x18)
+quit
