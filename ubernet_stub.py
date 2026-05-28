@@ -133,6 +133,53 @@ def _hex_dump(b: bytes, prefix: str = "    ") -> str:
         lines.append(f"{prefix}{i:04x}  {hex_part}  {ascii_part}")
     return "\n".join(lines)
 
+# ── Static inventory / catalog ─────────────────────────────────────────────────
+
+# Derived from media/roids/specs/ships/*.json config.ID + name fields.
+# Online catalog uses IDs without faction suffix; ClassName = ship model.
+_SHIPS = [
+    ("LT_FTR_1",  "mamba",      "F-3 Mamba"),
+    ("LT_FTR_2",  "sidewinder", "F-3X Sidewinder"),
+    ("LT_FTR_3",  "cobra",      "M3 Cobra"),
+    ("LT_FTR_4",  "krait",      "M10 Krait"),
+    ("LT_FTR_5",  "viper",      "V-66 Viper"),
+    ("MED_FTR_1", "nighthawk",  "FM-25 Nighthawk"),
+    ("MED_FTR_2", "kingfisher", "G5 Kingfisher"),
+    ("MED_FTR_3", "merlin",     "X99 Merlin"),
+    ("HVY_FTR_1", "stingray",   "FH-90 Stingray"),
+    ("HVY_FTR_2", "hammerhead", "FH-100 Hammerhead"),
+    ("HVY_FTR_3", "piranha",    "FH-200 Piranha"),
+    ("HVY_FTR_4", "barracuda",  "A80 Barracuda"),
+    ("HVY_FTR_5", "swordfish",  "FH-250 Swordfish"),
+    ("BMR_1",     "rhino",      "B-7 Rhino"),
+    ("BMR_2",     "timberwolf", "B-10T Timberwolf"),
+    ("BMR_3",     "grizzly",    "B-10G Grizzly"),
+    ("BMR_4",     "bison",      "H4B Bison"),
+    ("BMR_5",     "panther",    "B-10X Panther"),
+]
+_SHIP_IDS = [s[0] for s in _SHIPS]
+
+_INVENTORY = [
+    {"ObjectName": sid, "ItemUnitId": f"unit-{i+1:03d}", "Annotation": ""}
+    for i, (sid, _, _) in enumerate(_SHIPS)
+]
+
+_CATALOG = [
+    {
+        "ObjectName": sid,
+        "DisplayName": dname,
+        "ClassName": cls,
+        "Description": "",
+        "VCAmount": None,
+        "IsFree": True,
+        "CatalogVersion": "2",
+    }
+    for sid, cls, dname in _SHIPS
+]
+
+_VIRTUAL_CURRENCY = {"UN": 999999}
+
+
 class UberNetStub(BaseHTTPRequestHandler):
     # HTTP/1.1 — keep-alive; curl reuses one connection (game opened all reqs on one).
     protocol_version = "HTTP/1.1"
@@ -204,7 +251,7 @@ class UberNetStub(BaseHTTPRequestHandler):
                     "UberName":        "Player1",
                     "DisplayName":     "Player1",
                     "UberId":          "1",
-                    "VirtualCurrency": None,
+                    "VirtualCurrency": _VIRTUAL_CURRENCY,
                     "TicketIsValid":   True,
                     "UserTitleData":   {},
                 },
@@ -254,6 +301,20 @@ class UberNetStub(BaseHTTPRequestHandler):
             self.send_json(200, {"result": "Success"}, seq)
             return
 
+        if "Profile/Update" in self.path:
+            self.send_json(200, {"result": "Success"}, seq)
+            return
+
+        if "CreateCart_V2" in self.path:
+            req = json.loads(body) if body else {}
+            items = req.get("Items", [])
+            granted = [
+                {"ObjectName": it["Name"], "ItemUnitId": f"cart-{i+1:03d}", "Annotation": ""}
+                for i, it in enumerate(items)
+            ]
+            self.send_json(200, {"result": "Success", "Contents": granted}, seq)
+            return
+
         _log(f"  [UNHANDLED POST #{seq:04d}] {self.path}")
         self.send_json(200, {"result": "Success", "notifications": []}, seq)
 
@@ -296,7 +357,7 @@ class UberNetStub(BaseHTTPRequestHandler):
                 "UberName":        "Player1",
                 "DisplayName":     "Player1",
                 "UberId":          "1",
-                "VirtualCurrency": None,
+                "VirtualCurrency": _VIRTUAL_CURRENCY,
                 "TicketIsValid":   True,
                 "UserTitleData":   {},
             }
@@ -311,7 +372,7 @@ class UberNetStub(BaseHTTPRequestHandler):
                 _log(f"  [DEBUG_HOLD] PurchasableItems paused {DEBUG_HOLD}s")
                 time.sleep(DEBUG_HOLD)
                 _log(f"  [DEBUG_HOLD] Releasing PurchasableItems")
-            self.send_json(200, {"result": "Success", "Catalog": []}, seq)
+            self.send_json(200, {"result": "Success", "Catalog": _CATALOG}, seq)
             return
 
         if "UserInventory" in self.path:
@@ -319,7 +380,7 @@ class UberNetStub(BaseHTTPRequestHandler):
                 _log(f"  [DEBUG_HOLD] UserInventory paused {DEBUG_HOLD}s")
                 time.sleep(DEBUG_HOLD)
                 _log(f"  [DEBUG_HOLD] Releasing UserInventory")
-            self.send_json(200, {"result": "Success", "Inventory": [], "Catalog": []}, seq)
+            self.send_json(200, {"result": "Success", "Inventory": _INVENTORY, "Catalog": _CATALOG}, seq)
             return
 
         if "Profile" in self.path and "Update" not in self.path:

@@ -6,6 +6,16 @@ Protocol (observed):
   Client login:  [uint8 len][ticket bytes]
   Server reply:  [uint8 len][b"okay"]   → enters game (state 10)
                  [uint8 len][b"denied"] → kicked
+
+Replicator wire format (server → client):
+  Each framed msg [uint8 len][payload]:
+    payload[0..] = LEB128-encoded message type, then fields
+
+  Type 1 (create/update object):
+    [type=1 VLE][net_id VLE][obj_type VLE][dirty_flags VLE][name_len VLE][name bytes]
+    → client calls createObject(obj_type, net_id), then reads initial state
+    → obj_type=1 is roids::Player; adding one Player populates RoidsWorld+0x134
+      and triggers state machine 1→2 (Idle→Lobby)
 """
 import socket, threading, struct, time, sys, os
 
@@ -37,6 +47,24 @@ def recv_msg(conn):
         data += chunk
     return data
 
+def vle(n):
+    """Encode unsigned int as LEB128 (variable-length encoding used by Replicator)."""
+    out = []
+    while True:
+        b = n & 0x7f
+        n >>= 7
+        if n:
+            b |= 0x80
+        out.append(b)
+        if not n:
+            break
+    return bytes(out)
+
+def repl_create(net_id, obj_type, dirty_flags=0, name=b""):
+    """Build a Replicator type-1 (create/update object) payload."""
+    name_enc = vle(len(name)) + name
+    return vle(1) + vle(net_id) + vle(obj_type) + vle(dirty_flags) + name_enc
+
 def handle(conn, addr):
     log(f"[CONN] {addr}")
     conn.settimeout(30)
@@ -51,7 +79,13 @@ def handle(conn, addr):
         # Step 2: accept
         send_msg(conn, b"okay")
 
-        # Step 3: log everything else until disconnect
+        # Step 3: send Replicator create-Player (type=1, net_id=0)
+        # This populates RoidsWorld+0x134 players vector → state 1→2 (Idle→Lobby)
+        player_msg = repl_create(net_id=0, obj_type=1)
+        log(f"  [repl] creating Player net_id=0: {player_msg.hex()}")
+        send_msg(conn, player_msg)
+
+        # Step 4: log everything else until disconnect
         while True:
             hdr = conn.recv(1)
             if not hdr:
