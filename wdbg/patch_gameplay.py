@@ -32,7 +32,15 @@ URL_CAVE = (0x4f1ba1, b"\x00"*65,
 AMBIENT_SKIP = (0x764b0, bytes.fromhex("55"),
                 bytes.fromhex("c3"), "FUN_004770b0 ambient-sound -> RET (no-op)")
 
-PATCHES = [URL_DETOUR, URL_CAVE, AMBIENT_SKIP]
+# (2) HUD/UI draw FUN_0041f3c0 (CMFCRibbonComboBox/CArray) crashes @0x41f941:
+#     FUN_00410e10() returns null -> CMP [EAX],0. The HUD needs a collection the
+#     stub world/player lacks. __thiscall(this, param2, param3) = 2 stack args
+#     (callee-cleaned) -> RET 8 to neuter (skips HUD draw; lets HumanUI transition
+#     finish so the match camera can engage).
+HUD_SKIP = (0x1e7c0, bytes.fromhex("558bec"),
+            bytes.fromhex("c20800"), "FUN_0041f3c0 HUD-draw -> RET 8 (no-op)")
+
+PATCHES = [URL_DETOUR, URL_CAVE, AMBIENT_SKIP, HUD_SKIP]
 
 def main():
     shutil.copyfile(ORIG, EXE)
