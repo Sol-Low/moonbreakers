@@ -1,0 +1,7 @@
+break *0x004d4575
+cont
+echo === cave VA 0xa036e0 bytes ===
+x/8x 0xa036e0
+echo === cave as string ===
+x/s 0xa036e0
+quit

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""PERMANENT static patch: make standalone-build's UberNet URL = localhost,
+with NO winedbg needed.
+
+The standalone service's base-URL std::string lives at service+0x14 (="standalone-build/",
+set from the argv positional deep in init). We can't repoint it to a .data cave
+(debug CRT _CrtIsValidHeapPointer assertion when freed). Instead we DETOUR the
+auth-request builder FUN_004d44b0 at the point it grabs base=service+0x10, and
+overwrite the EXISTING heap buffer in place (cap=31 >= 22) -> _Ptr stays a valid
+heap pointer, no assertion. Auth is request #1, and service+0x14 is the persistent
+service URL, so this one overwrite fixes every later request too.
+
+VA<->file (.text): file = VA - 0x400c00   (.text VA 0x401000 -> file 0x400)
+Executable cave: end-of-.text zero padding, VA 0x8f27a1 (file 0x4f1ba1, ~95 bytes free).
+
+Detour site 0x4d456f: 8b4dec 83c110 51  (MOV ECX,[EBP-0x14]; ADD ECX,0x10; PUSH ECX)
+"""
+import shutil, os, struct, sys
+
+GD   = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
+EXE  = os.path.join(GD, "mb_server.exe")
+ORIG = os.path.join(GD, "mb_debug.exe.orig")
+
+TXT_BASE = 0x400c00              # file = VA - TXT_BASE
+def f(va): return va - TXT_BASE
+
+SITE_VA = 0x4d456f               # detour origin
+RET_VA  = 0x4d4576               # continue here after cave (after original PUSH ECX)
+CAVE_VA = 0x8f27a1               # executable cave (end-of-.text padding)
+
+# "http://localhost:8080/" as little-endian dwords (22 chars + null pad to 24)
+URL = b"http://localhost:8080/\x00\x00"
+URL_DW = [struct.unpack_from("<I", URL, i)[0] for i in range(0, 24, 4)]   # 6 dwords
+
+def movmem_eax(disp, imm):
+    """MOV dword ptr [EAX+disp], imm32"""
+    if disp == 0:
+        return b"\xc7\x00" + struct.pack("<I", imm)
+    return b"\xc7\x40" + bytes([disp]) + struct.pack("<I", imm)
+
+# ---- build cave code ----
+cave  = b"\x8b\x4d\xec"          # MOV ECX,[EBP-0x14]      ; service
+cave += b"\x83\xc1\x10"          # ADD ECX,0x10            ; ECX = service+0x10
+cave += b"\x50"                  # PUSH EAX
+cave += b"\x8b\x41\x04"          # MOV EAX,[ECX+4]         ; EAX = *(service+0x14) = heap buf
+for i, dw in enumerate(URL_DW):
+    cave += movmem_eax(i*4, dw)  # MOV [EAX + i*4], dword_i
+cave += b"\xc7\x41\x14" + struct.pack("<I", 22)   # MOV [ECX+0x14],22  ; size = service+0x24
+cave += b"\x58"                  # POP EAX
+cave += b"\x51"                  # PUSH ECX                ; original combiner base arg
+# JMP back to RET_VA
+jmp_back_src = CAVE_VA + len(cave) + 5
+rel_back = (RET_VA - jmp_back_src) & 0xFFFFFFFF
+cave += b"\xe9" + struct.pack("<I", rel_back)
+
+# ---- detour at SITE_VA: JMP CAVE_VA + 2 NOP (overwrites 7 bytes) ----
+rel_to_cave = (CAVE_VA - (SITE_VA + 5)) & 0xFFFFFFFF
+detour = b"\xe9" + struct.pack("<I", rel_to_cave) + b"\x90\x90"
+assert len(detour) == 7, len(detour)
+
+PATCHES = [
+    (f(SITE_VA), bytes.fromhex("8b4dec83c11051"), detour, "detour @0x4d456f -> cave"),
+    (f(CAVE_VA), b"\x00" * len(cave),             cave,   f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
+]
+
+def main():
+    shutil.copyfile(ORIG, EXE)
+    print(f"reset {EXE} from clean .orig")
+    print(f"cave len = {len(cave)} bytes @ file 0x{f(CAVE_VA):x}")
+    with open(EXE, "r+b") as fh:
+        for off, old, new, desc in PATCHES:
+            fh.seek(off); cur = fh.read(len(old))
+            if cur != old:
+                print(f"  !! MISMATCH @0x{off:x}: exp {old.hex()} got {cur.hex()} -- ABORT")
+                sys.exit(1)
+            fh.seek(off); fh.write(new)
+            print(f"  ok 0x{off:x}: {desc}\n     {old.hex()} -> {new.hex()}")
+    print("done. mb_server.exe now self-fixes the UberNet URL (no winedbg).")
+
+if __name__ == "__main__":
+    main()

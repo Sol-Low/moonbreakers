@@ -1,0 +1,7 @@
+break *0x004d44f4
+cont
+echo === service @ ECX ===
+info reg
+echo --- 8 words from service+0x10  (w0=ptr ... w4=size@+20 w5=cap@+24) ---
+x/8x $ecx+0x10
+quit

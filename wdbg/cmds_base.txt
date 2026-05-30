@@ -1,0 +1,11 @@
+break *0x004d4575
+cont
+echo === ECX = base std::string ptr (as combiner uses it) ===
+info reg
+echo --- base std::string object: 8 words @ ECX ---
+x/8x $ecx
+echo --- base string, non-SSO (deref ptr @ ECX) ---
+x/s *(char**)$ecx
+echo --- base string, SSO (inline @ ECX) ---
+x/s $ecx
+quit

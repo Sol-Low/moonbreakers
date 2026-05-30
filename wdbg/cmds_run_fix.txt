@@ -1,0 +1,6 @@
+break *0x004d4575
+cont
+set *(int*)($ecx+4) = 0xa036e0
+set *(int*)($ecx+0x14) = 22
+delete 1
+cont

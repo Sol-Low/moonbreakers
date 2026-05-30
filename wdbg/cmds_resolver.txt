@@ -1,0 +1,17 @@
+break *0x00815150
+break *0x0077e908
+break *0x0077ec0d
+cont
+echo === STOP1 ===
+bt
+info reg
+cont
+echo === STOP2 ===
+bt
+info reg
+cont
+echo === STOP3 ===
+bt
+info reg
+cont
+quit

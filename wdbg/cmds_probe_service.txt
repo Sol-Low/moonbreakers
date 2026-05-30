@@ -1,0 +1,11 @@
+break *0x004d44f4
+cont
+echo === FUN_004d44b0: ECX = service (this); base URL std::string @ service+0x10 ===
+info reg
+echo --- words at service+0x10: [+10]=ptr/buf [+20]=size [+24]=cap ---
+x/8wx $ecx+0x10
+echo --- string via heap ptr (non-SSO) ---
+x/s *(char**)($ecx+0x10)
+echo --- string inline (SSO) ---
+x/s $ecx+0x10
+quit

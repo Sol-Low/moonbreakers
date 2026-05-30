@@ -1,0 +1,7 @@
+break *0x0077e90e
+cont
+echo === URL c_str is in EAX (return of FUN_00405ca0) ===
+info reg
+echo --- URL string @ EAX ---
+x/s $eax
+quit

@@ -1,0 +1,14 @@
+break *0x004d4575
+cont
+echo === BEFORE ===
+x/x $ecx+4
+x/x $ecx+0x14
+echo --- repoint _Ptr -> cave 0xa036e0, size -> 22 ---
+set *(int*)($ecx+4) = 0xa036e0
+set *(int*)($ecx+0x14) = 22
+echo === AFTER ===
+x/x $ecx+4
+x/x $ecx+0x14
+echo --- string now ---
+x/s *(char**)($ecx+4)
+quit

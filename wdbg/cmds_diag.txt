@@ -1,0 +1,14 @@
+break *0x004d22bd
+break *0x004d22c9
+break *0x004d22ec
+cont
+echo === HIT-1 ===
+info reg
+cont
+echo === HIT-2 ===
+info reg
+cont
+echo === HIT-3 ===
+info reg
+cont
+quit

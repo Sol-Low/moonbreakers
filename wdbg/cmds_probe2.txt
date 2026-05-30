@@ -1,0 +1,13 @@
+break *0x004d44f4
+cont
+echo === service @ ECX; std::string @ service+0x10 ===
+info reg
+echo --- heap ptr  *(service+0x10) ---
+p *($ecx+0x10)
+echo --- size  *(service+0x20) ---
+p *($ecx+0x20)
+echo --- cap   *(service+0x24) ---
+p *($ecx+0x24)
+echo --- string @ heap ptr ---
+x/s *($ecx+0x10)
+quit

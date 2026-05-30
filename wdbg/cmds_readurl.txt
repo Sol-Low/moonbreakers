@@ -1,0 +1,11 @@
+break *0x0077e90e
+cont
+echo === AT URL SETUP (ecx = &url std::string) ===
+info reg
+echo --- raw std::string object (24 bytes @ ecx): [0..f]=buf/ptr [10]=size [14]=cap ---
+x/24bx $ecx
+echo --- try non-SSO: deref ptr at ecx ---
+x/s *(char**)$ecx
+echo --- try SSO: inline buffer at ecx ---
+x/s $ecx
+quit

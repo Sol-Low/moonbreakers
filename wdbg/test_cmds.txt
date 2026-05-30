@@ -1,0 +1,6 @@
+info share
+break *0x0051ff10
+cont
+info reg
+bt
+quit

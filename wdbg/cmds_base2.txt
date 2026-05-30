@@ -1,0 +1,10 @@
+break *0x004d4575
+cont
+info reg
+echo --- A: string at *(ECX+4)   [service+0x14 std::string heap ptr] ---
+x/s *(char**)($ecx+4)
+echo --- B: 8 words at *(ECX)     [what service+0x10 points to] ---
+x/8x *(char**)$ecx
+echo --- C: string at *(ECX)      [service+0x10 as direct char*] ---
+x/s *(char**)$ecx
+quit

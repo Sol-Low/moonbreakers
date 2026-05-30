@@ -1,0 +1,15 @@
+break *0x004d4575
+cont
+echo === BASE BEFORE ===
+x/s *(char**)($ecx+4)
+set *(int*)(*(int*)($ecx+4)+0) = 0x70747468
+set *(int*)(*(int*)($ecx+4)+4) = 0x6c2f2f3a
+set *(int*)(*(int*)($ecx+4)+8) = 0x6c61636f
+set *(int*)(*(int*)($ecx+4)+12) = 0x74736f68
+set *(int*)(*(int*)($ecx+4)+16) = 0x3830383a
+set *(int*)(*(int*)($ecx+4)+20) = 0x00002f30
+set *(int*)($ecx+0x14) = 22
+echo === BASE AFTER ===
+x/s *(char**)($ecx+4)
+delete 1
+cont
