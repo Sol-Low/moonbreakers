@@ -40,7 +40,10 @@ AMBIENT_SKIP = (0x764b0, bytes.fromhex("55"),
 HUD_SKIP = (0x1e7c0, bytes.fromhex("558bec"),
             bytes.fromhex("c20800"), "FUN_0041f3c0 HUD-draw -> RET 8 (no-op)")
 
-PATCHES = [URL_DETOUR, URL_CAVE, AMBIENT_SKIP, HUD_SKIP]
+# HUD_SKIP now DISABLED (2026-05-30): the +0x4c collection it crashed on is
+# populated once the carrier+player are set up (scoreboard no longer crashes),
+# so un-neutering FUN_0041f3c0 should let the ship-select / hangar UI draw.
+PATCHES = [URL_DETOUR, URL_CAVE, AMBIENT_SKIP]
 
 def main():
     shutil.copyfile(ORIG, EXE)

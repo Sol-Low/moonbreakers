@@ -1,9 +1,48 @@
 # Moon Breakers Reverse Engineering — Session Progress
 
 ## Goal
-Revive Moon Breakers (delisted 2017 LithTech space dogfighter) for LAN multiplayer.
-The stub server handles HTTP endpoints but the game never sends `POST /GameAcquisition/Matchmake`.
-We need to trace the full UberNet connection state machine to understand why.
+Revive Moon Breakers (delisted 2017 LithTech space dogfighter) for LAN multiplayer
+against a local Python stack (`ubernet_stub.py` + `gs_stub.py`) — no official servers.
+
+---
+
+## ★ CURRENT STATUS (2026-05-30) — NAVIGABLE LOBBY + SHIP-SELECT REACHED
+
+Against the Python stubs alone, the game now goes:
+**UberNet login → Main Menu → Play/Matchmake → full Carrier Assault LOBBY →
+Ship-Select menu**, all interactive.
+
+What works:
+- **Auth**: `mb_server.exe standalone-build` (a patched copy of the debug build) logs
+  into `ubernet_stub.py` and reaches the main menu. Permanent URL patch — see
+  `wdbg/patch_url_permanent.py` / `wdbg/patch_gameplay.py`.
+- **Match entry**: connects to `gs_stub.py` (:9090); the replicated MCO/Skybox/Carrier/
+  Player drive the client into a real match scene (in-carrier hangar view, then lobby).
+- **Lobby UI**: CARRIER ASSAULT, GOVERNMENT vs PIRATES rosters (with player name),
+  Veto, chat, and Ready / Hangar / Boosts / Quit buttons — fully mouse-interactive.
+- **Ship-Select**: L./M./H. Fighters + Bombers tabs, per-ship stats and descriptions.
+- **Ready → match start**: gs_stub decodes the Ready packet and transitions to Match.
+- The full client↔server lobby/deploy protocol is decoded (see `wdbg/NEXT_SESSION.md`).
+
+The ONE remaining blocker to a playable match: **spawning a flyable, camera-attached
+ship in-match** (the type-4 Ship replication / in-match deploy trigger). Decoded but
+not yet driven — this is the next phase. Three candidate routes (Ship-packet grind,
+in-match deploy-menu trigger, or forced-server-on-standalone) are detailed in
+`wdbg/NEXT_SESSION.md` and the Claude memory `project_moonbreakers.md`.
+
+### How to run (current)
+```sh
+python3 wdbg/patch_gameplay.py                       # patch mb_server.exe (URL + crash-skips)
+python3 ubernet_stub.py &                             # :8080 (HTTP) + :9091 (WS)
+python3 gs_stub.py &                                  # :9090 (game server)
+# from the game dir, via the Steam Linux Runtime container:
+PROTON_VERSION=GE-Proton10-34 protontricks-launch --appid 208030 --no-term \
+  --cwd-app "<gamedir>/mb_server.exe" standalone-build
+# then in-game: Play → Matchmake → lobby → Hangar (pick ship) → Back → Ready
+```
+
+> Older sections below are historical (the early "never sends Matchmake" investigation
+> is long since superseded — the game now reaches the lobby).
 
 ---
 

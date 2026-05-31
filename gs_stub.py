@@ -91,6 +91,44 @@ def repl_create_skybox(net_id, name):
     nb = name.encode() if isinstance(name, str) else name
     return vle(1) + vle(net_id) + vle(OBJ_SKYBOX) + vle(len(nb)) + nb
 
+def repl_create_carrier(net_id, team_idx=0, pos=(0.0, 0.0, 0.0),
+                        orient=(0.0, 0.0, 0.0, 1.0)):
+    """Carrier create (obj_type=3). Carrier::Deserialize (retail vtable[5]=
+    FUN_00405bc0) wire format, decoded 2026-05-30:
+      [1B dirty][zz team_idx][7x4B floats = pos(3) + orient(4)]
+      (the dirty&1 trailing field omitted since dirty=0)
+    On create it calls FUN_00405650(this, world+0xf8[team_idx], &pos, &orient)
+    -> reads world+0xf8[team_idx]. PROBE: if world+0xf8 is empty/null on the
+    client (our static analysis says nothing populates it client-side), this
+    derefs into nothing -> crash. The crash addr (logged by the game's own SEH
+    handler) confirms slots absent AND lets us read the DEBUG world+0xf8 offset
+    (retail->debug structs are ~+0x18 shifted)."""
+    payload = bytes([0x00])          # dirty flags = 0
+    payload += zigzag(team_idx)       # team/slot index into world+0xf8
+    for f in pos:
+        payload += struct.pack("<f", f)
+    for f in orient:
+        payload += struct.pack("<f", f)
+    return vle(1) + vle(net_id) + vle(OBJ_CARRIER) + payload
+
+def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
+                       carrier_idx=0, flag=0):
+    """Player sub-message opcode 2 = SHIP DEPLOY (launch from hangar).
+    Decoded 2026-05-30 (retail Player::HandleSubMsgClient FUN_0042ffc0 case2 →
+    FUN_00412a70). Sub-payload after the opcode byte:
+      [VLE spec_idx][4B px][4B py][4B pz][zz owner_nid][zz carrier_idx][4B flag]
+    Deploy fires only if player+0x46 (local, set by op0) && player+0x64 (carrier
+    bind, set by localPlayerTeamAssigned — CONFIRMED fired). spec_idx→world+0x190
+    ship-spec table; owner_nid→replicator lookup; carrier_idx→world+0xf8."""
+    p = bytes([0x02])                 # opcode 2 = deploy
+    p += vle(spec_idx)                # ship-spec index (world+0x190[spec_idx])
+    for f in pos:
+        p += struct.pack("<f", f)     # spawn transform vec3
+    p += zigzag(owner_nid)            # owner player net_id
+    p += zigzag(carrier_idx)          # carrier slot in world+0xf8
+    p += struct.pack("<I", flag & 0xFFFFFFFF)
+    return p
+
 def repl_mco_state(net_id, state, idx=0, map_type=0, winner=-1,
                    team1=0, team2=0, timer=300.0):
     """Replicator type-2 sub-message → MCO::HandleSubMsgClient (0x42c2e0).
@@ -112,9 +150,26 @@ OBJ_MCO, OBJ_PLAYER, OBJ_ROCK, OBJ_CARRIER = 0, 1, 2, 3
 OBJ_SHIP, OBJ_SHOT, OBJ_TURRET, OBJ_FLAG, OBJ_SKYBOX = 4, 5, 6, 7, 8
 
 # Replicator net_id assignments (direct index into objects vector, FUN_004ead90)
-NID_MCO    = 0   # MasterControlObject (world state holder)
-NID_PLAYER = 1   # roids::Player
-NID_SKYBOX = 2   # Skybox (zero-state visual; black→stars test)
+NID_MCO     = 0   # MasterControlObject (world state holder)
+NID_PLAYER  = 1   # roids::Player
+NID_SKYBOX  = 2   # Skybox (zero-state visual; black→stars test)
+NID_CARRIER = 3   # Carrier (world+0xf8 probe)
+
+# Experimental: replicate a Carrier after match entry to probe world+0xf8.
+CARRIER_PROBE = True
+# Experimental: assign local Player to the carrier (Player Deserialize bit 0x2).
+CARRIER_ASSIGN = True
+# Experimental: step through Lobby(2) before Match(3) so the HumanUI builds the
+# lobby/ship-select UI (createLobby/showShipSelect) instead of being skipped.
+LOBBY_FIRST = True
+# Stay in the Lobby phase (don't transition to Match) so the ship-select menu
+# stays on screen for the user to interact with.
+SEND_MATCH = False
+# Local player's display name (shown in the lobby roster).
+PLAYER_NAME = "Pilot"
+# Experimental: send Player op2 ship-deploy to launch out of the hangar.
+# Disabled — letting the in-game ship-select UI drive the launch instead.
+OP2_DEPLOY = False
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -144,37 +199,82 @@ def handle(conn, addr):
         log(f"  [repl] creating Skybox net_id={NID_SKYBOX}: {sky_msg.hex()}")
         send_msg(conn, sky_msg)
 
-        # Step 4: create Player (obj_type=1, net_id=1).
-        # Populates RoidsWorld+0x134 players vector.
-        player_msg = repl_create(net_id=NID_PLAYER, obj_type=1)
-        log(f"  [repl] creating Player net_id={NID_PLAYER}: {player_msg.hex()}")
+        # ---- CORRECTED ORDER 2026-05-30 (so the ship-select menu can populate) ----
+        # The hangar ship-select screen is brought up by localPlayerTeamAssigned
+        # (fired by op0). That screen needs the player's carrier/team (player+0x48)
+        # ALREADY set, else it has nothing to populate (no menu). So: create the
+        # carrier FIRST (populates world+0xf8[0]), create the Player WITH the carrier
+        # assignment (Deserialize bit 0x2 -> player+0x48 = world+0xf8[0]), set Match
+        # state, and fire op0 LAST.
+
+        # Step 4: create Carrier (obj_type=3) BEFORE the player so world+0xf8[0]
+        # exists for the player's carrier assignment. This also spawns the hangar.
+        if CARRIER_PROBE:
+            car_msg = repl_create_carrier(NID_CARRIER, team_idx=0)
+            log(f"  [repl] creating Carrier net_id={NID_CARRIER}: {car_msg.hex()}")
+            send_msg(conn, car_msg)
+            time.sleep(0.3)
+
+        # Step 5: create Player (obj_type=1, net_id=1) WITH carrier assignment.
+        # Deserialize reads [dirty][name (first-time)][bit2: zigzag carrier_idx ->
+        # player+0x48 = world+0xf8[carrier_idx]]. dirty=0x02 selects the carrier
+        # field; name_len=0. The on-carrier local setup is skipped here (player+0x46
+        # not yet set) and runs later when op0 sets local.
+        if CARRIER_ASSIGN:
+            # [1][nid][objtype=1][dirty=0x02][name_len][name][zigzag carrier_idx=0]
+            name = PLAYER_NAME.encode()
+            player_msg = (vle(1) + vle(NID_PLAYER) + vle(OBJ_PLAYER)
+                          + vle(0x02) + vle(len(name)) + name + zigzag(0))
+            log(f"  [repl] creating Player+carrier net_id={NID_PLAYER} ({PLAYER_NAME!r}): {player_msg.hex()}")
+        else:
+            player_msg = repl_create(net_id=NID_PLAYER, obj_type=1)
+            log(f"  [repl] creating Player net_id={NID_PLAYER}: {player_msg.hex()}")
         send_msg(conn, player_msg)
+        time.sleep(0.3)
 
-        # Step 5: MCO world-state = Match (3). RE-ENABLED for standalone-build
-        # CLIENT mode (mb_server.exe is the real client connecting to us, NOT
-        # the old retail server-patch PoC that forced its own state machine).
-        # A client does NOT run the server state machine — it must be TOLD the
-        # match state via this MCO sub-message so it activates the match scene/
-        # camera (otherwise: black screen, world renders empty).
-        # On state change the client fires (RoidsWorld+0xf0=HumanUI)->vtable[0x2c].
-        # If standalone-build created HumanUI during match entry -> scene activates.
-        # If +0xf0 is null -> crash (tells us HumanUI wasn't created on the client).
-        state_msg = repl_mco_state(NID_MCO, state=3, map_type=0, timer=300.0)
-        log(f"  [repl] MCO state=Match(3): {state_msg.hex()}")
-        send_msg(conn, state_msg)
-
-        # Step 6: mark Player net_id=1 as the LOCAL player (opcode 0).
-        # Player::HandleSubMsgClient (FUN_0042ffc0) case 0:
-        #   player+0x46 = 1 (local flag); then (world+0xf0=HumanUI)->vtable[0x30](player)
-        #   = HumanUI::localPlayerTeamAssigned -> should attach camera / bring up HUD.
-        # Wire: [2 VLE][net_id VLE][opcode byte 0]. No extra fields for case 0.
-        # If HumanUI (world+0xf0) is null on the client -> null-deref crash (diagnostic).
-        time.sleep(0.5)  # let client finish creating Player before sub-msg
+        # Step 6: mark Player net_id=1 as the LOCAL player (opcode 0) — BEFORE the
+        # state transitions. This identifies the local player so HumanUI.mPlayer is
+        # set; the lobby UI (lobby_ui.cpp) asserts mPlayer when it's created, so the
+        # local player MUST be known before the Lobby/Match phase builds its UI.
+        # player+0x48 (carrier) is already set from the Player+carrier create above.
         local_msg = repl_submsg(NID_PLAYER, bytes([0x00]))
         log(f"  [repl] Player net_id={NID_PLAYER} LOCAL-assign (opcode 0): {local_msg.hex()}")
         send_msg(conn, local_msg)
+        time.sleep(0.3)
 
-        # Step 6: log everything else until disconnect
+        # Step 7: MCO world-state. The HumanUI screen state machine expects the
+        # phase progression Idle->Lobby->Match (each transition fires
+        # (world+0xf0)->vtable[0x2c] to set up that phase's UI). Jumping straight
+        # to Match skips the lobby/ship-select UI creation, so step through Lobby(2)
+        # first, then Match(3). Watch logs for "Creating lobby"/"Creating hangar".
+        if LOBBY_FIRST:
+            lobby_msg = repl_mco_state(NID_MCO, state=2, map_type=0, timer=300.0)
+            log(f"  [repl] MCO state=Lobby(2): {lobby_msg.hex()}")
+            send_msg(conn, lobby_msg)
+            time.sleep(0.6)
+        # The lobby UI (with ship-select) lives in the LOBBY phase. Sending Match(3)
+        # tears it down and snaps to the spectator view. STAY in Lobby so the menu
+        # stays up and the user can pick a ship. Re-enable SEND_MATCH once deploy works.
+        if SEND_MATCH:
+            state_msg = repl_mco_state(NID_MCO, state=3, map_type=0, timer=300.0)
+            log(f"  [repl] MCO state=Match(3): {state_msg.hex()}")
+            send_msg(conn, state_msg)
+            time.sleep(0.3)
+
+        # Step 8 (optional): force ship deploy via op2. Disabled — let the in-game
+        # ship-select UI / user drive the launch now that the menu should appear.
+        if OP2_DEPLOY:
+            time.sleep(1.0)
+            dep = repl_submsg(NID_PLAYER, player_deploy_ship(
+                spec_idx=0, owner_nid=NID_PLAYER, carrier_idx=0))
+            log(f"  [repl][DEPLOY] Player op2 ship-deploy: {dep.hex()}")
+            send_msg(conn, dep)
+
+        # Step 9: receive loop — now RESPONDS to lobby/deploy messages.
+        # Client->server Player sub-messages (Player::HandleSubMsgServer FUN_00432b20):
+        #   [2][nid=1][op][...]: op4 = READY (player+0x45 = val), op1 = team/spectator,
+        #   op0 = "requested ship type" (the actual ship spawn request).
+        match_started = False
         while True:
             hdr = conn.recv(1)
             if not hdr:
@@ -188,7 +288,27 @@ def handle(conn, addr):
                     log("[CONN] truncated")
                     break
                 data += chunk
-            log(f"  ← msg {len(data)}b: {data.hex()} {data!r}")
+            # Only log non-heartbeat messages (heartbeats are 9b type-0 spam).
+            if not (len(data) == 9 and data[0] == 0):
+                log(f"  ← msg {len(data)}b: {data.hex()} {data!r}")
+
+            # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
+            if data[:3] == b"\x02\x01\x04" and not match_started:
+                match_started = True
+                log("  [server] READY received -> starting match (MCO state=Match(3))")
+                time.sleep(0.2)
+                send_msg(conn, repl_mco_state(NID_MCO, state=3, map_type=0, timer=300.0))
+                # Re-fire op0 in Match: the lobby ship-select (mShipSelect) was torn
+                # down on the state change; re-sending local-assign re-triggers
+                # localPlayerSelectShip -> showShipSelect so the in-match DEPLOY menu
+                # (with a Launch button) appears instead of a passive spectator view.
+                time.sleep(0.8)
+                log("  [server] re-firing op0 local-assign to show in-match deploy menu")
+                send_msg(conn, repl_submsg(NID_PLAYER, bytes([0x00])))
+
+            # Ship spawn request: [2][1][0][shiptype...]. Player requested to deploy.
+            elif data[:3] == b"\x02\x01\x00":
+                log(f"  [server] SHIP-REQUEST received (deploy): {data.hex()} -- TODO spawn ship")
     except Exception as e:
         log(f"[CONN] error: {e}")
     finally:
