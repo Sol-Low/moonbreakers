@@ -43,6 +43,14 @@ HUD_SKIP = (0x1e7c0, bytes.fromhex("558bec"),
 # HUD_SKIP now DISABLED (2026-05-30): the +0x4c collection it crashed on is
 # populated once the carrier+player are set up (scoreboard no longer crashes),
 # so un-neutering FUN_0041f3c0 should let the ship-select / hangar UI draw.
+
+# (3) FLIGHT-HUD skip — TRIED AND REVERTED (2026-05-30): neutering FUN_0052f840
+#     (file 0x12ec40, 558bec->c21000 RET 0x10) does NOT help. That function
+#     INITIALIZES the flight screen object at humanui+0x118; skipping it just moves
+#     the crash to FUN_00422f90 @0x422fa7 (a +0x118-null accessor). The actual
+#     blocker is upstream: the minimal dirty=0 Ship lacks its cockpit sub-object
+#     (*(ship+0x5c)) that FUN_0052f840 dereferences. Fix = send a COMPLETE Ship
+#     (the dirty-gated Deserialize fields create the sub-objects), not neuter the HUD.
 PATCHES = [URL_DETOUR, URL_CAVE, AMBIENT_SKIP]
 
 def main():

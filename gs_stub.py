@@ -111,6 +111,25 @@ def repl_create_carrier(net_id, team_idx=0, pos=(0.0, 0.0, 0.0),
         payload += struct.pack("<f", f)
     return vle(1) + vle(net_id) + vle(OBJ_CARRIER) + payload
 
+def repl_create_ship(net_id, spec_name="mamba", owner_nid=1):
+    """Ship create (obj_type=4) — spawn the local player's flyable ship.
+    Ship::Deserialize (retail vtable[5]=FUN_0046c410) first-time format (decoded
+    2026-05-30): [VLE dirty][VLE spec_len][spec_name][VLE owner_nid+1][10x4B transform].
+    dirty=0 is the safe minimal: skips all dirty-gated blocks; the orientation then
+    DEFAULTS to identity quaternion (0,0,0,1) and position (0,0,0) in the owner-bind
+    FUN_0046b710. owner_nid+1 -> FUN_004e9540(owner_nid) -> Player; the bind copies
+    ship+0xf8 = owner.player+0x46 (local flag), so an owner that is the LOCAL player
+    makes this the local ship -> camera follows it. spec_name is the SHORT ship name
+    ('mamba'); the game builds /roids/specs/ships/<name>_<faction>.json using the
+    player's faction (player+0x48 carrier)."""
+    nb = spec_name.encode()
+    p = vle(1) + vle(net_id) + vle(OBJ_SHIP)
+    p += bytes([0x00])               # dirty flags = 0 (minimal)
+    p += vle(len(nb)) + nb            # spec name (short)
+    p += vle(owner_nid + 1)          # owner = net_id + 1 (0 = none)
+    p += b"\x00" * 40                # 10x4B transform block (rest state)
+    return p
+
 def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
                        carrier_idx=0, flag=0):
     """Player sub-message opcode 2 = SHIP DEPLOY (launch from hangar).
@@ -154,6 +173,7 @@ NID_MCO     = 0   # MasterControlObject (world state holder)
 NID_PLAYER  = 1   # roids::Player
 NID_SKYBOX  = 2   # Skybox (zero-state visual; black→stars test)
 NID_CARRIER = 3   # Carrier (world+0xf8 probe)
+NID_SHIP    = 5   # Ship (local player's flyable ship)
 
 # Experimental: replicate a Carrier after match entry to probe world+0xf8.
 CARRIER_PROBE = True
@@ -167,6 +187,12 @@ LOBBY_FIRST = True
 SEND_MATCH = False
 # Local player's display name (shown in the lobby roster).
 PLAYER_NAME = "Pilot"
+# On Ready/match-start, spawn a Ship (type 4) owned by the local player to fly.
+# WIP: the minimal ship spawns + binds to the local player but lacks cockpit
+# sub-objects, so the flight-HUD setup crashes. Left OFF so the lobby demo is
+# stable; flip True to continue the Ship-completeness grind.
+SHIP_SPAWN = False
+SHIP_SPEC = "mamba"
 # Experimental: send Player op2 ship-deploy to launch out of the hangar.
 # Disabled — letting the in-game ship-select UI drive the launch instead.
 OP2_DEPLOY = False
@@ -298,13 +324,17 @@ def handle(conn, addr):
                 log("  [server] READY received -> starting match (MCO state=Match(3))")
                 time.sleep(0.2)
                 send_msg(conn, repl_mco_state(NID_MCO, state=3, map_type=0, timer=300.0))
-                # Re-fire op0 in Match: the lobby ship-select (mShipSelect) was torn
-                # down on the state change; re-sending local-assign re-triggers
-                # localPlayerSelectShip -> showShipSelect so the in-match DEPLOY menu
-                # (with a Launch button) appears instead of a passive spectator view.
-                time.sleep(0.8)
-                log("  [server] re-firing op0 local-assign to show in-match deploy menu")
-                send_msg(conn, repl_submsg(NID_PLAYER, bytes([0x00])))
+                # Spawn the local player's ship: create a Ship (obj_type 4) owned by
+                # our Player (net_id 1). Ship::Deserialize binds it to the owner; since
+                # the owner is the LOCAL player (player+0x46=1), ship+0xf8=1 -> the
+                # render/HumanUI follows this ship's camera = WE FLY.
+                if SHIP_SPAWN:
+                    time.sleep(0.8)
+                    ship = repl_create_ship(NID_SHIP, spec_name=SHIP_SPEC,
+                                            owner_nid=NID_PLAYER)
+                    log(f"  [server] spawning local Ship net_id={NID_SHIP} "
+                        f"({SHIP_SPEC!r}): {ship.hex()}")
+                    send_msg(conn, ship)
 
             # Ship spawn request: [2][1][0][shiptype...]. Player requested to deploy.
             elif data[:3] == b"\x02\x01\x00":

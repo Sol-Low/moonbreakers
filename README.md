@@ -24,11 +24,19 @@ What works:
 - **Ready → match start**: gs_stub decodes the Ready packet and transitions to Match.
 - The full client↔server lobby/deploy protocol is decoded (see `wdbg/NEXT_SESSION.md`).
 
-The ONE remaining blocker to a playable match: **spawning a flyable, camera-attached
-ship in-match** (the type-4 Ship replication / in-match deploy trigger). Decoded but
-not yet driven — this is the next phase. Three candidate routes (Ship-packet grind,
-in-match deploy-menu trigger, or forced-server-on-standalone) are detailed in
-`wdbg/NEXT_SESSION.md` and the Claude memory `project_moonbreakers.md`.
+The remaining work to a playable match: **a fully flyable, camera-attached ship.**
+The Ship spawn is now *driven* — on Ready, `gs_stub` replicates a type-4 Ship owned
+by the local player; the client accepts it, loads the ship model, and runs the
+owner-bind (`ship+0xf8 = local-player flag`). But our **minimal `dirty=0` ship is
+hollow** — it has no cockpit/render sub-object (`*(ship+0x5c)` is null), so the
+in-flight HUD setup crashes. A flyable ship needs the **complete Ship `Deserialize`
+format** (the dirty-gated fields that spawn those sub-objects) + a valid transform —
+a multi-iteration decode. Full details + the exact addresses in `wdbg/NEXT_SESSION.md`
+and the Claude memory `project_moonbreakers.md`.
+
+> **Status: PAUSED at the ship-completeness grind.** `SHIP_SPAWN=False` in `gs_stub.py`
+> keeps the lobby/ship-select demo stable (no crash on Ready). Flip it `True` to resume
+> the flight work.
 
 ### How to run (current)
 ```sh

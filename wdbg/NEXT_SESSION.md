@@ -39,19 +39,34 @@ showShipSelect when mShipSelect==0). createLobby=FUN_00450b60 ("Creating lobby",
 asserts !mLobby). ShipSelect class = roids::ShipSelect (shipselect.cpp); tabs
 "L./M./H. Fighters" @0x8f4cac.
 
-**Ship (type 4) spawn — decoded, not yet driven:** ctor FUN_0046a000 (0x43c),
-vtable@0x5a763c [5]Deserialize=FUN_0046c410. Deserialize first-time: `[VLE dirty]
-[VLE spec-name→FUN_004529b0][VLE][~10×4B transform/physics → ship+0x3fc..0x420]` then
-dirty-gated `&0x10`→vec3, `&0x40`→quat. Large/exact format; local-player↔camera binding
-NOT in the first block (likely via Player op2 owner ref or a later field).
+**Ship (type 4) spawn — DRIVEN; hit the flight-HUD wall (← RESUME HERE):**
+ctor FUN_0046a000 (0x43c), vtable@0x5a763c [5]Deserialize=FUN_0046c410.
+Deserialize first-time format (decoded): `[VLE dirty][VLE spec_len][spec_name]
+[VLE owner_nid+1][10×4B transform → ship+0x3fc..0x420]`, then dirty-gated
+`&0x10`→vec3, `&0x40`→quat (default identity if absent), `&1`→byte, `&0x7e`→state block.
+Owner: `FUN_004e9540(owner_nid)`→Player→bind `FUN_0046b710` copies `ship+0xf8 =
+owner.player+0x46` (local flag) → an owner = the LOCAL player makes the camera follow.
+`gs_stub.repl_create_ship(NID_SHIP=5, SHIP_SPEC="mamba", owner_nid=1)` sends
+`01 05 04 00 05 "mamba" 02` + 40 zero bytes (dirty=0 minimal).
 
-**NEXT (3 routes to actual flight):** (1) grind the Ship-packet format + find the
-local-player/camera binding; (2) find the in-match deploy-menu trigger so the client
-itself sends op0 (then it binds the camera); (3) **forced-server on standalone** —
-patch the running build so its own world runs the match factory (spawns ships natively);
-needs the debug-build struct-offset remap (debug state @world+0x134 vs retail +0x11c,
-~+0x18 shift; debug match-loop FUN_0048dff0 uses a state-handler table @0x908cxx).
-Recommended: route 3 (let the engine spawn the ship) — biggest payoff per the call graph.
+RESULT (tested): client ACCEPTS it (loads ship_mamba_government.papa), owner-bind runs,
+but the **minimal ship is hollow** — `*(ship+0x5c)` (cockpit/render sub-object) is null,
+so the flight-HUD setup crashes:
+- `0x52f8dc` FUN_0052f840 (ship.cpp:241, flight cockpit/HUD, called from MFC HUD-ribbon
+  FUN_004774f0) derefs the null `*(ship+0x5c)`.
+- Do NOT neuter FUN_0052f840 — it CREATES the flight screen obj @humanui+0x118; skipping
+  it just moves the crash to FUN_00422f90 @0x422fa7 (a +0x118-null accessor). (Tried +
+  reverted; see patch_gameplay.py note.)
+- Camera did NOT visibly attach either (still carrier-void view).
+
+**RESUME: send a COMPLETE Ship** — decode the dirty-gated `Deserialize` blocks (`&0x7e`
+state block esp.) + supply a valid transform so the ship spawns its cockpit/render
+sub-objects (`*(ship+0x5c)` etc). The Ship SERIALIZER (server-side writer) would give
+the exact wire layout unambiguously — find it (Ship vtable slot near [4]/[7]) to avoid
+byte-count guessing. Iterate `SHIP_SPAWN=True` → Ready → read logs/game_perm.log SEH addr.
+
+(Alt routes considered + parked: in-match deploy-menu trigger — client never auto-sends
+op0; forced-server-on-standalone — does NOT compose, our world is a gs_stub client.)
 
 ---
 
