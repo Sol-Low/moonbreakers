@@ -1,0 +1,29 @@
+# Does op0 reach the ship-select / hangar creation on the client?
+# 0x420ed0 = HumanUI::localPlayerSelectShip() (creates hangar @+0x210 + launch cb @+0x20c)
+# 0x41f9b0 = HumanUI::localPlayerTeamAssigned() (only refreshes IF hangar exists)
+# 0x420440 = "Creating hangar." (FUN_00420440)
+break *0x00420ed0
+break *0x0041f9b0
+break *0x00420440
+echo ### bp selectShip(420ed0) teamAssigned(41f9b0) createHangar(420440) ###
+c
+echo ===HIT 1===
+print $eip
+bt
+c
+echo ===HIT 2===
+print $eip
+bt
+c
+echo ===HIT 3===
+print $eip
+bt
+c
+echo ===HIT 4===
+print $eip
+bt
+c
+echo ===HIT 5===
+print $eip
+bt
+quit
