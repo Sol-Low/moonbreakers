@@ -1,0 +1,36 @@
+# Capture the EXACT ship-spec registry key.
+# 0x4eff1f (in FUN_004ef740 ship loop): EAX=loaded ShipSpec; key = [EAX+0x80].
+#   mamba_government is the FIRST ship registered -> first hit = its key.
+# 0x4f0d10 (FUN_004f0d10 ship-spec LOOKUP): arg1=[esp+4]=ptr to {begin,end};
+#   lookup string = *(char**)(*[esp+4]). Compare to the store key.
+break *0x004eff1f
+break *0x004f0d10
+echo ### bp1=storekey(4eff1f eax=ShipSpec key=[eax+0x80]) bp2=lookup(4f0d10) ###
+c
+echo ===HIT A: STORE KEY (expect mamba_government first)===
+print $eip
+x/4x $eax+0x80
+echo --key as ptr-to-string (CDynamicString begin)--
+x/s *(int*)($eax+0x80)
+echo --key as inline string--
+x/s $eax+0x80
+delete 1
+echo --store bp deleted; continue to ship-spec lookups--
+c
+echo ===HIT B: LOOKUP KEY===
+print $eip
+x/4x *(int*)($esp+4)
+echo --lookup string (deref begin)--
+x/s *(int*)(*(int*)($esp+4))
+echo --lookup string (arg as ptr)--
+x/s *(int*)($esp+4)
+c
+echo ===HIT C: LOOKUP KEY===
+print $eip
+x/s *(int*)(*(int*)($esp+4))
+c
+echo ===HIT D: LOOKUP KEY===
+print $eip
+x/s *(int*)(*(int*)($esp+4))
+bt
+quit

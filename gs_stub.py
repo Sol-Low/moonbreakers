@@ -192,7 +192,7 @@ PLAYER_NAME = "Pilot"
 # sub-objects, so the flight-HUD setup crashes. Left OFF so the lobby demo is
 # stable; flip True to continue the Ship-completeness grind.
 SHIP_SPAWN = True
-SHIP_SPEC = "/roids/specs/ships/mamba_government.json"  # full path = std::map key (FUN_004f0d10); bare 'mamba' missed → null spec → crash 0x52f8dc
+SHIP_SPEC = "LT_FTR_1_GOV"  # ship-spec registry key = ShipSpec+0x80 = json config.ID (winedbg 2026-06-02 wdbg/cmds_speckey.txt). NOT the path, NOT 'mamba'. FUN_004ef740 registers ships under config.ID into accessor<wchar_t,130>@manager+0x9c; FUN_004f0d10 looks up the wire string verbatim. Path/'mamba' => null spec => crash 0x52f8dc.
 # Experimental: send Player op2 ship-deploy to launch out of the hangar.
 # Disabled — letting the in-game ship-select UI drive the launch instead.
 OP2_DEPLOY = False

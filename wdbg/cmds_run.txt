@@ -1,0 +1,4 @@
+# Just run the game (no breakpoints). winedbg catches any crash + prints it.
+c
+bt
+quit

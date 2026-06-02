@@ -1,0 +1,73 @@
+# Probe: does the CLIENT ever load module "roids" (-> spec preload)?
+# 0x4c43d0 = module-load handler (arg1=[esp+4]=module name str obj)
+# 0x4c4a20 = content-load gate (ecx=manager-0x34; runs spec load)
+# 0x4ef740 = MASTER SPEC PRELOADER (arg1=[esp+4]=resource provider)
+# If 0x4ef740 / 0x4c4a20 never hit during Play->Ready: specs never load client-side (confirmed).
+# At 0x4c43d0 we dump the module name to see what the client DOES load.
+break *0x004c43d0
+break *0x004c4a20
+break *0x004ef740
+echo ### bps set: 4c43d0(modload) 4c4a20(gate) 4ef740(specload) ###
+c
+echo ===HIT 1===
+print $eip
+x/4x $esp
+echo --modname guesses (arg1=[esp+4])--
+x/s *(int*)($esp+4)
+x/8x *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 2===
+print $eip
+x/s *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 3===
+print $eip
+x/s *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 4===
+print $eip
+x/s *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 5===
+print $eip
+x/s *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 6===
+print $eip
+x/s *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 7===
+print $eip
+x/s *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 8===
+print $eip
+x/s *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 9 (if specload 4ef740 here = WIN; dump provider)===
+print $eip
+x/8x *(int*)($esp+4)
+bt
+c
+echo ===HIT 10===
+print $eip
+x/s *(int*)($esp+4)
+x/s **(int**)($esp+4)
+c
+echo ===HIT 11===
+print $eip
+x/s *(int*)($esp+4)
+c
+echo ===HIT 12===
+print $eip
+x/s *(int*)($esp+4)
+bt
+quit
