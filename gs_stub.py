@@ -191,15 +191,22 @@ PLAYER_NAME = "Pilot"
 # WIP: the minimal ship spawns + binds to the local player but lacks cockpit
 # sub-objects, so the flight-HUD setup crashes. Left OFF so the lobby demo is
 # stable; flip True to continue the Ship-completeness grind.
-SHIP_SPAWN = False
-SHIP_SPEC = "mamba"
+SHIP_SPAWN = True
+SHIP_SPEC = "/roids/specs/ships/mamba_government.json"  # full path = std::map key (FUN_004f0d10); bare 'mamba' missed → null spec → crash 0x52f8dc
 # Experimental: send Player op2 ship-deploy to launch out of the hangar.
 # Disabled — letting the in-game ship-select UI drive the launch instead.
 OP2_DEPLOY = False
+# On client ship-pick (op0 ship-request from the hangar), reply with op2 NATIVE
+# deploy so the engine's own FUN_00412a00 builds the ship (incl. cockpit).
+OP2_ON_REQUEST = True
+# Client never sends op0 ship-request (no hangar appears post-Match; Ready drops
+# straight to "carrier in the void"). So deploy PROACTIVELY right after Match(3)
+# via op2 native deploy (engine FUN_00412a00 builds cockpit ship+0x5c).
+OP2_AFTER_MATCH = True
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
-    conn.settimeout(30)
+    conn.settimeout(300)  # was 30 — too short for slow menu/hangar navigation
     try:
         # Step 1: read login ticket
         msg = recv_msg(conn)
@@ -328,6 +335,18 @@ def handle(conn, addr):
                 # our Player (net_id 1). Ship::Deserialize binds it to the owner; since
                 # the owner is the LOCAL player (player+0x46=1), ship+0xf8=1 -> the
                 # render/HumanUI follows this ship's camera = WE FLY.
+                # op2 deploy FIRST: queues a deploy order on the carrier
+                # (carrier+0x14) so engine state expects an incoming ship.
+                if OP2_AFTER_MATCH:
+                    time.sleep(0.8)
+                    dep = repl_submsg(NID_PLAYER, player_deploy_ship(
+                        spec_idx=0, owner_nid=NID_PLAYER, carrier_idx=0))
+                    log(f"  [server][DEPLOY] proactive op2 native deploy "
+                        f"-> {dep.hex()}")
+                    send_msg(conn, dep)
+                # THEN the renderable Ship create (obj_type 4) owned by our
+                # Player. Test: does the pending deploy order let the engine
+                # build the cockpit (ship+0x5c) instead of crashing on null?
                 if SHIP_SPAWN:
                     time.sleep(0.8)
                     ship = repl_create_ship(NID_SHIP, spec_name=SHIP_SPEC,
@@ -336,9 +355,20 @@ def handle(conn, addr):
                         f"({SHIP_SPEC!r}): {ship.hex()}")
                     send_msg(conn, ship)
 
-            # Ship spawn request: [2][1][0][shiptype...]. Player requested to deploy.
+            # Ship spawn request: [2][1][0][shiptype...]. Player picked a ship in
+            # the hangar -> respond with op2 NATIVE deploy (engine's own
+            # FUN_00412a00 builds the ship incl. cockpit, unlike raw Ship create
+            # which left ship+0x5c null). Preconditions met here: op0 set local
+            # (player+0x46), team-assign set carrier bind (player+0x64).
             elif data[:3] == b"\x02\x01\x00":
-                log(f"  [server] SHIP-REQUEST received (deploy): {data.hex()} -- TODO spawn ship")
+                log(f"  [server] SHIP-REQUEST received: {data.hex()}")
+                if OP2_ON_REQUEST:
+                    dep = repl_submsg(NID_PLAYER, player_deploy_ship(
+                        spec_idx=0, owner_nid=NID_PLAYER, carrier_idx=0))
+                    log(f"  [server][DEPLOY] op2 native deploy -> {dep.hex()}")
+                    send_msg(conn, dep)
+                else:
+                    log("  [server] OP2_ON_REQUEST disabled -- not deploying")
     except Exception as e:
         log(f"[CONN] error: {e}")
     finally:

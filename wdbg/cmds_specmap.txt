@@ -1,0 +1,13 @@
+break *0x004f0d10
+c
+echo === HIT FUN_004f0d10 spec getter ===
+echo --- ECX = spec container (this); +8 = the std::map/set ---
+x/32x $ecx
+echo --- key object [esp+4] (CDynamicString) ---
+x/12x *(int*)($esp+4)
+echo --- key as ascii ---
+x/s *(int*)($esp+4)
+echo --- key as wide ---
+x/s *(int*)(*(int*)($esp+4))
+bt
+quit

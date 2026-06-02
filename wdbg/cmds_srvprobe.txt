@@ -1,0 +1,44 @@
+break *0x0077cd50
+break *0x0077d1f0
+break *0x0077d260
+break *0x0077dfd0
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+bt
+c
+quit

@@ -1,0 +1,12 @@
+break *0x0052f840
+c
+echo === HIT 0x52f840 ===
+echo --- stack: [esp]=ret [+4]=p1(player) [+8]=p2(ship/cockpit) [+c]=p3 [+10]=p4 ---
+x/6x $esp
+echo --- p1 (player) 0x0..0xbc ---
+x/48x *(int*)($esp+4)
+echo --- p2 target deref (errors if null) ---
+x/8x *(int*)($esp+8)
+echo --- ecx (this/screen) ---
+x/8x $ecx
+quit
