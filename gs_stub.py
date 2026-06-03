@@ -204,8 +204,11 @@ LOBBY_FIRST = True
 # Stay in the Lobby phase (don't transition to Match) so the ship-select menu
 # stays on screen for the user to interact with.
 SEND_MATCH = False
-# Local player's display name (shown in the lobby roster).
-PLAYER_NAME = "Pilot"
+# Local player's display name (shown in the lobby roster + in-match).
+# Should match the UberNet identity in ubernet_stub.py (UberName/DisplayName,
+# currently "Player1"); the gs login ticket carries no identity ("gameticket123"),
+# so the two are kept in sync manually.
+PLAYER_NAME = "Player1"
 # Ship spec key (= json config.ID = ShipSpec+0x80; winedbg 2026-06-02). Verbatim
 # wire key looked up by FUN_004f0d10. NOT the path, NOT 'mamba'. Wrong => null spec
 # => crash 0x52f8dc. With this correct, ship+cockpit+HUD render in the hangar.
