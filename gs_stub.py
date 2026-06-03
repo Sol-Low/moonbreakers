@@ -132,8 +132,12 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     # Decoded 2026-06-03 from bind FUN_0052f840 + launch-tick FUN_00531350 + weapon
     # ctor FUN_0056ffe0 (turret ctor FUN_0056a070 proves the weapon scalars' neutral
     # value is 1.0). Layout / meaning:
-    #   0x424 smoothed engine/throttle base              -> 1.0
-    #   0x428 launch velocity scalar                     -> 108  (= maxSpeed, tube exit spd)
+    #   0x424 throttle MAX speed (cruise cap)            -> 108 (= maxSpeed). The throttle
+    #         clamp FUN_00531240 does ship+0x184=clamp(target,minSpeed,smoothed(0x424)),
+    #         so 0x424 is the top speed the throttle can command. Was 1.0 -> throttle
+    #         pinned at ~minSpeed (the "~10%" cap); afterburner bypasses it -> full.
+    #   0x428 launch velocity scalar                     -> 1.0  (fling vel = 0x424*0x428;
+    #         with 0x424=108 keep this 1.0 so fling stays ~108, not 108*108=runaway)
     #   0x42c afterBurnerTankSize -> current AB fuel 0x3d8 at bind -> 30  (was 0 = no AB)
     #   0x430 launch-progress clamp max                  -> 1.0
     #   0x434 launch-progress rate                       -> 1.0
@@ -145,7 +149,7 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     # Launch math (FUN_00531590 state 2): ship+0xfc = 550 / (0x424*0x428*K) + gametime,
     # tube velocity (FUN_00531350 state 3) = 0x424*0x428 forward. BOTH require 0x424,
     # 0x428 != 0 (zeros = NaN launch time + no tube motion = the "stuck in hangar" bug).
-    cfg = [1.0, 108.0, 30.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]
+    cfg = [108.0, 1.0, 30.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]
     p += struct.pack("<10f", *cfg)
     if ship_state:
         p += bytes([ship_state & 0xFF])   # ship+0xf8 launch-state (dirty 0x1)

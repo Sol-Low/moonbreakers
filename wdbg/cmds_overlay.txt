@@ -1,0 +1,12 @@
+# Overlay-gate test: 0x0044f738 is reached ONLY when the "Launching in %0%" overlay
+# is being drawn (it's past the `*(humanUI+0x224)!=0` JZ at 0x44f732). At that point
+# [EBP-0x14] = humanUI. Zero humanUI+0x224 -> the draw branch should skip next frame.
+break *0x0044f738
+cont
+echo === OVERLAY DRAW HIT: humanUI+0x224 BEFORE ===
+x/x (*(int*)($ebp-0x14)+0x224)
+set *(int*)(*(int*)($ebp-0x14)+0x224) = 0
+echo === humanUI+0x224 AFTER (expect 0) ===
+x/x (*(int*)($ebp-0x14)+0x224)
+delete 1
+cont
