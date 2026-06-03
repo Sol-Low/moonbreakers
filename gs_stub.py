@@ -383,6 +383,18 @@ def handle(conn, addr):
                 # launch callback @HumanUI+0x20c) and is requesting deployment. Now
                 # the server spawns the ship -> the callback fires -> we launch out.
                 log(f"  [server] SHIP-REQUEST (natural pick) received: {data.hex()}")
+                # The client's pick is in the message: [2][1][0][len][spec_id...].
+                # Honor it so the spawned ship matches what the user chose (was
+                # always hardcoded to SHIP_SPEC -> everyone got the Mamba).
+                picked = SHIP_SPEC
+                if len(data) > 4:
+                    slen = data[3]
+                    if 0 < slen <= len(data) - 4:
+                        try:
+                            picked = data[4:4 + slen].decode("ascii")
+                        except UnicodeDecodeError:
+                            picked = SHIP_SPEC
+                log(f"  [server] requested spec = {picked!r}")
                 if OP2_ON_REQUEST:
                     dep = repl_submsg(NID_PLAYER, player_deploy_ship(
                         spec_idx=0, owner_nid=NID_PLAYER, carrier_idx=0))
@@ -390,10 +402,10 @@ def handle(conn, addr):
                     send_msg(conn, dep)
                 if SPAWN_ON_REQUEST:
                     time.sleep(0.3)
-                    ship = repl_create_ship(NID_SHIP, spec_name=SHIP_SPEC,
+                    ship = repl_create_ship(NID_SHIP, spec_name=picked,
                                             owner_nid=NID_PLAYER)
                     log(f"  [server] spawning local Ship net_id={NID_SHIP} "
-                        f"({SHIP_SPEC!r}) on pick: {ship.hex()}")
+                        f"({picked!r}) on pick: {ship.hex()}")
                     send_msg(conn, ship)
     except Exception as e:
         log(f"[CONN] error: {e}")
