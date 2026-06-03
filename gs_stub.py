@@ -206,6 +206,10 @@ OP2_AFTER_MATCH = False     # no forced deploy/ship on Ready -> hangar select ap
 # Ship + op2 deploy so the registered launch callback fires and we launch out.
 SPAWN_ON_REQUEST = True
 OP2_ON_REQUEST = True
+# ★2026-06-02 s2: after entering Match, send Player op1 -> HumanUI vtable[0x38]
+# (localPlayerSelectShip, FUN_004510e0) -> createHangar = the in-match ship-select
+# hangar. This is the trigger gs_stub was missing (it only ever sent op0/op2/op4).
+OP1_SELECT_SHIP = True
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -340,8 +344,18 @@ def handle(conn, addr):
                 # client sends [2][1][0] -> we spawn the ship (handler below) -> launch.
                 time.sleep(0.5)
                 ta = repl_submsg(NID_PLAYER, bytes([0x00]))
-                log(f"  [server] op0 team-assign (bring up ship-select): {ta.hex()}")
+                log(f"  [server] op0 team-assign: {ta.hex()}")
                 send_msg(conn, ta)
+                # ★2026-06-02 s2: op1 = Player::HandleSubMsgClient case 1 ->
+                # HumanUI vtable[0x38] = HumanUI::localPlayerSelectShip()
+                # (FUN_004510e0, logs that string) -> createHangar (FUN_00451e20)
+                # = THE in-match ship-select hangar. gs_stub never sent op1 before,
+                # so the hangar never appeared (carrier-in-void). Wire = [2][1][1].
+                if OP1_SELECT_SHIP:
+                    time.sleep(0.3)
+                    sel = repl_submsg(NID_PLAYER, bytes([0x01]))
+                    log(f"  [server] op1 SELECT-SHIP (-> localPlayerSelectShip/createHangar): {sel.hex()}")
+                    send_msg(conn, sel)
                 # NOTE: no forced ship here (OP2_AFTER_MATCH/SHIP_SPAWN off) — the
                 # natural ship-select drives the deploy via the [2][1][0] handler.
                 if OP2_AFTER_MATCH:
