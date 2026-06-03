@@ -1,0 +1,43 @@
+# Launch-path probe (2026-06-03). Which launch fns fire on ship-pick?
+#  bp1 0x489700 = FUN_00489700 "requesting ship" (pick -> sends request)
+#  bp2 0x451260 = FUN_00451260 launch callback (close hangar + request)  <-- the one we need
+#  bp3 0x4520b0 = FUN_004520b0 "Closing hangar." (clean close = launch)
+#  bp4 0x41fff0 = FUN_0041fff0 "lost ship" (death/spectator) -- should NOT fire
+#  bp5 0x451e20 = FUN_00451e20 createHangar (ship-select hangar built)
+# Auto-continue (many c's). Read log for "Stopped on breakpoint N" order.
+break *0x00489700
+break *0x00451260
+break *0x004520b0
+break *0x0041fff0
+break *0x00451e20
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+quit
