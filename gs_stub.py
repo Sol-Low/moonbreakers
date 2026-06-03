@@ -128,7 +128,25 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     p += bytes([dirty])              # dirty flags (0x01 -> trailing ship+0xf8 byte)
     p += vle(len(nb)) + nb            # spec name (json config.ID)
     p += vle(owner_nid + 1)          # owner = net_id + 1 (0 = none)
-    p += b"\x00" * 40                # 10x4B config-floats block (ship+0x424..0x448)
+    # 10x4B config-floats block, ship+0x424..0x448 (Ship::Deserialize FUN_00533380).
+    # Decoded 2026-06-03 from bind FUN_0052f840 + launch-tick FUN_00531350 + weapon
+    # ctor FUN_0056ffe0 (turret ctor FUN_0056a070 proves the weapon scalars' neutral
+    # value is 1.0). Layout / meaning:
+    #   0x424 smoothed engine/throttle base              -> 1.0
+    #   0x428 launch velocity scalar                     -> 108  (= maxSpeed, tube exit spd)
+    #   0x42c afterBurnerTankSize -> current AB fuel 0x3d8 at bind -> 30  (was 0 = no AB)
+    #   0x430 launch-progress clamp max                  -> 1.0
+    #   0x434 launch-progress rate                       -> 1.0
+    #   0x438 gun mount multiplier (FUN_0056ffe0 +0x18)  -> 1.0
+    #   0x43c per-frame state float                       -> 0
+    #   0x440 rocket mount mult, cfg-flag 0x80           -> 1.0
+    #   0x444 rocket mount mult, cfg-flag 0x100          -> 1.0
+    #   0x448 weapon mult (default/both)                 -> 1.0
+    # Launch math (FUN_00531590 state 2): ship+0xfc = 550 / (0x424*0x428*K) + gametime,
+    # tube velocity (FUN_00531350 state 3) = 0x424*0x428 forward. BOTH require 0x424,
+    # 0x428 != 0 (zeros = NaN launch time + no tube motion = the "stuck in hangar" bug).
+    cfg = [1.0, 108.0, 30.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]
+    p += struct.pack("<10f", *cfg)
     if ship_state:
         p += bytes([ship_state & 0xFF])   # ship+0xf8 launch-state (dirty 0x1)
     return p
@@ -237,7 +255,9 @@ OP1_SELECT_SHIP = True
 # FUN_0041fff0 logs "lost ship" = the DEATH/lost-ship handler, NOT launch. op3
 # closed the hangar by telling the client it LOST its ship -> spectator (carrier
 # void). The real launch-out trigger is still TBD (see LAUNCH doc). Leave OFF.
-OP3_LAUNCH = False
+OP3_LAUNCH = False  # op3 close-hangar tears down the WHOLE HUD + snaps camera to the
+                    # carrier/void (loses ship-follow). Net regression -> keep disabled;
+                    # the "Launching in 0" overlay is cosmetic. Needs a gentler clear.
 # ★2026-06-03: the LAUNCH-OUT fix. ship+0xf8 = the ship's launch-state enum,
 # decoded from the server ship-tick FUN_00531590 + setter FUN_00530fe0:
 #   2 = SPAWN/launch-start (server computes launch-tube end time -> ship+0xfc)
@@ -265,12 +285,19 @@ SHIP_STATE = 1   # 0 = old behavior (dirty=0); 1/2/3 = set ship+0xf8 via dirty 0
 #  the real launch chain 2->3->1 (clears the "Launching in 0" overlay if it tracks the
 #  ship-state transitions; if not, the overlay is player/HumanUI-driven -> next target).
 LAUNCH_SEQ = True
-LAUNCH_SEQ_STATES = [3, 1]   # states to send AFTER the initial create (which uses 2)
-LAUNCH_SEQ_CREATE = 2        # ship+0xf8 in the initial create when LAUNCH_SEQ
-LAUNCH_SEQ_DELAY = 0.4       # seconds between launch-state messages
+LAUNCH_SEQ_CREATE = 2        # ship+0xf8 in the initial create (SPAWN/docked in tube)
+LAUNCH_SEQ_STATES = [3]      # push to 3 (LAUNCHING) -> client tube motion runs; the
+                             # client's own launch SM (FUN_00531590) self-transitions
+                             # 3->1 when its launch timer (ship+0xfc) expires.
+LAUNCH_SEQ_DELAY = 0.3       # seconds between create and the LAUNCHING push
+LAUNCH_BACKSTOP_STATE = 1    # backstop: force FLYING after BACKSTOP_DELAY in case the
+LAUNCH_BACKSTOP_DELAY = 10.0 # client doesn't self-advance. MUST be longer than the
+                             # client's own tube launch (ship+0xfc) or it cuts the tube
+                             # short and hands over control mid-tube at low speed.
 
 def send_launch_sequence(conn, net_id, spec, owner_nid):
-    """Create the ship at CS state 2 then update through LAUNCH_SEQ_STATES (->3->1)."""
+    """Authentic launch: create docked (state 2) -> LAUNCHING (3); client runs the tube
+    motion + self-transitions to FLYING (1). Force-1 backstop after BACKSTOP_DELAY."""
     ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
                             ship_state=LAUNCH_SEQ_CREATE)
     log(f"  [server][LAUNCH] create Ship nid={net_id} ({spec!r}) "
@@ -281,6 +308,17 @@ def send_launch_sequence(conn, net_id, spec, owner_nid):
         upd = repl_update_ship_state(net_id, st)
         log(f"  [server][LAUNCH] update Ship nid={net_id} state={st}: {upd.hex()}")
         send_msg(conn, upd)
+    # op3 close-hangar (Player::HandleSubMsgClient case 3 -> HumanUI vtable[0x40]):
+    # fires the launch-out transition that clears the "Launching in 0" overlay. Sent
+    # right after LAUNCHING so the hangar UI closes as the tube launch begins.
+    if OP3_LAUNCH:
+        launch = repl_submsg(owner_nid, bytes([0x03]))
+        log(f"  [server][LAUNCH] op3 close-hangar (clear overlay): {launch.hex()}")
+        send_msg(conn, launch)
+    time.sleep(LAUNCH_BACKSTOP_DELAY)
+    upd = repl_update_ship_state(net_id, LAUNCH_BACKSTOP_STATE)
+    log(f"  [server][LAUNCH] backstop Ship nid={net_id} state={LAUNCH_BACKSTOP_STATE}: {upd.hex()}")
+    send_msg(conn, upd)
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -491,7 +529,9 @@ def handle(conn, addr):
                 # FLYING + eject), unlinks pending-spawn node player+0x5c, resets
                 # launch timer player+0x50. Wire = [2][1][3] (no payload). This is
                 # the launch-out trigger gs_stub was missing ("Launching in 0" stall).
-                if OP3_LAUNCH:
+                if OP3_LAUNCH and not LAUNCH_SEQ:
+                    # non-LAUNCH_SEQ single-create path; LAUNCH_SEQ sends op3 itself
+                    # (correctly timed right after the LAUNCHING push).
                     time.sleep(0.4)
                     launch = repl_submsg(NID_PLAYER, bytes([0x03]))
                     log(f"  [server] op3 LAUNCH (-> vtable[0x40] close-hangar/FLYING): {launch.hex()}")
