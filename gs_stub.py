@@ -142,14 +142,17 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     #   0x430 launch-progress clamp max                  -> 1.0
     #   0x434 launch-progress rate                       -> 1.0
     #   0x438 gun mount multiplier (FUN_0056ffe0 +0x18)  -> 1.0
-    #   0x43c per-frame state float                       -> 0
+    #   0x43c afterBurnerRechargeRate                     -> 1.3  (AB fuel recharge: tick
+    #         FUN_00531590 does fuel(0x3d8)+=dt*0x43c after cfg+0x94=5s delay. Was 0 = no
+    #         recharge. winedbg confirms fuel=tank=30 at spawn, so AB has fuel; this just
+    #         restores refill after use.)
     #   0x440 rocket mount mult, cfg-flag 0x80           -> 1.0
     #   0x444 rocket mount mult, cfg-flag 0x100          -> 1.0
     #   0x448 weapon mult (default/both)                 -> 1.0
     # Launch math (FUN_00531590 state 2): ship+0xfc = 550 / (0x424*0x428*K) + gametime,
     # tube velocity (FUN_00531350 state 3) = 0x424*0x428 forward. BOTH require 0x424,
     # 0x428 != 0 (zeros = NaN launch time + no tube motion = the "stuck in hangar" bug).
-    cfg = [108.0, 1.0, 30.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]
+    cfg = [108.0, 1.0, 30.0, 1.0, 1.0, 1.0, 1.3, 1.0, 1.0, 1.0]
     p += struct.pack("<10f", *cfg)
     if ship_state:
         p += bytes([ship_state & 0xFF])   # ship+0xf8 launch-state (dirty 0x1)
