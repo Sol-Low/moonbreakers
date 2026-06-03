@@ -111,24 +111,43 @@ def repl_create_carrier(net_id, team_idx=0, pos=(0.0, 0.0, 0.0),
         payload += struct.pack("<f", f)
     return vle(1) + vle(net_id) + vle(OBJ_CARRIER) + payload
 
-def repl_create_ship(net_id, spec_name="mamba", owner_nid=1):
+def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     """Ship create (obj_type=4) — spawn the local player's flyable ship.
-    Ship::Deserialize (retail vtable[5]=FUN_0046c410) first-time format (decoded
-    2026-05-30): [VLE dirty][VLE spec_len][spec_name][VLE owner_nid+1][10x4B transform].
-    dirty=0 is the safe minimal: skips all dirty-gated blocks; the orientation then
-    DEFAULTS to identity quaternion (0,0,0,1) and position (0,0,0) in the owner-bind
-    FUN_0046b710. owner_nid+1 -> FUN_004e9540(owner_nid) -> Player; the bind copies
-    ship+0xf8 = owner.player+0x46 (local flag), so an owner that is the LOCAL player
-    makes this the local ship -> camera follows it. spec_name is the SHORT ship name
-    ('mamba'); the game builds /roids/specs/ships/<name>_<faction>.json using the
-    player's faction (player+0x48 carrier)."""
+    Client Ship::Deserialize (debug FUN_00533380) first-time read order:
+      [VLE dirty][VLE spec_len][spec][VLE owner_nid+1][10x4B config floats]
+      (if dirty&0x10) 3x4B pos ; (if dirty&0x40) 4x4B vel ; <bind: FUN_0052f840>
+      (if dirty&0x1)  1B -> ship+0xf8 (launch-state enum)
+    dirty=0 skips everything past the config floats (the OLD behavior: ship is born
+    inert at state 0 -> "Launching in 0" forever). ship_state!=0 sets dirty bit 0x1
+    and appends ONE trailing byte = ship+0xf8 (1=FLYING) so the ship launches.
+    owner_nid+1 -> FUN_004e9540(owner_nid) -> Player; an owner == LOCAL player makes
+    this the local/followed ship. spec_name is the json config.ID (e.g. LT_FTR_1_GOV)."""
     nb = spec_name.encode()
+    dirty = 0x01 if ship_state else 0x00
     p = vle(1) + vle(net_id) + vle(OBJ_SHIP)
-    p += bytes([0x00])               # dirty flags = 0 (minimal)
-    p += vle(len(nb)) + nb            # spec name (short)
+    p += bytes([dirty])              # dirty flags (0x01 -> trailing ship+0xf8 byte)
+    p += vle(len(nb)) + nb            # spec name (json config.ID)
     p += vle(owner_nid + 1)          # owner = net_id + 1 (0 = none)
-    p += b"\x00" * 40                # 10x4B transform block (rest state)
+    p += b"\x00" * 40                # 10x4B config-floats block (ship+0x424..0x448)
+    if ship_state:
+        p += bytes([ship_state & 0xFF])   # ship+0xf8 launch-state (dirty 0x1)
     return p
+
+def repl_update_ship_state(net_id, state):
+    """Ship STATE UPDATE. ★2026-06-03: the replicator client dispatcher (debug
+    FUN_00734400, found via winedbg bt of Ship::Deserialize) reads a msg-type varint:
+      0=timing/ack  1=CREATE-OR-UPDATE  2=process(clientProcessMessage)  3/4=other.
+    case 1: read net_id -> lookup mObjects[net_id]; if it EXISTS, go STRAIGHT to
+    Deserialize (NO objtype read); only if absent does it read objtype + instantiate.
+    So the UPDATE wire OMITS the objtype byte that the CREATE includes:
+      CREATE: [1][net_id][objtype][deser...]
+      UPDATE: [1][net_id][deser...]            <- this
+    Deserialize on the existing Ship (ship+0x118!=0) skips both create-only blocks and
+    reads only dirty-gated fields; dirty=0x01 -> exactly ONE byte -> ship+0xf8.
+    (Prior bug: we sent the objtype byte on updates -> Deserialize read it as the dirty
+    mask -> misparse -> dropped, ship stuck at its create state.)
+    Wire: [1][net_id][0x01 dirty][state byte]."""
+    return vle(1) + vle(net_id) + bytes([0x01, state & 0xFF])
 
 def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
                        carrier_idx=0, flag=0):
@@ -216,6 +235,49 @@ OP1_SELECT_SHIP = True
 # closed the hangar by telling the client it LOST its ship -> spectator (carrier
 # void). The real launch-out trigger is still TBD (see LAUNCH doc). Leave OFF.
 OP3_LAUNCH = False
+# ★2026-06-03: the LAUNCH-OUT fix. ship+0xf8 = the ship's launch-state enum,
+# decoded from the server ship-tick FUN_00531590 + setter FUN_00530fe0:
+#   2 = SPAWN/launch-start (server computes launch-tube end time -> ship+0xfc)
+#   3 = LAUNCHING (in tube; server waits ship+0xfc < clock, then -> 1)
+#   1 = FLYING/active (full flight+weapons; controls live)
+#   0 = inert/docked (default — what gs_stub left it at -> "Launching in 0" forever)
+# It is a REPLICATED field: client Ship::Deserialize (FUN_00533380) reads it when
+# dirty bit 0x1 is set (`if (mask&1) ship+0xf8 = read_byte()`), AFTER it has bound
+# mShip via FUN_0052f840. gs_stub sent dirty=0 -> client ship stuck at state 0.
+# Setting SHIP_STATE=1 in the create makes the ship be born FLYING (skip the launch
+# animation entirely — cleanest for a stub). If the client needs the hangar->flight
+# camera/HUD transition, fall back to sending 2 then updating 3 then 1.
+SHIP_STATE = 1   # 0 = old behavior (dirty=0); 1/2/3 = set ship+0xf8 via dirty 0x1
+# ★2026-06-03 s2: play the server launch chain so the client's launch-UI lifecycle
+# completes and the "Launching in 0" overlay is removed. Create the ship at state 2
+# (SPAWN), then send Ship state UPDATES 3 (LAUNCHING) then 1 (FLYING/CS_Freefly),
+# spaced so the client per-frame UI observes each transition. If updates DON'T work
+# (i.e. re-sent type-1 re-creates instead of updating), the ship would stick at
+# state 2 (no controls) -> set LAUNCH_SEQ=False to revert to the proven single
+# create at SHIP_STATE=1 (flies + controls, overlay residue remains).
+#  ★2026-06-03 s2: UPDATE protocol CRACKED (replicator dispatcher FUN_00734400, found
+#  via winedbg bt). case-1 = create-OR-update: existing net_id -> Deserialize with NO
+#  objtype byte. repl_update_ship_state now omits objtype. Earlier "disproven" failure
+#  was just the stray objtype byte being misread as the dirty mask. Re-enabled to test
+#  the real launch chain 2->3->1 (clears the "Launching in 0" overlay if it tracks the
+#  ship-state transitions; if not, the overlay is player/HumanUI-driven -> next target).
+LAUNCH_SEQ = True
+LAUNCH_SEQ_STATES = [3, 1]   # states to send AFTER the initial create (which uses 2)
+LAUNCH_SEQ_CREATE = 2        # ship+0xf8 in the initial create when LAUNCH_SEQ
+LAUNCH_SEQ_DELAY = 0.4       # seconds between launch-state messages
+
+def send_launch_sequence(conn, net_id, spec, owner_nid):
+    """Create the ship at CS state 2 then update through LAUNCH_SEQ_STATES (->3->1)."""
+    ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
+                            ship_state=LAUNCH_SEQ_CREATE)
+    log(f"  [server][LAUNCH] create Ship nid={net_id} ({spec!r}) "
+        f"state={LAUNCH_SEQ_CREATE}: {ship.hex()}")
+    send_msg(conn, ship)
+    for st in LAUNCH_SEQ_STATES:
+        time.sleep(LAUNCH_SEQ_DELAY)
+        upd = repl_update_ship_state(net_id, st)
+        log(f"  [server][LAUNCH] update Ship nid={net_id} state={st}: {upd.hex()}")
+        send_msg(conn, upd)
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -374,9 +436,10 @@ def handle(conn, addr):
                 if SHIP_SPAWN:
                     time.sleep(0.8)
                     ship = repl_create_ship(NID_SHIP, spec_name=SHIP_SPEC,
-                                            owner_nid=NID_PLAYER)
+                                            owner_nid=NID_PLAYER,
+                                            ship_state=SHIP_STATE)
                     log(f"  [server] spawning local Ship net_id={NID_SHIP} "
-                        f"({SHIP_SPEC!r}): {ship.hex()}")
+                        f"({SHIP_SPEC!r}) state={SHIP_STATE}: {ship.hex()}")
                     send_msg(conn, ship)
 
             # Ship spawn request: [2][1][0][shiptype...]. Player picked a ship in
@@ -408,11 +471,17 @@ def handle(conn, addr):
                     send_msg(conn, dep)
                 if SPAWN_ON_REQUEST:
                     time.sleep(0.3)
-                    ship = repl_create_ship(NID_SHIP, spec_name=picked,
-                                            owner_nid=NID_PLAYER)
-                    log(f"  [server] spawning local Ship net_id={NID_SHIP} "
-                        f"({picked!r}) on pick: {ship.hex()}")
-                    send_msg(conn, ship)
+                    if LAUNCH_SEQ:
+                        # Play the real launch chain 2->3->1 so the launch-UI
+                        # lifecycle completes and the "Launching in 0" overlay clears.
+                        send_launch_sequence(conn, NID_SHIP, picked, NID_PLAYER)
+                    else:
+                        ship = repl_create_ship(NID_SHIP, spec_name=picked,
+                                                owner_nid=NID_PLAYER,
+                                                ship_state=SHIP_STATE)
+                        log(f"  [server] spawning local Ship net_id={NID_SHIP} "
+                            f"({picked!r}) state={SHIP_STATE} on pick: {ship.hex()}")
+                        send_msg(conn, ship)
                 # ★2026-06-02 s2: op3 = Player::HandleSubMsgClient case 3 ->
                 # FUN_0042fcd0: if local (player+0x46) calls HumanUI vtable[0x40]
                 # (=0x4512a0, the close-hangar/launch transition -> flip +0x7f to

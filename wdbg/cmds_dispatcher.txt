@@ -1,0 +1,13 @@
+# Find the replicator receive dispatcher (2026-06-03).
+# bp Ship::Deserialize (0x533380). When gs_stub sends the ship create, this fires;
+# the backtrace's caller = the top-level replicator dispatcher (reads [type][netid]).
+# Read that return address to find the update-message type handling.
+break *0x00533380
+c
+bt
+c
+bt
+c
+bt
+c
+quit
