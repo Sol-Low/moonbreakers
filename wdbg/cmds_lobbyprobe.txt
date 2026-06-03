@@ -1,0 +1,31 @@
+# Ship-select chain probe (CORRECTED addresses, 2026-06-02 session 2)
+# Brackets the whole natural ship-select flow. Whichever bp fires/doesn't
+# tells us exactly where it breaks.
+#   0x004516a0 = HumanUI::OnStateChanged(old,new)  [vtable+0x2c] -> CreateLobby on new==2
+#   0x00450b60 = HumanUI::CreateLobby   (logs "Creating lobby.", builds ship-select menu)
+#   0x00450af0 = HumanUI::localPlayerTeamAssigned (logs that string; no-op w/o lobby)
+#   0x00451e20 = HumanUI::createHangar  (logs "Creating hangar.")
+# Gate (retail FUN_0042c2e0): OnStateChanged fires iff world+0xf0 != 0 AND old!=new state(+0x11c).
+break *0x004516a0
+break *0x00450b60
+break *0x00450af0
+break *0x00451e20
+echo ### bps: OnStateChanged(4516a0) CreateLobby(450b60) teamAssigned(450af0) createHangar(451e20) ###
+c
+echo ===HIT 1=== ; print $eip ; x/2x $esp+4
+c
+echo ===HIT 2=== ; print $eip ; x/2x $esp+4
+c
+echo ===HIT 3=== ; print $eip ; x/2x $esp+4
+c
+echo ===HIT 4=== ; print $eip ; x/2x $esp+4
+c
+echo ===HIT 5=== ; print $eip ; x/2x $esp+4
+c
+echo ===HIT 6=== ; print $eip ; x/2x $esp+4
+c
+echo ===HIT 7=== ; print $eip ; x/2x $esp+4
+c
+echo ===HIT 8=== ; print $eip ; x/2x $esp+4
+c
+quit
