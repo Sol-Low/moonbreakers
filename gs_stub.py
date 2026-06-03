@@ -210,6 +210,12 @@ OP2_ON_REQUEST = True
 # (localPlayerSelectShip, FUN_004510e0) -> createHangar = the in-match ship-select
 # hangar. This is the trigger gs_stub was missing (it only ever sent op0/op2/op4).
 OP1_SELECT_SHIP = True
+# ★2026-06-02 s2: after deploy, send Player op3 -> FUN_0042fcd0 -> HumanUI
+# vtable[0x40]. ✗ DISPROVEN 2026-06-02 s2 LIVE: vtable[0x40]=FUN_004512a0->
+# FUN_0041fff0 logs "lost ship" = the DEATH/lost-ship handler, NOT launch. op3
+# closed the hangar by telling the client it LOST its ship -> spectator (carrier
+# void). The real launch-out trigger is still TBD (see LAUNCH doc). Leave OFF.
+OP3_LAUNCH = False
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -407,6 +413,17 @@ def handle(conn, addr):
                     log(f"  [server] spawning local Ship net_id={NID_SHIP} "
                         f"({picked!r}) on pick: {ship.hex()}")
                     send_msg(conn, ship)
+                # ★2026-06-02 s2: op3 = Player::HandleSubMsgClient case 3 ->
+                # FUN_0042fcd0: if local (player+0x46) calls HumanUI vtable[0x40]
+                # (=0x4512a0, the close-hangar/launch transition -> flip +0x7f to
+                # FLYING + eject), unlinks pending-spawn node player+0x5c, resets
+                # launch timer player+0x50. Wire = [2][1][3] (no payload). This is
+                # the launch-out trigger gs_stub was missing ("Launching in 0" stall).
+                if OP3_LAUNCH:
+                    time.sleep(0.4)
+                    launch = repl_submsg(NID_PLAYER, bytes([0x03]))
+                    log(f"  [server] op3 LAUNCH (-> vtable[0x40] close-hangar/FLYING): {launch.hex()}")
+                    send_msg(conn, launch)
     except Exception as e:
         log(f"[CONN] error: {e}")
     finally:
