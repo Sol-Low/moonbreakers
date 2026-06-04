@@ -1,102 +1,78 @@
 #!/usr/bin/env bash
-# run_game.sh — launch Moon Breakers under Wine
+# run_game.sh — launch the Moon Breakers client (evergreen / pseudo-release).
+#
+# Reads launch options from ./moonbreakers.conf (created from the .example on
+# first run). CLI flags override the config. The backend stubs must be running
+# first:  ./run_server.sh
 #
 # Usage:
-#   ./run_game.sh                   launch retail mb.exe, live output
-#   ./run_game.sh --bg              launch in background, log to logs/game.log
-#   ./run_game.sh --seh             enable SEH/exception tracing (adds to wine log)
-#   ./run_game.sh --relay           enable relay tracing (very verbose, use with --bg)
-#   ./run_game.sh --debug           launch mb_debug.exe (needs debug MSVC DLLs in Wine)
-#   ./run_game.sh --wdbg [FILE]     launch under winedbg with commands file
-#                                     default file: mb_wdbg_cmds.txt
-#   ./run_game.sh --timeout N       kill after N seconds (for automated runs, implies --bg)
-#   ./run_game.sh --url URL         UberNet stub URL  (default: http://localhost:8080)
+#   ./run_game.sh                 launch the client (live output, Ctrl-C to quit)
+#   ./run_game.sh --bg            launch in background, log to logs/game.log
+#   ./run_game.sh --exe NAME      override the executable (e.g. mb.exe)
+#   ./run_game.sh --mode MODE     override the launch mode (default standalone-build)
+#   ./run_game.sh --help          show this help
 #
-# Stubs must be running first:
-#   ./run_stubs.sh --bg
-#
-# Wine log (stderr) goes to logs/game.log (--bg) or stdout (foreground).
-# The game itself logs to ubernet_stub.log and gs_stub.log via the stubs.
-
-set -euo pipefail
+# For development with the debugger attached, use wdbg/run_wdbg.sh instead.
+set -u
 SCRIPTDIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPTDIR"
 
-# ── config ────────────────────────────────────────────────────────────────────
+# ── built-in defaults (overridden by moonbreakers.conf, then by CLI) ────────────
 GAMEDIR="/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
-WINEPREFIX="/home/sol/.local/share/Steam/steamapps/compatdata/208030/pfx"
-WINE="/home/sol/.local/share/Steam/compatibilitytools.d/GE-Proton10-34/files/bin/wine"
-EXE="mb.exe"
-UBERNET_URL="http://localhost:8080"
-LOG="$SCRIPTDIR/logs/game.log"
+APPID="208030"
+PROTON_VERSION="GE-Proton10-34"
+GAME_EXE="mb_server.exe"
+GAME_MODE="standalone-build"
+UBERNET_PORT="8080"
+GAMESERVER_PORT="9090"
 
-# ── parse args ────────────────────────────────────────────────────────────────
+# ── load local config (create from template on first run) ───────────────────────
+CONF="$SCRIPTDIR/moonbreakers.conf"
+if [[ ! -f "$CONF" && -f "$SCRIPTDIR/moonbreakers.conf.example" ]]; then
+    cp "$SCRIPTDIR/moonbreakers.conf.example" "$CONF"
+    echo "Created $CONF from template — edit it to taste."
+fi
+# shellcheck disable=SC1090
+[[ -f "$CONF" ]] && source "$CONF"
+
+# ── parse args (override config) ────────────────────────────────────────────────
 BG=0
-SEH=0
-RELAY=0
-WDBG=0
-WDBG_CMDS="$SCRIPTDIR/mb_wdbg_cmds.txt"
-TIMEOUT=0
-
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --bg)      BG=1 ;;
-        --seh)     SEH=1 ;;
-        --relay)   RELAY=1 ;;
-        --debug)   EXE="mb_debug.exe" ;;
-        --wdbg)
-            WDBG=1
-            if [[ ${2:-} && ! "${2:-}" =~ ^-- ]]; then WDBG_CMDS="$2"; shift; fi ;;
-        --timeout)
-            TIMEOUT="$2"; shift; BG=1 ;;
-        --url)
-            UBERNET_URL="$2"; shift ;;
-        --help|-h)
-            sed -n '2,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \?//'
-            exit 0 ;;
-        *) echo "Unknown option: $1" >&2; exit 1 ;;
+        --bg)        BG=1 ;;
+        --exe)       GAME_EXE="$2"; shift ;;
+        --mode)      GAME_MODE="$2"; shift ;;
+        --help|-h)   grep '^#' "$0" | sed '1d;s/^# \?//'; exit 0 ;;
+        *) echo "Unknown option: $1  (try --help)" >&2; exit 1 ;;
     esac
     shift
 done
 
-# ── build WINEDEBUG ───────────────────────────────────────────────────────────
-WINEDEBUG_FLAGS="-all"
-if [[ $SEH -eq 1 ]];   then WINEDEBUG_FLAGS="+seh,+exception"; fi
-if [[ $RELAY -eq 1 ]]; then WINEDEBUG_FLAGS="+relay"; fi
-
-# ── winedbg mode ─────────────────────────────────────────────────────────────
-if [[ $WDBG -eq 1 ]]; then
-    echo "=== winedbg: $(date)  cmds=$WDBG_CMDS ==="
-    export WINEPREFIX DISPLAY="${DISPLAY:-:0}"
-    export PATH="$(dirname "$WINE"):$PATH"
-    cd "$GAMEDIR"
-    exec timeout 90 wine winedbg "M:\\${EXE}" "$UBERNET_URL" < "$WDBG_CMDS"
+# ── sanity: stubs up? game exe present? ─────────────────────────────────────────
+for p in "$UBERNET_PORT" "$GAMESERVER_PORT"; do
+    if ! ss -ltn 2>/dev/null | grep -q ":$p "; then
+        echo "WARNING: nothing listening on :$p — start the backend with ./run_server.sh" >&2
+    fi
+done
+if [[ ! -f "$GAMEDIR/$GAME_EXE" ]]; then
+    echo "ERROR: $GAMEDIR/$GAME_EXE not found (check GAMEDIR/GAME_EXE in moonbreakers.conf)" >&2
+    exit 1
 fi
 
-# ── normal launch ─────────────────────────────────────────────────────────────
+# ── clean any stuck wine state from a previous crashed run ──────────────────────
+pkill -f "$GAME_EXE" 2>/dev/null
+sleep 1
+
+export PROTON_VERSION DISPLAY="${DISPLAY:-:0}" WINEDEBUG="-all"
 mkdir -p "$SCRIPTDIR/logs"
+echo "Launching $GAME_EXE ($GAME_MODE) under Proton $PROTON_VERSION ..."
 
-LAUNCH_CMD=(
-    env
-    WINEPREFIX="$WINEPREFIX"
-    WINEDEBUG="$WINEDEBUG_FLAGS"
-    DISPLAY="${DISPLAY:-:0}"
-    "$WINE" "$EXE" "$UBERNET_URL"
-)
-
-echo "=== $(date) ===" >> "$LOG"
-echo "Launching: $EXE  url=$UBERNET_URL  debug=$WINEDEBUG_FLAGS" | tee -a "$LOG"
-
-cd "$GAMEDIR"
-
+# --cwd-app sets CWD to the exe's dir (= GAMEDIR) so steam_appid.txt + media/ load.
 if [[ $BG -eq 1 ]]; then
-    if [[ $TIMEOUT -gt 0 ]]; then
-        timeout "$TIMEOUT" "${LAUNCH_CMD[@]}" >> "$LOG" 2>&1 &
-    else
-        "${LAUNCH_CMD[@]}" >> "$LOG" 2>&1 &
-    fi
-    PID=$!
-    echo "PID=$PID  log=$LOG"
+    protontricks-launch --appid "$APPID" --no-term --cwd-app \
+        "$GAMEDIR/$GAME_EXE" "$GAME_MODE" > "$SCRIPTDIR/logs/game.log" 2>&1 &
+    echo "PID=$!  log=logs/game.log"
 else
-    "${LAUNCH_CMD[@]}" 2>&1 | tee -a "$LOG"
+    protontricks-launch --appid "$APPID" --no-term --cwd-app \
+        "$GAMEDIR/$GAME_EXE" "$GAME_MODE"
 fi

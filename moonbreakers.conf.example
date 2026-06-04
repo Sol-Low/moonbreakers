@@ -1,0 +1,30 @@
+# Moon Breakers — local launch configuration.
+#
+# Copy this to "moonbreakers.conf" (or just run a launcher once and it will be
+# created for you) and adjust the paths for your machine. Values here are the
+# defaults baked into the launchers; CLI flags override the config, and the
+# config overrides the built-in defaults.
+#
+# moonbreakers.conf is gitignored (machine-specific); this .example is committed.
+
+# ── Game client (run_game.sh) ───────────────────────────────────────────────
+# Steam install dir of Moon Breakers (must contain the exe + media/).
+GAMEDIR="/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
+
+# Steam AppID — protontricks uses this to find the Proton prefix.
+APPID="208030"
+
+# Proton build to run under (compatibilitytools.d name).
+PROTON_VERSION="GE-Proton10-34"
+
+# Executable + launch mode. mb_server.exe is the URL-patched build that runs the
+# standalone-build client against the local stubs.
+GAME_EXE="mb_server.exe"
+GAME_MODE="standalone-build"
+
+# ── Backend stubs (run_server.sh) ───────────────────────────────────────────
+# Ports the stub servers listen on (currently fixed in the stub sources; listed
+# here so the launchers can report status and warn if they're not up).
+UBERNET_PORT="8080"     # UberNet HTTP: auth, matchmake, profile/persistence
+GAMESERVER_PORT="9090"  # game server TCP: in-match protocol
+WEBSOCKET_PORT="9091"   # UberNet WebSocket channel
