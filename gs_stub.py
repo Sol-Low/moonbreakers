@@ -345,6 +345,15 @@ NID_PLAYER  = 1   # roids::Player
 NID_SKYBOX  = 2   # Skybox (zero-state visual; black→stars test)
 NID_CARRIER = 3   # Carrier (world+0xf8 probe)
 NID_SHIP    = 5   # Ship (local player's flyable ship)
+NID_CARRIER2 = 4  # second (pirate) Carrier, team_idx 1
+
+# ★2026-06-03 s15: spawn the enemy PIRATE carrier (team 1). The carrier's faction
+# comes from world+0xf8[team_idx]; the MCO state's team2 byte (+0x128) sets team-2's
+# faction (government=0, pirates=1 per the adjacent faction strings @0x915810/1c).
+PIRATE_CARRIER     = True
+PIRATE_CARRIER_POS = (0.0, 0.0, 3000.0)  # offset from the gov carrier; tune to taste
+TEAM1_FACTION      = 0   # government
+TEAM2_FACTION      = 1   # pirates
 
 # Experimental: replicate a Carrier after match entry to probe world+0xf8.
 CARRIER_PROBE = True
@@ -511,6 +520,15 @@ def handle(conn, addr):
             send_msg(conn, car_msg)
             time.sleep(0.3)
 
+        # Step 4b: enemy PIRATE carrier (team 1) at an offset position. team_idx=1
+        # indexes world+0xf8[1]; faction comes from the MCO team2 byte set below.
+        if PIRATE_CARRIER:
+            pcar = repl_create_carrier(NID_CARRIER2, team_idx=1, pos=PIRATE_CARRIER_POS)
+            log(f"  [repl] creating PIRATE Carrier net_id={NID_CARRIER2} "
+                f"team=1 pos={PIRATE_CARRIER_POS}: {pcar.hex()}")
+            send_msg(conn, pcar)
+            time.sleep(0.3)
+
         # Step 5: create Player (obj_type=1, net_id=1) WITH carrier assignment.
         # Deserialize reads [dirty][name (first-time)][bit2: zigzag carrier_idx ->
         # player+0x48 = world+0xf8[carrier_idx]]. dirty=0x02 selects the carrier
@@ -544,16 +562,20 @@ def handle(conn, addr):
         # to Match skips the lobby/ship-select UI creation, so step through Lobby(2)
         # first, then Match(3). Watch logs for "Creating lobby"/"Creating hangar".
         if LOBBY_FIRST:
-            lobby_msg = repl_mco_state(NID_MCO, state=2, map_type=0, timer=300.0)
-            log(f"  [repl] MCO state=Lobby(2): {lobby_msg.hex()}")
+            lobby_msg = repl_mco_state(NID_MCO, state=2, map_type=0,
+                                       team1=TEAM1_FACTION, team2=TEAM2_FACTION,
+                                       timer=300.0)
+            log(f"  [repl] MCO state=Lobby(2) teams={TEAM1_FACTION}/{TEAM2_FACTION}: {lobby_msg.hex()}")
             send_msg(conn, lobby_msg)
             time.sleep(0.6)
         # The lobby UI (with ship-select) lives in the LOBBY phase. Sending Match(3)
         # tears it down and snaps to the spectator view. STAY in Lobby so the menu
         # stays up and the user can pick a ship. Re-enable SEND_MATCH once deploy works.
         if SEND_MATCH:
-            state_msg = repl_mco_state(NID_MCO, state=3, map_type=0, timer=300.0)
-            log(f"  [repl] MCO state=Match(3): {state_msg.hex()}")
+            state_msg = repl_mco_state(NID_MCO, state=3, map_type=0,
+                                       team1=TEAM1_FACTION, team2=TEAM2_FACTION,
+                                       timer=300.0)
+            log(f"  [repl] MCO state=Match(3) teams={TEAM1_FACTION}/{TEAM2_FACTION}: {state_msg.hex()}")
             send_msg(conn, state_msg)
             time.sleep(0.3)
 
@@ -656,7 +678,9 @@ def handle(conn, addr):
                 match_started = True
                 log("  [server] READY received -> starting match (MCO state=Match(3))")
                 time.sleep(0.2)
-                send_msg(conn, repl_mco_state(NID_MCO, state=3, map_type=0, timer=300.0))
+                send_msg(conn, repl_mco_state(NID_MCO, state=3, map_type=0,
+                                              team1=TEAM1_FACTION, team2=TEAM2_FACTION,
+                                              timer=300.0))
                 # Re-fire op0 (local + team-assigned) AFTER entering Match so
                 # localPlayerTeamAssigned runs in the hangar context and brings up the
                 # ship-SELECT UI. Then the user picks -> localPlayerSelectShip ->
