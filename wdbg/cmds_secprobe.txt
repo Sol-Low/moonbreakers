@@ -1,0 +1,21 @@
+# Secondary-weapon probe (read-only). Breaks in the FireSecondary keybind callback
+# FUN_004532d0 at 0x00453315 — the instruction right AFTER `CALL FUN_00426e50` which
+# returns the LOCAL PLAYER (net_id 1 lookup) in EAX. So at the break, EAX = player.
+# player+0xd8 = net_id of the player's NetPersistentShot (secondary). The server op7
+# handler FUN_0047ca90 reads exactly this. If it's 0/garbage on the client, the shot
+# RepObj was never created client-side -> gs_stub must create + replicate it.
+#
+# USAGE: launch, connect, deploy a BOMBER (torpedo), then press FireSecondary ONCE.
+break *0x00453315
+cont
+echo ===== SECONDARY FIRE HIT: local player = EAX =====
+echo player ptr (EAX):
+print $eax
+echo --- player+0xd0 .. +0xe0 (looking for the secondary-shot net_id) ---
+x/x ($eax+0xd0)
+x/x ($eax+0xd4)
+x/x ($eax+0xd8)
+x/x ($eax+0xdc)
+x/x ($eax+0xe0)
+delete 1
+cont

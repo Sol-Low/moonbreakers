@@ -1,0 +1,25 @@
+# Shot-pool vector probe v2 (read-only). Breaks at the IN-GAME weapon-HUD operator[]
+# call FUN_0041d9f0+0x2e = 0x0041da1e. At that instruction ECX = the populated shot-pool
+# vector (manager+0x1c0) and [EBP+8] = the weapon-slot index this HUD element draws.
+# The HUD only draws in-game, so unlike the raw 0x428a70 bp this catches the vector
+# AFTER pools are registered. We dump the whole vector (all BaseShotPool* entries) so we
+# can find the torpedo/secondary pool index.
+#
+# USAGE: launch, connect, deploy a BOMBER, fly ~1s so the HUD draws. Bp auto-hits.
+break *0x0041da1e
+cont
+echo ===== HUD weapon operator[]: pool vector =====
+echo vector ptr (ECX):
+print $ecx
+echo this HUD slot index ([EBP+8]):
+x/x ($ebp+8)
+echo vec+0:
+x/x ($ecx)
+echo vec+4 (begin / data base):
+x/x ($ecx+4)
+echo vec+8 (end):
+x/x ($ecx+8)
+echo ===== pool-ptr array (24 words from data base) =====
+x/24x *(int*)($ecx+4)
+delete 1
+cont

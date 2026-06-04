@@ -17,7 +17,7 @@ Replicator wire format (server → client):
     → obj_type=1 is roids::Player; adding one Player populates RoidsWorld+0x134
       and triggers state machine 1→2 (Idle→Lobby)
 """
-import socket, threading, struct, time, sys, os
+import socket, threading, struct, time, sys, os, json, glob
 
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gs_stub.log")
 
@@ -111,6 +111,47 @@ def repl_create_carrier(net_id, team_idx=0, pos=(0.0, 0.0, 0.0),
         payload += struct.pack("<f", f)
     return vle(1) + vle(net_id) + vle(OBJ_CARRIER) + payload
 
+# --- Per-ship wire-config table -------------------------------------------------
+# The 10 config floats (ship+0x424..0x448) are authoritative from gs_stub. Only 3
+# differ per ship and matter for feel: maxSpeed (0x424 throttle cap + launch fling),
+# afterBurnerTankSize (0x42c AB fuel), afterBurnerRechargeRate (0x43c refill). The
+# rest are safe constants (launch scalars + no-upgrade weapon mults = 1.0).
+#   cfg = [maxSpeed, 1.0, abTank, 1.0, 1.0, 1.0, abRecharge, 1.0, 1.0, 1.0]
+# DEFAULT_CFG = Mamba (fallback for unknown specs). SHIP_CFG keyed by json config.ID.
+DEFAULT_CFG = [108.0, 1.0, 30.0, 1.0, 1.0, 1.0, 1.3, 1.0, 1.0, 1.0]
+SPECS_DIR = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers/media/roids/specs/ships"
+
+def _load_ship_cfg(specs_dir=SPECS_DIR):
+    """Scan *_government.json for config.ID + config.controlSpec, read each control
+    json for maxSpeed / afterBurnerTankSize / afterBurnerRechargeRate, and build the
+    {config.ID: [10 cfg floats]} table. Any unreadable spec is skipped (falls back to
+    DEFAULT_CFG at lookup time). Temporary baseline = the ships' own stock stats."""
+    table = {}
+    for gov in glob.glob(os.path.join(specs_dir, "*_government.json")):
+        try:
+            with open(gov) as f:
+                g = json.load(f)
+            conf = g.get("config", g)
+            ship_id = conf.get("ID")
+            ctrl_ref = conf.get("controlSpec")
+            if not ship_id or not ctrl_ref:
+                continue
+            ctrl_path = os.path.join(specs_dir, os.path.basename(ctrl_ref))
+            with open(ctrl_path) as f:
+                c = json.load(f)
+            cfg = [
+                float(c.get("maxSpeed", 108)), 1.0,
+                float(c.get("afterBurnerTankSize", 30)), 1.0, 1.0, 1.0,
+                float(c.get("afterBurnerRechargeRate", 1.3)), 1.0, 1.0, 1.0,
+            ]
+            table[ship_id] = cfg
+        except Exception as e:
+            print(f"[cfg] skip {os.path.basename(gov)}: {e}")
+    print(f"[cfg] loaded per-ship stats for {len(table)} ships")
+    return table
+
+SHIP_CFG = _load_ship_cfg()
+
 def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     """Ship create (obj_type=4) — spawn the local player's flyable ship.
     Client Ship::Deserialize (debug FUN_00533380) first-time read order:
@@ -152,7 +193,9 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     # Launch math (FUN_00531590 state 2): ship+0xfc = 550 / (0x424*0x428*K) + gametime,
     # tube velocity (FUN_00531350 state 3) = 0x424*0x428 forward. BOTH require 0x424,
     # 0x428 != 0 (zeros = NaN launch time + no tube motion = the "stuck in hangar" bug).
-    cfg = [108.0, 1.0, 30.0, 1.0, 1.0, 1.0, 1.3, 1.0, 1.0, 1.0]
+    # Per-ship values pulled from each ship's controlSpec json (SHIP_CFG); the rest are
+    # safe constants (launch scalars + no-upgrade weapon mults = 1.0).
+    cfg = SHIP_CFG.get(spec_name, DEFAULT_CFG)
     p += struct.pack("<10f", *cfg)
     if ship_state:
         p += bytes([ship_state & 0xFF])   # ship+0xf8 launch-state (dirty 0x1)
@@ -173,6 +216,90 @@ def repl_update_ship_state(net_id, state):
     mask -> misparse -> dropped, ship stuck at its create state.)
     Wire: [1][net_id][0x01 dirty][state byte]."""
     return vle(1) + vle(net_id) + bytes([0x01, state & 0xFF])
+
+def repl_create_shot(net_id, spec_idx, owner_nid, shooter_nid, target_nid,
+                     pos, quat, vel, scalar=1.0):
+    """NetPersistentShot CREATE (obj_type=OBJ_SHOT=5) — spawn a secondary-weapon
+    projectile (missile/torpedo). Reversed from NetPersistentShot::Deserialize
+    FUN_00558480 (RepObj-base vtable slot5). NO leading dirty byte (it just checks
+    bytes-remaining via FUN_0042ff70). Wire after [1][nid][5]:
+      [zz owner_nid -> Player][zz shooter_nid -> Shooter/ship, -1=none]
+      [zz target_nid -> Targetable, -1=none][vle spec_idx -> shot-pool index]
+      [3f pos][4f quat][3f vel][1f scalar]
+    spec_idx indexes the shot-pool vector (manager+0x1c0); live probe found 22 pools
+    (0..21 valid, idx 13 null), so any 0..21 is crash-safe to try. owner=local player
+    (1), shooter=ship (NID_SHIP=5), target=-1 (no lock; arena has no enemies)."""
+    p = vle(1) + vle(net_id) + vle(OBJ_SHOT)
+    p += zigzag(owner_nid)
+    p += zigzag(shooter_nid)
+    p += zigzag(target_nid)
+    p += vle(spec_idx)
+    p += struct.pack("<3f", *pos)
+    p += struct.pack("<4f", *quat)
+    p += struct.pack("<3f", *vel)
+    p += struct.pack("<f", scalar)
+    return p
+
+def parse_ship_state(data):
+    """Parse a client->server ship-state stream msg [2][NID_SHIP=5][00][...] (86 bytes),
+    reversed from Ship state reader FUN_00533c10. Returns a dict of the fields we need
+    to spawn a shot at the ship. Byte layout (after the 3-byte header):
+      off3  f32 A          off7  bool       off8  f32 B
+      off12 quat? 4f (block A, set via FUN_00536580)   off28 f32=1.0
+      off32 vec3 C (FUN_00536d90)   off44 vec3 D (FUN_00536d60, ~velocity)
+      off56 quat E 4f (FUN_00536d30, orientation)   off72 2 bools
+      off74 vec3 @ship+0x16c  (direct position field)
+    vec C and the off74 vec are both large (position-like); off74 = ship+0x16c is the
+    likely authoritative position. Returns None if too short."""
+    if len(data) < 86 or data[:3] != bytes([0x02, NID_SHIP, 0x00]):
+        return None
+    f = lambda off: struct.unpack_from("<f", data, off)[0]
+    vec = lambda off: (f(off), f(off + 4), f(off + 8))
+    return {
+        "vecC": vec(32),                       # large; pos candidate / state pos
+        "vecD": vec(44),                       # medium; ~velocity
+        "quat": (f(56), f(60), f(64), f(68)),  # unit orientation quat
+        "pos":  vec(74),                       # ship+0x16c, primary position
+    }
+
+def _read_vle(data, off):
+    shift = 0; result = 0
+    while True:
+        b = data[off]; off += 1
+        result |= (b & 0x7f) << shift
+        if not (b & 0x80):
+            return result, off
+        shift += 7
+
+def _read_zz(data, off):
+    u, off = _read_vle(data, off)
+    return ((u >> 1) ^ -(u & 1)), off
+
+def parse_shot_event(data):
+    """Parse a client->server Ship SHOT-EVENT [2][NID_SHIP=5][02][...] (the ACTUAL
+    weapon fire, incl. torpedo). Reversed from Ship::serverProcessMessage subtype 2
+    = FUN_00535a90: [zz weaponIdx][zz targetNid, -1=none][3f pos][4f quat]. The fire
+    message carries the muzzle position + orientation, so we can spawn a projectile
+    right here. (op7 [2][1][07] is only the fire-REQUEST, spammed during cooldown.)"""
+    if len(data) < 5 or data[:3] != bytes([0x02, NID_SHIP, 0x02]):
+        return None
+    off = 3
+    widx, off = _read_zz(data, off)
+    tgt, off = _read_zz(data, off)
+    if len(data) < off + 28:
+        return None
+    pos = struct.unpack_from("<3f", data, off); off += 12
+    quat = struct.unpack_from("<4f", data, off)
+    return {"widx": widx, "target": tgt, "pos": pos, "quat": quat}
+
+def quat_forward(q):
+    """Forward (local +Z) world vector from quat. Stream order assumed (w,x,y,z) since
+    the largest component (~0.918) is first. Convention is a guess -> tune via testing."""
+    w, x, y, z = q
+    fx = 2.0 * (x * z + w * y)
+    fy = 2.0 * (y * z - w * x)
+    fz = 1.0 - 2.0 * (x * x + y * y)
+    return (fx, fy, fz)
 
 def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
                        carrier_idx=0, flag=0):
@@ -265,6 +392,19 @@ OP1_SELECT_SHIP = True
 OP3_LAUNCH = False  # op3 close-hangar tears down the WHOLE HUD + snaps camera to the
                     # carrier/void (loses ship-follow). Net regression -> keep disabled;
                     # the "Launching in 0" overlay is cosmetic. Needs a gentler clear.
+SECONDARY_ECHO = False  # ★2026-06-03 s10 experiment RESULT: echoing op7 does NOTHING
+                        # (no projectile, no crash) -> client won't spawn a missile from a
+                        # bare server op7 ack. The NetPersistentShot RepObj must be
+                        # server-CREATED + replicated (player+0xd8). Full build in progress.
+# ★2026-06-03 s13/s14: spawn a NetPersistentShot on secondary fire (op7 [2][1][07]).
+SECONDARY_SPAWN = True   # on op7, send a repl_create_shot at the tracked ship position
+SHOT_SPEC_IDX   = 5      # shot-pool index (live probe: HUD drew idx 5; 0..21 all valid)
+SHOT_SPEED      = 150.0  # forward speed applied to the missile
+SHOT_NID_BASE   = 100    # net_id of the first spawned shot; increments per shot
+SHOT_POS_FIELD  = "pos"  # which parsed field to spawn from: "pos"(off74) or "vecC"(off32)
+SHOT_VEL_MODE   = "shipvel"  # "shipvel" = ship's travel dir (vecD) * speed [robust];
+                             # "quat" = quat_forward(orientation) * speed [convention guess];
+                             # "zero" = no velocity (test if the shot self-propels)
 # ★2026-06-03: the LAUNCH-OUT fix. ship+0xf8 = the ship's launch-state enum,
 # decoded from the server ship-tick FUN_00531590 + setter FUN_00530fe0:
 #   2 = SPAWN/launch-start (server computes launch-tube end time -> ship+0xfc)
@@ -431,6 +571,8 @@ def handle(conn, addr):
         #   [2][nid=1][op][...]: op4 = READY (player+0x45 = val), op1 = team/spectator,
         #   op0 = "requested ship type" (the actual ship spawn request).
         match_started = False
+        ship_state = None       # last parsed [2][5][00] (pos/quat/vel) for shot spawn
+        shot_nid = SHOT_NID_BASE
         while True:
             hdr = conn.recv(1)
             if not hdr:
@@ -444,9 +586,70 @@ def handle(conn, addr):
                     log("[CONN] truncated")
                     break
                 data += chunk
-            # Only log non-heartbeat messages (heartbeats are 9b type-0 spam).
-            if not (len(data) == 9 and data[0] == 0):
+            # Suppress two kinds of per-frame spam so rare events (weapon fire,
+            # object creates) are visible: 9b type-0 heartbeats, and the local
+            # ship's continuous state stream [2][NID_SHIP][..] (pos/vel/orient).
+            # Ship msgs are [2][NID_SHIP][subtype]: subtype 0 = per-frame pos/vel/orient
+            # state (spam, suppress); subtype 2 = SHOT FIRE event (Ship::serverProcessMessage
+            # FUN_00535a90 — weapon idx + target net_id + pos + orient); 1/3 = other. Keep
+            # everything except the heartbeat + subtype-0 state flood so weapon fire is visible.
+            is_heartbeat = (len(data) == 9 and data[0] == 0)
+            is_shipstate = (len(data) >= 3 and data[0] == 0x02
+                            and data[1] == NID_SHIP and data[2] == 0x00)
+            if not (is_heartbeat or is_shipstate):
                 log(f"  ← msg {len(data)}b: {data.hex()} {data!r}")
+
+            # Track the ship's live transform from its per-frame state stream so a
+            # spawned shot can originate at the ship (not the world origin).
+            if is_shipstate:
+                st = parse_ship_state(data)
+                if st:
+                    ship_state = st
+
+            # SECONDARY-FIRE experiment: client sends [2][1][07] (Player op7, no payload)
+            # on FireSecondary. Server-authoritative; gs_stub normally ignores it -> no
+            # missile. EXPERIMENT: echo op7 back to see if the client's op7 handler
+            # (FUN_0047ca90) fires the secondary locally on receipt. If a projectile
+            # appears -> trivial fix; if not -> the NetPersistentShot RepObj must be
+            # server-created (full build). Toggle with SECONDARY_ECHO.
+            if SECONDARY_ECHO and data[:3] == b"\x02\x01\x07":
+                echo = repl_submsg(NID_PLAYER, bytes([0x07]))
+                log(f"  [server][SEC] op7 secondary-fire -> echo back: {echo.hex()}")
+                send_msg(conn, echo)
+                continue
+
+            # SECONDARY FIRE: the actual weapon shot-event [2][5][02] carries the muzzle
+            # pos + orientation quat. Spawn a NetPersistentShot there with forward velocity
+            # so a projectile renders. (specIdx -> shot-pool; 0..21 valid, iterate to match
+            # the torpedo. target=-1: no lock, arena has no enemies.)
+            if SECONDARY_SPAWN and data[:3] == b"\x02\x05\x02":
+                ev = parse_shot_event(data)
+                if ev is None:
+                    log(f"  [server][SEC] shot-event parse failed: {data.hex()}")
+                    continue
+                pos, quat = ev["pos"], ev["quat"]
+                shipvel = ship_state["vecD"] if ship_state else (0.0, 0.0, 0.0)
+                if SHOT_VEL_MODE == "zero":
+                    vel = (0.0, 0.0, 0.0)
+                elif SHOT_VEL_MODE == "shipvel":
+                    mag = (shipvel[0]**2 + shipvel[1]**2 + shipvel[2]**2) ** 0.5
+                    if mag > 1.0:
+                        vel = tuple(c / mag * SHOT_SPEED for c in shipvel)
+                    else:                       # ~stationary -> fall back to orientation
+                        vel = tuple(c * SHOT_SPEED for c in quat_forward(quat))
+                else:                           # "quat"
+                    vel = tuple(c * SHOT_SPEED for c in quat_forward(quat))
+                shot = repl_create_shot(shot_nid, SHOT_SPEC_IDX, owner_nid=NID_PLAYER,
+                                        shooter_nid=NID_SHIP, target_nid=-1,
+                                        pos=pos, quat=quat, vel=vel, scalar=1.0)
+                log(f"  [server][SEC] shot-event widx={ev['widx']} tgt={ev['target']} "
+                    f"-> spawn nid={shot_nid} idx={SHOT_SPEC_IDX} mode={SHOT_VEL_MODE} "
+                    f"pos={tuple(round(c,1) for c in pos)} vel={tuple(round(c,1) for c in vel)} "
+                    f"shipvel={tuple(round(c,1) for c in shipvel)} "
+                    f"fwd={tuple(round(c,2) for c in quat_forward(quat))}: {shot.hex()}")
+                send_msg(conn, shot)
+                shot_nid += 1
+                continue
 
             # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
             if data[:3] == b"\x02\x01\x04" and not match_started:

@@ -1,0 +1,26 @@
+# Shot-pool vector probe (read-only, robust). Breaks at the BaseShotPool-vector
+# operator[] FUN_00428a70 (0x00428a70). __thiscall: ECX = the std::vector<BaseShotPool*>,
+# [ESP+4] = the index this call used. The vector layout is {?, dataBase@+4, ?}; operator[]
+# returns *(vec+4) + idx*4, so the pool-pointer array starts at *(ECX+4). Dumping it tells
+# us how many shot pools the deployed ship has and their pointers -> the torpedo's specIdx.
+# This fn runs every frame (HUD draws weapon ammo) so the bp hits almost immediately; the
+# vector contents are stable, so no need to fire.
+#
+# USAGE: launch, connect, deploy a BOMBER, fly for a second (HUD up). Bp auto-hits.
+break *0x00428a70
+cont
+echo ===== SHOT-POOL VECTOR operator[] HIT =====
+echo vector ptr (ECX):
+print $ecx
+echo vec+0:
+x/x ($ecx)
+echo vec+4 (data base = pool-ptr array):
+x/x ($ecx+4)
+echo vec+8:
+x/x ($ecx+8)
+echo index used this call ([ESP+4]):
+x/x ($esp+4)
+echo ===== pool-ptr array (16 words from data base) =====
+x/16x *(int*)($ecx+4)
+delete 1
+cont
