@@ -1,0 +1,58 @@
+# Launch-tube extractor (read-only). Breaks at the carrier-spec loader's "spawn"-bone
+# push: FUN_004e7ca0 @ 0x004e7fe2 = `CALL FUN_004f47f0(spec+0x5c, EAX)` where EAX =
+# the bone transform extracted by FUN_004269f0 just above. We dump 16 dwords at EAX so
+# we can see whether it's a bare vec3 (tube local position) or a full 4x4 matrix (the
+# translation row would be the last 3 of 16). Each hit = one launch tube; carrier specs
+# load at BOOT so no connection is needed. ECX (spec+0x5c) identifies which carrier's
+# list, so consecutive same-ECX hits belong to the same carrier.
+break *0x004e7fe2
+cont
+echo ===== TUBE 1 (ECX=spec+0x5c, EAX=xform) =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 2 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 3 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 4 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 5 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 6 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 7 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 8 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 9 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 10 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 11 =====
+print $ecx
+x/16x $eax
+cont
+echo ===== TUBE 12 =====
+print $ecx
+x/16x $eax
+delete 1
+cont

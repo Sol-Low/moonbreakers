@@ -17,7 +17,7 @@ Replicator wire format (server → client):
     → obj_type=1 is roids::Player; adding one Player populates RoidsWorld+0x134
       and triggers state machine 1→2 (Idle→Lobby)
 """
-import socket, threading, struct, time, sys, os, json, glob
+import socket, threading, struct, time, sys, os, json, glob, random, math
 
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gs_stub.log")
 
@@ -111,6 +111,26 @@ def repl_create_carrier(net_id, team_idx=0, pos=(0.0, 0.0, 0.0),
         payload += struct.pack("<f", f)
     return vle(1) + vle(net_id) + vle(OBJ_CARRIER) + payload
 
+def repl_create_rock(net_id, spec_sel=1, pos=(0.0, 0.0, 0.0),
+                     quat=(0.0, 0.0, 0.0, 1.0), scale=(1.0, 1.0, 1.0)):
+    """Asteroid/rock create (obj_type=2). Rock::Deserialize (vtable[5]=0x48aaf0,
+    rock.cpp) decoded 2026-06-04. Wire (static rock, NO dirty byte):
+      [1B specSel][1B dynamicFlag=0][3f pos][4f quat][3f vec3]
+    specSel selects the rock spec: 0 -> speclib+0x84 = the DEFAULT moon spec;
+    N -> speclib->rocks[N-1]. The rocks vector (filled in FUN_004ef740 order,
+    moon stored separately at +0x84) is:
+      1=asteroid_01 2=asteroid_02 3=asteroid_03 4=asteroid_04 5=asteroid_05
+      6=asteroid_06 7=fogcloud   (0=moon).
+    dynamicFlag=1 would switch to the 6-float linear/angular-velocity layout;
+    we keep 0 (static field rock). The trailing vec3 is passed to FUN_0048a130 as
+    the model's 3rd transform arg (treated as scale here; (1,1,1)=stock size).
+    Final FUN_0048a130(spec,&pos,&quat,&vec3) builds the .papa mesh + LOD."""
+    p = bytes([spec_sel & 0xFF, 0x00])       # spec selector + static flag
+    p += struct.pack("<3f", *pos)
+    p += struct.pack("<4f", *quat)
+    p += struct.pack("<3f", *scale)
+    return vle(1) + vle(net_id) + vle(OBJ_ROCK) + p
+
 # --- Per-ship wire-config table -------------------------------------------------
 # The 10 config floats (ship+0x424..0x448) are authoritative from gs_stub. Only 3
 # differ per ship and matter for feel: maxSpeed (0x424 throttle cap + launch fling),
@@ -152,7 +172,8 @@ def _load_ship_cfg(specs_dir=SPECS_DIR):
 
 SHIP_CFG = _load_ship_cfg()
 
-def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
+def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
+                     pos=None, orient=None):
     """Ship create (obj_type=4) — spawn the local player's flyable ship.
     Client Ship::Deserialize (debug FUN_00533380) first-time read order:
       [VLE dirty][VLE spec_len][spec][VLE owner_nid+1][10x4B config floats]
@@ -164,9 +185,18 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     owner_nid+1 -> FUN_004e9540(owner_nid) -> Player; an owner == LOCAL player makes
     this the local/followed ship. spec_name is the json config.ID (e.g. LT_FTR_1_GOV)."""
     nb = spec_name.encode()
-    dirty = 0x01 if ship_state else 0x00
+    # dirty bits (Ship::Deserialize FUN_00533380): 0x01=launch-state byte,
+    # 0x10=position vec3, 0x40=orientation quat (else identity). Spawning at a tube
+    # needs 0x10 (and 0x40 to face out). NOTE: any of bits 0x7e (incl. pos 0x10)
+    # triggers the movement-apply block, which reads ONE extra interp float — so a
+    # positioned create ends with that trailing float. This matches the real server
+    # protocol (our old no-position create was the anomaly that spawned ships at 0,0,0).
+    dirty = 0x00
+    if ship_state: dirty |= 0x01
+    if pos is not None: dirty |= 0x10
+    if orient is not None: dirty |= 0x40
     p = vle(1) + vle(net_id) + vle(OBJ_SHIP)
-    p += bytes([dirty])              # dirty flags (0x01 -> trailing ship+0xf8 byte)
+    p += bytes([dirty])              # dirty flags
     p += vle(len(nb)) + nb            # spec name (json config.ID)
     p += vle(owner_nid + 1)          # owner = net_id + 1 (0 = none)
     # 10x4B config-floats block, ship+0x424..0x448 (Ship::Deserialize FUN_00533380).
@@ -197,8 +227,16 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0):
     # safe constants (launch scalars + no-upgrade weapon mults = 1.0).
     cfg = SHIP_CFG.get(spec_name, DEFAULT_CFG)
     p += struct.pack("<10f", *cfg)
+    # Field order in Deserialize: pos (0x10), orient (0x40), state byte (0x1),
+    # then the 0x7e movement block's leading interp float (present iff dirty & 0x7e).
+    if pos is not None:
+        p += struct.pack("<3f", *pos)
+    if orient is not None:
+        p += struct.pack("<4f", *orient)
     if ship_state:
         p += bytes([ship_state & 0xFF])   # ship+0xf8 launch-state (dirty 0x1)
+    if dirty & 0x7e:
+        p += struct.pack("<f", 0.0)       # movement-apply block interp scalar
     return p
 
 def repl_update_ship_state(net_id, state):
@@ -351,9 +389,49 @@ NID_CARRIER2 = 4  # second (pirate) Carrier, team_idx 1
 # comes from world+0xf8[team_idx]; the MCO state's team2 byte (+0x128) sets team-2's
 # faction (government=0, pirates=1 per the adjacent faction strings @0x915810/1c).
 PIRATE_CARRIER     = True
-PIRATE_CARRIER_POS = (0.0, 0.0, 3000.0)  # offset from the gov carrier; tune to taste
-TEAM1_FACTION      = 0   # government
-TEAM2_FACTION      = 1   # pirates
+# Carriers face off on OPPOSITE horizontal sides at the SAME height. +Z is "up" in
+# this game (pirate carrier at (0,0,3000) rendered "way above"), so we separate the
+# two carriers along X and keep Z equal -> they sit side-by-side, same altitude, easy
+# to read. (Was stacked vertically when they differed only in Z.)
+CARRIER_SEPARATION = 8000.0
+GOV_CARRIER_POS    = (-CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 0, left
+PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
+# Faction-slot mapping is INVERTED vs the MCO byte order (observed 2026-06-04 s17):
+# the MCO team1 byte drives world+0xf8[1] and team2 drives world+0xf8[0]. The player's
+# carrier is team_idx 0 (= world+0xf8[0]), so slot 0 must be government. Hence team2=gov.
+TEAM1_FACTION      = 1   # MCO team1 byte -> world+0xf8[1] = enemy carrier (+X) = pirates
+TEAM2_FACTION      = 0   # MCO team2 byte -> world+0xf8[0] = player carrier (-X) = government
+
+# ★2026-06-04 s16: replicate an asteroid field (obj_type=2 Rock). The real maps
+# place rocks via server-side "factory" routines (rock-field/broken-moon/broadsides,
+# FUN_0045ccf0 -> FUN_0045f6e0 etc). Those factories are PROCEDURAL random scatter
+# (FUN_00460b10 loops N times, random box pos via FUN_00411060, type-filtered spec
+# via FUN_00460d30), NOT static placement files — so "using a map" = reproducing its
+# recipe here. gs_stub is the server, so we send the Rock creates directly.
+# specSel: 0 = moon (LARGE, speclib+0x84) ; 1..6 = asteroid_01..06 ; 7 = fogcloud.
+#
+# rock-field recipe (decoded from FUN_0045f6e0 + box globals @0x900cac..):
+#   FUN_00460b10(75) + FUN_00460b10(200) type-filtered asteroid scatter in a wide,
+#   vertically-thin SLAB (~±4000-7500 horizontal, ~±75 vertical) + 2 large features.
+# We mirror that: a thin asteroid slab (NO moons mixed in) + a few distant moons.
+ASTEROID_FIELD   = True
+NID_ROCK_BASE    = 200   # rock net_ids 200.. (above shots @100..)
+ASTEROID_COUNT   = 200   # asteroids in the slab (real rock-field ≈ 275)
+# Per-axis half-extents of the slab. +Z is "up", so the belt plane is wide in X/Y and
+# THIN in Z (flattened vertically). Mirrors the real rock-field box: wide horizontal,
+# flat vertical. X spans past both carriers (±4000) so the field fills between them.
+ASTEROID_EXTENT  = (6000.0, 6000.0, 700.0)
+MOON_COUNT       = 2     # large bodies placed separately + far (NOT in the scatter)
+MOON_DISTANCE    = 6000.0  # roughly how far out the moons sit
+# The trailing vec3 in Rock::Deserialize is ANGULAR VELOCITY (spin rad/s), NOT scale
+# (confirmed 2026-06-04: (1,1,1) made every rock tumble fast). Size comes from the
+# spec. Give each rock a small random spin for life; 0.0 = dead still.
+ASTEROID_SPIN_MAX = 0.12  # max |rad/s| per axis, randomized per rock
+MOON_SPIN_MAX     = 0.02  # moons turn very slowly
+ASTEROID_SEED    = 1337  # deterministic layout so reconnects look identical
+# Rocks COLLIDE (confirmed 2026-06-04), so keep a generous clear bubble around BOTH
+# carriers' launch zones or the player gets boxed in at spawn.
+ASTEROID_CLEAR_BUBBLE = 1200.0  # min distance from each carrier
 
 # Experimental: replicate a Carrier after match entry to probe world+0xf8.
 CARRIER_PROBE = True
@@ -451,13 +529,52 @@ LAUNCH_BACKSTOP_DELAY = 10.0 # client doesn't self-advance. MUST be longer than 
                              # client's own tube launch (ship+0xfc) or it cuts the tube
                              # short and hands over control mid-tube at low speed.
 
+# ★2026-06-04 s17: spawn the ship AT a real carrier launch tube instead of origin.
+# Tubes are "spawn"-named bones in the carrier .papa, collected into carrier_spec+0x5c
+# by FUN_004e7ca0. Extracted the 12 gov-carrier tube LOCAL positions via winedbg
+# (wdbg/cmds_tubes.txt, bp 0x4e7fe2, read the vec3 at EAX). World pos = carrier world
+# pos + carrier_rot * tube_local; with the carrier created at identity orientation we
+# add the local offset directly. Player is assigned a tube; world spawn = carrier + tube.
+SHIP_SPAWN_AT_CARRIER = True
+CARRIER_TUBES = [
+    (197.6, -12.4, -21.4), (158.8, -12.4, -21.4), (120.0, -12.5, -21.4), (81.1, -12.5, -21.4),
+    (-79.7, -12.5, -21.4), (-118.5, -12.5, -21.4), (-157.3, -12.5, -21.4), (-196.2, -12.5, -21.4),
+    (197.6, 26.5, -21.4), (158.8, 26.5, -21.4), (120.0, 26.5, -21.4), (81.1, 26.5, -21.4),
+]
+SHIP_TUBE_INDEX = 0   # which tube the local player launches from (0..11)
+
+# ★2026-06-04 s18: target dummies to verify combat (weapons hit / projectiles fly).
+# Enemy-visual Ships (pirate spec, identical stats), FLYING + stationary, no owner.
+# Placed as a BRACKET around the local player's launch point (all sides except toward
+# the carrier) so at least one is visible right after launch regardless of launch
+# facing — and which one the player sees tells us the launch direction. net_ids 300+.
+DUMMY_TARGETS  = True
+DUMMY_SPEC     = "LT_FTR_1_PIR"   # pirate mamba (visual enemy; same stats as gov)
+NID_DUMMY_BASE = 300
+DUMMY_RELATIVE_TO_SPAWN = True
+DUMMY_BRACKET  = 500.0            # distance from the launch point to each dummy
+# offsets (×DUMMY_BRACKET) around the launch point: +X, +Y, -Y, +Z(up), -Z(down).
+# -X is omitted (it points back into the carrier hull).
+DUMMY_OFFSETS = [
+    ( 1.0,  0.0,  0.0),
+    ( 0.0,  1.0,  0.0),
+    ( 0.0, -1.0,  0.0),
+    ( 0.0,  0.0,  1.0),
+    ( 0.0,  0.0, -1.0),
+]
+
 def send_launch_sequence(conn, net_id, spec, owner_nid):
     """Authentic launch: create docked (state 2) -> LAUNCHING (3); client runs the tube
     motion + self-transitions to FLYING (1). Force-1 backstop after BACKSTOP_DELAY."""
+    spawn_pos = None
+    if SHIP_SPAWN_AT_CARRIER:
+        tx, ty, tz = CARRIER_TUBES[SHIP_TUBE_INDEX % len(CARRIER_TUBES)]
+        cx, cy, cz = GOV_CARRIER_POS
+        spawn_pos = (cx + tx, cy + ty, cz + tz)
     ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
-                            ship_state=LAUNCH_SEQ_CREATE)
+                            ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos)
     log(f"  [server][LAUNCH] create Ship nid={net_id} ({spec!r}) "
-        f"state={LAUNCH_SEQ_CREATE}: {ship.hex()}")
+        f"state={LAUNCH_SEQ_CREATE} pos={spawn_pos}: {ship.hex()}")
     send_msg(conn, ship)
     for st in LAUNCH_SEQ_STATES:
         time.sleep(LAUNCH_SEQ_DELAY)
@@ -500,7 +617,10 @@ def handle(conn, addr):
         # Step 3b: create Skybox (obj_type=8) with cubemap name embedded.
         # Skybox::Deserialize (vtable[5]=0x477b90) reads the name FROM the
         # create message and loads the starfield cubemap.
-        sky_msg = repl_create_skybox(NID_SKYBOX, "/roids/specs/skyboxes/starcube3.json")
+        # Skybox lookup key = the json "id" ("starcube3"), NOT the path — the spec
+        # registry (FUN_004eef80) is keyed by id; sending the path silently fails the
+        # resolve -> no cubemap + no scene lights (black + very dark). 2026-06-04.
+        sky_msg = repl_create_skybox(NID_SKYBOX, "starcube3")
         log(f"  [repl] creating Skybox net_id={NID_SKYBOX}: {sky_msg.hex()}")
         send_msg(conn, sky_msg)
 
@@ -515,8 +635,8 @@ def handle(conn, addr):
         # Step 4: create Carrier (obj_type=3) BEFORE the player so world+0xf8[0]
         # exists for the player's carrier assignment. This also spawns the hangar.
         if CARRIER_PROBE:
-            car_msg = repl_create_carrier(NID_CARRIER, team_idx=0)
-            log(f"  [repl] creating Carrier net_id={NID_CARRIER}: {car_msg.hex()}")
+            car_msg = repl_create_carrier(NID_CARRIER, team_idx=0, pos=GOV_CARRIER_POS)
+            log(f"  [repl] creating Carrier net_id={NID_CARRIER} pos={GOV_CARRIER_POS}: {car_msg.hex()}")
             send_msg(conn, car_msg)
             time.sleep(0.3)
 
@@ -527,6 +647,88 @@ def handle(conn, addr):
             log(f"  [repl] creating PIRATE Carrier net_id={NID_CARRIER2} "
                 f"team=1 pos={PIRATE_CARRIER_POS}: {pcar.hex()}")
             send_msg(conn, pcar)
+            time.sleep(0.3)
+
+        # Step 4c: build a rock-field-style environment (obj_type=2 Rock), mirroring
+        # the real server factory's recipe: a wide, vertically-thin asteroid SLAB
+        # (no moons mixed in) plus a few large moons placed separately and far out.
+        # Deterministic RNG so the layout is stable across reconnects; rocks are kept
+        # clear of both carriers' launch zones.
+        if ASTEROID_FIELD:
+            rng = random.Random(ASTEROID_SEED)
+            ex, ey, ez = ASTEROID_EXTENT
+            bubble2 = ASTEROID_CLEAR_BUBBLE * ASTEROID_CLEAR_BUBBLE
+            nid = NID_ROCK_BASE
+
+            def _clear(px, py, pz):
+                # outside the clear bubble of BOTH carriers?
+                for cx, cy, cz in (GOV_CARRIER_POS, PIRATE_CARRIER_POS):
+                    dx, dy, dz = px - cx, py - cy, pz - cz
+                    if dx*dx + dy*dy + dz*dz < bubble2:
+                        return False
+                return True
+
+            def _rand_quat():
+                q = [rng.gauss(0, 1) for _ in range(4)]
+                qn = math.sqrt(sum(c*c for c in q)) or 1.0
+                return tuple(c/qn for c in q)
+
+            def _spin(mx):
+                return tuple(rng.uniform(-mx, mx) for _ in range(3))
+
+            # --- asteroid slab (specSel 1..6, type-mixed like FUN_00460d30) ---
+            ast = 0
+            for _ in range(ASTEROID_COUNT):
+                rx = rng.uniform(-ex, ex)
+                ry = rng.uniform(-ey, ey)
+                rz = rng.uniform(-ez, ez)
+                if not _clear(rx, ry, rz):
+                    continue
+                rock = repl_create_rock(nid, spec_sel=rng.randint(1, 6),
+                                        pos=(rx, ry, rz), quat=_rand_quat(),
+                                        scale=_spin(ASTEROID_SPIN_MAX))
+                send_msg(conn, rock)
+                nid += 1
+                ast += 1
+
+            # --- a few large moons, placed separately and far (the map "features") ---
+            moons = 0
+            for _ in range(MOON_COUNT):
+                for _try in range(20):
+                    ang = rng.uniform(0, 2 * math.pi)
+                    dist = MOON_DISTANCE * rng.uniform(0.8, 1.2)
+                    mx = math.cos(ang) * dist          # horizontal plane = X/Y (Z up)
+                    my = math.sin(ang) * dist
+                    mz = rng.uniform(-ez, ez)          # modest vertical spread
+                    if _clear(mx, my, mz):
+                        break
+                rock = repl_create_rock(nid, spec_sel=0,  # moon (LARGE default spec)
+                                        pos=(mx, my, mz), quat=_rand_quat(),
+                                        scale=_spin(MOON_SPIN_MAX))
+                send_msg(conn, rock)
+                nid += 1
+                moons += 1
+
+            log(f"  [repl] rock-field: {ast} asteroids + {moons} moons "
+                f"(nid {NID_ROCK_BASE}..{nid-1}) slab={ASTEROID_EXTENT}")
+            time.sleep(0.3)
+
+        # Step 4d: target dummies — enemy-visual Ships parked in the arena so we can
+        # verify weapons connect. owner_nid=-1 -> owner field 0 (no player); state 1 =
+        # FLYING (free in space, not docked); no velocity sent -> stationary.
+        if DUMMY_TARGETS:
+            tx, ty, tz = CARRIER_TUBES[SHIP_TUBE_INDEX % len(CARRIER_TUBES)]
+            gx, gy, gz = GOV_CARRIER_POS
+            base = (gx + tx, gy + ty, gz + tz)   # the local player's launch point
+            for i, (ox, oy, oz) in enumerate(DUMMY_OFFSETS):
+                dpos = (base[0] + ox * DUMMY_BRACKET,
+                        base[1] + oy * DUMMY_BRACKET,
+                        base[2] + oz * DUMMY_BRACKET)
+                d = repl_create_ship(NID_DUMMY_BASE + i, spec_name=DUMMY_SPEC,
+                                     owner_nid=-1, ship_state=1, pos=dpos)
+                log(f"  [repl] dummy target nid={NID_DUMMY_BASE+i} "
+                    f"({DUMMY_SPEC}) pos={dpos}: {d.hex()}")
+                send_msg(conn, d)
             time.sleep(0.3)
 
         # Step 5: create Player (obj_type=1, net_id=1) WITH carrier assignment.

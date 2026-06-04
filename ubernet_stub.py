@@ -179,6 +179,65 @@ _CATALOG = [
 
 _VIRTUAL_CURRENCY = {"UN": 999999}
 
+# ── Persistent player profile ────────────────────────────────────────────────────
+# The game stores account progress as Profile "CustomizationData" key/value pairs:
+#   - HELPID_*  tutorial/help "seen" flags (Value "1" once dismissed) -> persisting
+#     these stops the tutorial prompts reappearing every launch
+#   - settings: GraphicsDetail, MusicVolume, SoundFXVolume, VoiceoverVolume, region
+#   - UI state: SMARTUI_LastGroupSelected
+# It WRITES them via POST /GC/Profile/Update and READS them via GET /GC/Profile. We
+# persist to a JSON file so progress survives restarts (keyed by UberId for future
+# multi-account support; currently a single account "1" = Player1).
+PROFILE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ubernet_profile.json")
+_profile_lock = threading.Lock()
+
+# Fresh-profile defaults: mark every known first-time/help prompt as already seen so a
+# brand-new save starts with tutorials OFF (evergreen). Any HELPID not listed here just
+# appears once and then persists after the game posts it dismissed.
+_DEFAULT_HELP_SEEN = {
+    "HELPID_Main_Menu_First_Time": "1",
+    "HELPID_First_Time_Instructions": "1",
+    "HELPID_Hangar_First_Time": "1",
+    "HELPID_Lobby_First_Time": "1",
+    "HELPID_Options_First_Time": "1",
+    "HELPID_Upgrades_First_Time": "1",
+    "HELPID_Light_Fighter_Description": "1",
+    "HELPID_Medium_Fighter_Description": "1",
+    "HELPID_Heavy_Fighter_Description": "1",
+    "HELPID_Bomber_Description": "1",
+    "HELPID_Carrier_Assault_Description": "1",
+}
+
+def _load_profiles() -> dict:
+    try:
+        with open(PROFILE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        # No save yet -> seed the single account with tutorials pre-dismissed.
+        return {"1": {"CustomizationData": dict(_DEFAULT_HELP_SEEN),
+                      "KeyBindings": [], "ProfileItems": []}}
+
+_PROFILES = _load_profiles()   # { uber_id: {"CustomizationData": {name: value}, "KeyBindings": [...], "ProfileItems": [...]} }
+
+def _profile_for(uber_id: str) -> dict:
+    p = _PROFILES.setdefault(str(uber_id), {})
+    p.setdefault("CustomizationData", {})   # stored as {name: value} for upsert
+    p.setdefault("KeyBindings", [])
+    p.setdefault("ProfileItems", [])
+    return p
+
+def _save_profiles():
+    try:
+        tmp = PROFILE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_PROFILES, f, indent=2)
+        os.replace(tmp, PROFILE_FILE)
+    except Exception as e:
+        _log(f"[profile] save failed: {e}")
+
+def _custom_as_list(p: dict) -> list:
+    return [{"Name": n, "Value": v} for n, v in p["CustomizationData"].items()]
+
 
 class UberNetStub(BaseHTTPRequestHandler):
     # HTTP/1.1 — keep-alive; curl reuses one connection (game opened all reqs on one).
@@ -302,6 +361,26 @@ class UberNetStub(BaseHTTPRequestHandler):
             return
 
         if "Profile/Update" in self.path:
+            try:
+                req = json.loads(body) if body else {}
+            except Exception:
+                req = {}
+            with _profile_lock:
+                p = _profile_for("1")   # single account for now (UberId "1")
+                # CustomizationData is sent as a list of {Name, Value}; the game often
+                # posts only the changed entries, so UPSERT by Name rather than replace.
+                for entry in (req.get("CustomizationData") or []):
+                    name = entry.get("Name")
+                    if name is not None:
+                        p["CustomizationData"][name] = entry.get("Value")
+                # KeyBindings / ProfileItems: replace when the game sends a non-empty set.
+                if req.get("KeyBindings"):
+                    p["KeyBindings"] = req["KeyBindings"]
+                if req.get("ProfileItems"):
+                    p["ProfileItems"] = req["ProfileItems"]
+                _save_profiles()
+                ncustom = len(p["CustomizationData"])
+            _log(f"  [profile] saved (CustomizationData keys={ncustom})")
             self.send_json(200, {"result": "Success"}, seq)
             return
 
@@ -388,12 +467,15 @@ class UberNetStub(BaseHTTPRequestHandler):
                 _log(f"  [DEBUG_HOLD] Profile paused {DEBUG_HOLD}s")
                 time.sleep(DEBUG_HOLD)
                 _log(f"  [DEBUG_HOLD] Releasing Profile")
-            self.send_json(200, {
-                "result":            "Success",
-                "ProfileItems":      [],
-                "CustomizationData": [],
-                "KeyBindings":       [],
-            }, seq)
+            with _profile_lock:
+                p = _profile_for("1")
+                resp = {
+                    "result":            "Success",
+                    "ProfileItems":      list(p["ProfileItems"]),
+                    "CustomizationData": _custom_as_list(p),
+                    "KeyBindings":       list(p["KeyBindings"]),
+                }
+            self.send_json(200, resp, seq)
             return
 
         if "GetTitleData" in self.path:
