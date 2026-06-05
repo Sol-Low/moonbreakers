@@ -255,6 +255,28 @@ def repl_update_ship_state(net_id, state):
     Wire: [1][net_id][0x01 dirty][state byte]."""
     return vle(1) + vle(net_id) + bytes([0x01, state & 0xFF])
 
+def repl_update_ship_transform(net_id, pos, orient):
+    """Ship TRANSFORM UPDATE (server->client) for a REMOTE ship: type-1 update routed to
+    Ship::Deserialize (client-apply path), NOT the [2][nid][00] state stream (that runs
+    Ship::serverProcessMessage which asserts isServer -> crashes a client). DIAG showed
+    vecC@off32 is the SMOOTH world position (use it); vecD velocity is mis-scaled (real
+    motion ~167/s vs vecD~38) so integrating it dead-reckons the remote ship off. So we
+    ZERO the velocity (kill dead-reckon) and PIN both position fields to the smooth pos
+    every frame: 0x10 (FUN_00536d90, vecC field) AND 0x100 (FUN_0040bb90, ship+0x16c) —
+    covers whichever the renderer uses. Plus 0x40 orientation.
+    Deserialize field order (FUN_00533380) for dirty 0x170: 0x10 3f pos (pre-block),
+    0x40 4f orient (pre-block); 0x7e block -> 1f interp lead, 0x20 3f vel; then 0x100 3f
+    pos. dirty 0x170 >= 0x80 -> VLE-encoded.
+    Wire: [1][nid][vle 0x170][3f pos][4f orient][1f interp][3f vel=0][3f pos]."""
+    dirty = 0x10 | 0x20 | 0x40 | 0x100
+    p = vle(1) + vle(net_id) + vle(dirty)
+    p += struct.pack("<3f", *pos)            # 0x10  vecC field
+    p += struct.pack("<4f", *orient)         # 0x40  orientation
+    p += struct.pack("<f", 0.0)              # 0x7e block leading interp float
+    p += struct.pack("<3f", 0.0, 0.0, 0.0)   # 0x20  velocity = 0 (no dead-reckon)
+    p += struct.pack("<3f", *pos)            # 0x100 ship+0x16c render position
+    return p
+
 def repl_create_shot(net_id, spec_idx, owner_nid, shooter_nid, target_nid,
                      pos, quat, vel, scalar=1.0):
     """NetPersistentShot CREATE (obj_type=OBJ_SHOT=5) — spawn a secondary-weapon
@@ -278,7 +300,7 @@ def repl_create_shot(net_id, spec_idx, owner_nid, shooter_nid, target_nid,
     p += struct.pack("<f", scalar)
     return p
 
-def parse_ship_state(data):
+def parse_ship_state(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
     """Parse a client->server ship-state stream msg [2][NID_SHIP=5][00][...] (86 bytes),
     reversed from Ship state reader FUN_00533c10. Returns a dict of the fields we need
     to spawn a shot at the ship. Byte layout (after the 3-byte header):
@@ -289,7 +311,7 @@ def parse_ship_state(data):
       off74 vec3 @ship+0x16c  (direct position field)
     vec C and the off74 vec are both large (position-like); off74 = ship+0x16c is the
     likely authoritative position. Returns None if too short."""
-    if len(data) < 86 or data[:3] != bytes([0x02, NID_SHIP, 0x00]):
+    if len(data) < 86 or data[:3] != bytes([0x02, ship_nid, 0x00]):
         return None
     f = lambda off: struct.unpack_from("<f", data, off)[0]
     vec = lambda off: (f(off), f(off + 4), f(off + 8))
@@ -313,13 +335,13 @@ def _read_zz(data, off):
     u, off = _read_vle(data, off)
     return ((u >> 1) ^ -(u & 1)), off
 
-def parse_shot_event(data):
-    """Parse a client->server Ship SHOT-EVENT [2][NID_SHIP=5][02][...] (the ACTUAL
+def parse_shot_event(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
+    """Parse a client->server Ship SHOT-EVENT [2][shipNid][02][...] (the ACTUAL
     weapon fire, incl. torpedo). Reversed from Ship::serverProcessMessage subtype 2
     = FUN_00535a90: [zz weaponIdx][zz targetNid, -1=none][3f pos][4f quat]. The fire
     message carries the muzzle position + orientation, so we can spawn a projectile
     right here. (op7 [2][1][07] is only the fire-REQUEST, spammed during cooldown.)"""
-    if len(data) < 5 or data[:3] != bytes([0x02, NID_SHIP, 0x02]):
+    if len(data) < 5 or data[:3] != bytes([0x02, ship_nid, 0x02]):
         return None
     off = 3
     widx, off = _read_zz(data, off)
@@ -563,14 +585,74 @@ DUMMY_OFFSETS = [
     ( 0.0,  0.0, -1.0),
 ]
 
-def send_launch_sequence(conn, net_id, spec, owner_nid):
+# ── Multiplayer: shared client registry + relay (s22) ───────────────────────────
+# Each connection = one player in ONE shared match. The static world (MCO, skybox,
+# carriers, rocks, dummies) is deterministic and recreated identically per connection
+# (same net_ids -> consistent across clients). What differs per client is its Player +
+# Ship net_ids; clients learn about each other via cross-broadcast, and each client's
+# ship-state stream is relayed to the others so everyone sees everyone move.
+MULTIPLAYER = True
+MP_SHIPS = True                    # share+relay ships between clients (see each other
+                                   # fly). If a ship-handling bug crashes clients, set
+                                   # False for a stable lobby-only baseline.
+
+_clients = []                      # list[ClientState] currently connected
+_clients_lock = threading.Lock()
+_slot_seq = [0]                    # monotonically increasing slot allocator
+
+class ClientState:
+    def __init__(self, conn, addr):
+        self.conn = conn
+        self.addr = addr
+        with _clients_lock:
+            self.slot = _slot_seq[0]
+            _slot_seq[0] += 1
+        # SELF ids: EVERY client is net_id 1 (player) / 5 (ship) in its OWN view — the
+        # proven single-player path. The engine assumes the local player is net_id 1
+        # (s22: a slot at player_nid=21 asserted/crashed on deploy after "Creating
+        # hangar"). So each client sends/receives its own objects as 1/5, and we give
+        # it distinct REMOTE ids for how the OTHER clients see it; the relay translates
+        # 5 -> rship when forwarding so everyone has a consistent, collision-free view.
+        self.player_nid = 1
+        self.ship_nid = 5
+        self.rplayer = 2000 + self.slot   # how others see this client's player
+        self.rship   = 2100 + self.slot   # how others see this client's ship
+        self.name = PLAYER_NAME if self.slot == 0 else f"Player{self.slot + 1}"
+        self.carrier_idx = 0          # all on the gov carrier for now (spawn together)
+        self.tube = self.slot % len(CARRIER_TUBES)
+        self.spec = SHIP_SPEC
+        self.deployed = False
+        self.spawn_pos = None
+        self.alive = True
+
+def _player_create_msg(nid, name, carrier_idx):
+    """[1][nid][OBJ_PLAYER][dirty=0x02][name][zigzag carrier_idx]. Used both for a
+    client's own player (nid=1) and for remote players (nid=rplayer, no op0)."""
+    nb = name.encode()
+    return (vle(1) + vle(nid) + vle(OBJ_PLAYER)
+            + vle(0x02) + vle(len(nb)) + nb + zigzag(carrier_idx))
+
+def _remote_ship_msg(cl):
+    """Plain FLYING ship create (REMOTE ids) so OTHER clients see cl's ship — no launch
+    sequence / op2 / op3 (those are the owning client's local UI only)."""
+    return repl_create_ship(cl.rship, spec_name=cl.spec,
+                            owner_nid=cl.rplayer, ship_state=1, pos=cl.spawn_pos)
+
+def _broadcast_others(cl, msg):
+    """Send a framed message to every connected client except cl."""
+    if not MULTIPLAYER:
+        return
+    with _clients_lock:
+        others = [c for c in _clients if c is not cl and c.alive]
+    for c in others:
+        try:
+            send_msg(c.conn, msg)
+        except Exception as e:
+            log(f"  [mp] broadcast -> slot{c.slot} failed: {e}")
+
+def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos):
     """Authentic launch: create docked (state 2) -> LAUNCHING (3); client runs the tube
     motion + self-transitions to FLYING (1). Force-1 backstop after BACKSTOP_DELAY."""
-    spawn_pos = None
-    if SHIP_SPAWN_AT_CARRIER:
-        tx, ty, tz = CARRIER_TUBES[SHIP_TUBE_INDEX % len(CARRIER_TUBES)]
-        cx, cy, cz = GOV_CARRIER_POS
-        spawn_pos = (cx + tx, cy + ty, cz + tz)
     ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
                             ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos)
     log(f"  [server][LAUNCH] create Ship nid={net_id} ({spec!r}) "
@@ -596,6 +678,11 @@ def send_launch_sequence(conn, net_id, spec, owner_nid):
 def handle(conn, addr):
     log(f"[CONN] {addr}")
     conn.settimeout(300)  # was 30 — too short for slow menu/hangar navigation
+    cl = ClientState(conn, addr)
+    with _clients_lock:
+        _clients.append(cl)
+    log(f"[mp] client slot={cl.slot} player_nid={cl.player_nid} ship_nid={cl.ship_nid} "
+        f"name={cl.name!r} tube={cl.tube} (connected={len(_clients)})")
     try:
         # Step 1: read login ticket
         msg = recv_msg(conn)
@@ -737,14 +824,12 @@ def handle(conn, addr):
         # field; name_len=0. The on-carrier local setup is skipped here (player+0x46
         # not yet set) and runs later when op0 sets local.
         if CARRIER_ASSIGN:
-            # [1][nid][objtype=1][dirty=0x02][name_len][name][zigzag carrier_idx=0]
-            name = PLAYER_NAME.encode()
-            player_msg = (vle(1) + vle(NID_PLAYER) + vle(OBJ_PLAYER)
-                          + vle(0x02) + vle(len(name)) + name + zigzag(0))
-            log(f"  [repl] creating Player+carrier net_id={NID_PLAYER} ({PLAYER_NAME!r}): {player_msg.hex()}")
+            # [1][nid][objtype=1][dirty=0x02][name_len][name][zigzag carrier_idx]
+            player_msg = _player_create_msg(cl.player_nid, cl.name, cl.carrier_idx)
+            log(f"  [repl] creating Player+carrier net_id={cl.player_nid} ({cl.name!r}): {player_msg.hex()}")
         else:
-            player_msg = repl_create(net_id=NID_PLAYER, obj_type=1)
-            log(f"  [repl] creating Player net_id={NID_PLAYER}: {player_msg.hex()}")
+            player_msg = repl_create(net_id=cl.player_nid, obj_type=1)
+            log(f"  [repl] creating Player net_id={cl.player_nid}: {player_msg.hex()}")
         send_msg(conn, player_msg)
         time.sleep(0.3)
 
@@ -753,10 +838,25 @@ def handle(conn, addr):
         # set; the lobby UI (lobby_ui.cpp) asserts mPlayer when it's created, so the
         # local player MUST be known before the Lobby/Match phase builds its UI.
         # player+0x48 (carrier) is already set from the Player+carrier create above.
-        local_msg = repl_submsg(NID_PLAYER, bytes([0x00]))
-        log(f"  [repl] Player net_id={NID_PLAYER} LOCAL-assign (opcode 0): {local_msg.hex()}")
+        local_msg = repl_submsg(cl.player_nid, bytes([0x00]))
+        log(f"  [repl] Player net_id={cl.player_nid} LOCAL-assign (opcode 0): {local_msg.hex()}")
         send_msg(conn, local_msg)
         time.sleep(0.3)
+
+        # ── MP sync: introduce this client and the already-connected ones to each
+        # other. This client learns every other player (+ their ship if deployed);
+        # the others learn this new player. Ship broadcasts on deploy (below).
+        if MULTIPLAYER:
+            with _clients_lock:
+                others = [c for c in _clients if c is not cl and c.alive]
+            for c in others:
+                send_msg(conn, _player_create_msg(c.rplayer, c.name, c.carrier_idx))
+                log(f"  [mp] -> slot{cl.slot}: remote player {c.name!r} rnid={c.rplayer}")
+                if MP_SHIPS and c.deployed and c.spawn_pos is not None:
+                    send_msg(conn, _remote_ship_msg(c))
+                    log(f"  [mp] -> slot{cl.slot}: remote ship rnid={c.rship}")
+            _broadcast_others(cl, _player_create_msg(cl.rplayer, cl.name, cl.carrier_idx))
+            log(f"  [mp] announced player {cl.name!r} rnid={cl.rplayer} to {len(others)} other(s)")
 
         # Step 7: MCO world-state. The HumanUI screen state machine expects the
         # phase progression Idle->Lobby->Match (each transition fires
@@ -785,8 +885,8 @@ def handle(conn, addr):
         # ship-select UI / user drive the launch now that the menu should appear.
         if OP2_DEPLOY:
             time.sleep(1.0)
-            dep = repl_submsg(NID_PLAYER, player_deploy_ship(
-                spec_idx=0, owner_nid=NID_PLAYER, carrier_idx=0))
+            dep = repl_submsg(cl.player_nid, player_deploy_ship(
+                spec_idx=0, owner_nid=cl.player_nid, carrier_idx=cl.carrier_idx))
             log(f"  [repl][DEPLOY] Player op2 ship-deploy: {dep.hex()}")
             send_msg(conn, dep)
 
@@ -795,8 +895,9 @@ def handle(conn, addr):
         #   [2][nid=1][op][...]: op4 = READY (player+0x45 = val), op1 = team/spectator,
         #   op0 = "requested ship type" (the actual ship spawn request).
         match_started = False
-        ship_state = None       # last parsed [2][5][00] (pos/quat/vel) for shot spawn
-        shot_nid = SHOT_NID_BASE
+        ship_state = None       # last parsed [2][shipNid][00] (pos/quat/vel) for shot spawn
+        shot_nid = 1000 + cl.slot * 100   # per-client shot net_id range (avoid collisions)
+        _diag_n = 0             # frame counter for periodic state-field diagnostics
         while True:
             hdr = conn.recv(1)
             if not hdr:
@@ -819,16 +920,32 @@ def handle(conn, addr):
             # everything except the heartbeat + subtype-0 state flood so weapon fire is visible.
             is_heartbeat = (len(data) == 9 and data[0] == 0)
             is_shipstate = (len(data) >= 3 and data[0] == 0x02
-                            and data[1] == NID_SHIP and data[2] == 0x00)
+                            and data[1] == cl.ship_nid and data[2] == 0x00)
             if not (is_heartbeat or is_shipstate):
                 log(f"  ← msg {len(data)}b: {data.hex()} {data!r}")
 
             # Track the ship's live transform from its per-frame state stream so a
             # spawned shot can originate at the ship (not the world origin).
             if is_shipstate:
-                st = parse_ship_state(data)
+                st = parse_ship_state(data, cl.ship_nid)
                 if st:
                     ship_state = st
+                    # DIAG: every ~40 frames, dump the transform fields so we can see
+                    # if quat (orientation) changes when the player rotates + velocity mag.
+                    _diag_n += 1
+                    if _diag_n % 40 == 0:
+                        r = lambda v: tuple(round(c, 1) for c in v)
+                        log(f"  [diag] slot{cl.slot} pos={r(st['pos'])} vecC={r(st['vecC'])} "
+                            f"vecD={r(st['vecD'])} quat={tuple(round(c,3) for c in st['quat'])}")
+                    # MP RELAY: the raw [2][5][00] stream is client->server (runs
+                    # Ship::serverProcessMessage, asserts isServer -> crashes a client).
+                    # So convert it to a type-1 transform UPDATE on this client's REMOTE
+                    # ship id and send THAT to the others (Ship::Deserialize, client-safe).
+                    if MP_SHIPS:
+                        # pos = vecC (smooth world pos), pinned to both pos fields with
+                        # zeroed velocity so the remote ship can't dead-reckon off.
+                        upd = repl_update_ship_transform(cl.rship, st["vecC"], st["quat"])
+                        _broadcast_others(cl, upd)
 
             # SECONDARY-FIRE experiment: client sends [2][1][07] (Player op7, no payload)
             # on FireSecondary. Server-authoritative; gs_stub normally ignores it -> no
@@ -836,8 +953,8 @@ def handle(conn, addr):
             # (FUN_0047ca90) fires the secondary locally on receipt. If a projectile
             # appears -> trivial fix; if not -> the NetPersistentShot RepObj must be
             # server-created (full build). Toggle with SECONDARY_ECHO.
-            if SECONDARY_ECHO and data[:3] == b"\x02\x01\x07":
-                echo = repl_submsg(NID_PLAYER, bytes([0x07]))
+            if SECONDARY_ECHO and data[:3] == bytes([0x02, cl.player_nid, 0x07]):
+                echo = repl_submsg(cl.player_nid, bytes([0x07]))
                 log(f"  [server][SEC] op7 secondary-fire -> echo back: {echo.hex()}")
                 send_msg(conn, echo)
                 continue
@@ -846,8 +963,8 @@ def handle(conn, addr):
             # pos + orientation quat. Spawn a NetPersistentShot there with forward velocity
             # so a projectile renders. (specIdx -> shot-pool; 0..21 valid, iterate to match
             # the torpedo. target=-1: no lock, arena has no enemies.)
-            if SECONDARY_SPAWN and data[:3] == b"\x02\x05\x02":
-                ev = parse_shot_event(data)
+            if SECONDARY_SPAWN and data[:3] == bytes([0x02, cl.ship_nid, 0x02]):
+                ev = parse_shot_event(data, cl.ship_nid)
                 if ev is None:
                     log(f"  [server][SEC] shot-event parse failed: {data.hex()}")
                     continue
@@ -863,8 +980,8 @@ def handle(conn, addr):
                         vel = tuple(c * SHOT_SPEED for c in quat_forward(quat))
                 else:                           # "quat"
                     vel = tuple(c * SHOT_SPEED for c in quat_forward(quat))
-                shot = repl_create_shot(shot_nid, SHOT_SPEC_IDX, owner_nid=NID_PLAYER,
-                                        shooter_nid=NID_SHIP, target_nid=-1,
+                shot = repl_create_shot(shot_nid, SHOT_SPEC_IDX, owner_nid=cl.player_nid,
+                                        shooter_nid=cl.ship_nid, target_nid=-1,
                                         pos=pos, quat=quat, vel=vel, scalar=1.0)
                 log(f"  [server][SEC] shot-event widx={ev['widx']} tgt={ev['target']} "
                     f"-> spawn nid={shot_nid} idx={SHOT_SPEC_IDX} mode={SHOT_VEL_MODE} "
@@ -872,11 +989,13 @@ def handle(conn, addr):
                     f"shipvel={tuple(round(c,1) for c in shipvel)} "
                     f"fwd={tuple(round(c,2) for c in quat_forward(quat))}: {shot.hex()}")
                 send_msg(conn, shot)
+                # TODO(mp): relay shots to others (needs owner/shooter id translation
+                # + a global shot net_id). Deferred — movement relay first.
                 shot_nid += 1
                 continue
 
             # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
-            if data[:3] == b"\x02\x01\x04" and not match_started:
+            if data[:3] == bytes([0x02, cl.player_nid, 0x04]) and not match_started:
                 match_started = True
                 log("  [server] READY received -> starting match (MCO state=Match(3))")
                 time.sleep(0.2)
@@ -888,7 +1007,7 @@ def handle(conn, addr):
                 # ship-SELECT UI. Then the user picks -> localPlayerSelectShip ->
                 # client sends [2][1][0] -> we spawn the ship (handler below) -> launch.
                 time.sleep(0.5)
-                ta = repl_submsg(NID_PLAYER, bytes([0x00]))
+                ta = repl_submsg(cl.player_nid, bytes([0x00]))
                 log(f"  [server] op0 team-assign: {ta.hex()}")
                 send_msg(conn, ta)
                 # ★2026-06-02 s2: op1 = Player::HandleSubMsgClient case 1 ->
@@ -898,25 +1017,25 @@ def handle(conn, addr):
                 # so the hangar never appeared (carrier-in-void). Wire = [2][1][1].
                 if OP1_SELECT_SHIP:
                     time.sleep(0.3)
-                    sel = repl_submsg(NID_PLAYER, bytes([0x01]))
+                    sel = repl_submsg(cl.player_nid, bytes([0x01]))
                     log(f"  [server] op1 SELECT-SHIP (-> localPlayerSelectShip/createHangar): {sel.hex()}")
                     send_msg(conn, sel)
                 # NOTE: no forced ship here (OP2_AFTER_MATCH/SHIP_SPAWN off) — the
                 # natural ship-select drives the deploy via the [2][1][0] handler.
                 if OP2_AFTER_MATCH:
                     time.sleep(0.8)
-                    dep = repl_submsg(NID_PLAYER, player_deploy_ship(
-                        spec_idx=0, owner_nid=NID_PLAYER, carrier_idx=0))
+                    dep = repl_submsg(cl.player_nid, player_deploy_ship(
+                        spec_idx=0, owner_nid=cl.player_nid, carrier_idx=cl.carrier_idx))
                     log(f"  [server][DEPLOY] proactive op2 native deploy "
                         f"-> {dep.hex()}")
                     send_msg(conn, dep)
                 if SHIP_SPAWN:
                     time.sleep(0.8)
-                    ship = repl_create_ship(NID_SHIP, spec_name=SHIP_SPEC,
-                                            owner_nid=NID_PLAYER,
+                    ship = repl_create_ship(cl.ship_nid, spec_name=cl.spec,
+                                            owner_nid=cl.player_nid,
                                             ship_state=SHIP_STATE)
-                    log(f"  [server] spawning local Ship net_id={NID_SHIP} "
-                        f"({SHIP_SPEC!r}) state={SHIP_STATE}: {ship.hex()}")
+                    log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
+                        f"({cl.spec!r}) state={SHIP_STATE}: {ship.hex()}")
                     send_msg(conn, ship)
 
             # Ship spawn request: [2][1][0][shiptype...]. Player picked a ship in
@@ -924,7 +1043,7 @@ def handle(conn, addr):
             # FUN_00412a00 builds the ship incl. cockpit, unlike raw Ship create
             # which left ship+0x5c null). Preconditions met here: op0 set local
             # (player+0x46), team-assign set carrier bind (player+0x64).
-            elif data[:3] == b"\x02\x01\x00":
+            elif data[:3] == bytes([0x02, cl.player_nid, 0x00]):
                 # NATURAL PICK: client ran localPlayerSelectShip() (registered the
                 # launch callback @HumanUI+0x20c) and is requesting deployment. Now
                 # the server spawns the ship -> the callback fires -> we launch out.
@@ -941,9 +1060,14 @@ def handle(conn, addr):
                         except UnicodeDecodeError:
                             picked = SHIP_SPEC
                 log(f"  [server] requested spec = {picked!r}")
+                cl.spec = picked
+                # spawn point = this client's carrier + its assigned launch tube
+                carrier_pos = PIRATE_CARRIER_POS if cl.carrier_idx == 1 else GOV_CARRIER_POS
+                tx, ty, tz = CARRIER_TUBES[cl.tube]
+                cl.spawn_pos = (carrier_pos[0] + tx, carrier_pos[1] + ty, carrier_pos[2] + tz)
                 if OP2_ON_REQUEST:
-                    dep = repl_submsg(NID_PLAYER, player_deploy_ship(
-                        spec_idx=0, owner_nid=NID_PLAYER, carrier_idx=0))
+                    dep = repl_submsg(cl.player_nid, player_deploy_ship(
+                        spec_idx=0, owner_nid=cl.player_nid, carrier_idx=cl.carrier_idx))
                     log(f"  [server][DEPLOY] op2 native deploy -> {dep.hex()}")
                     send_msg(conn, dep)
                 if SPAWN_ON_REQUEST:
@@ -951,14 +1075,20 @@ def handle(conn, addr):
                     if LAUNCH_SEQ:
                         # Play the real launch chain 2->3->1 so the launch-UI
                         # lifecycle completes and the "Launching in 0" overlay clears.
-                        send_launch_sequence(conn, NID_SHIP, picked, NID_PLAYER)
+                        send_launch_sequence(conn, cl.ship_nid, picked, cl.player_nid,
+                                             cl.spawn_pos)
                     else:
-                        ship = repl_create_ship(NID_SHIP, spec_name=picked,
-                                                owner_nid=NID_PLAYER,
-                                                ship_state=SHIP_STATE)
-                        log(f"  [server] spawning local Ship net_id={NID_SHIP} "
+                        ship = repl_create_ship(cl.ship_nid, spec_name=picked,
+                                                owner_nid=cl.player_nid,
+                                                ship_state=SHIP_STATE, pos=cl.spawn_pos)
+                        log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
                             f"({picked!r}) state={SHIP_STATE} on pick: {ship.hex()}")
                         send_msg(conn, ship)
+                # MP: this client is now deployed — let the others see its ship.
+                cl.deployed = True
+                if MP_SHIPS:
+                    _broadcast_others(cl, _remote_ship_msg(cl))
+                    log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
                 # ★2026-06-02 s2: op3 = Player::HandleSubMsgClient case 3 ->
                 # FUN_0042fcd0: if local (player+0x46) calls HumanUI vtable[0x40]
                 # (=0x4512a0, the close-hangar/launch transition -> flip +0x7f to
@@ -969,12 +1099,20 @@ def handle(conn, addr):
                     # non-LAUNCH_SEQ single-create path; LAUNCH_SEQ sends op3 itself
                     # (correctly timed right after the LAUNCHING push).
                     time.sleep(0.4)
-                    launch = repl_submsg(NID_PLAYER, bytes([0x03]))
+                    launch = repl_submsg(cl.player_nid, bytes([0x03]))
                     log(f"  [server] op3 LAUNCH (-> vtable[0x40] close-hangar/FLYING): {launch.hex()}")
                     send_msg(conn, launch)
     except Exception as e:
         log(f"[CONN] error: {e}")
     finally:
+        cl.alive = False
+        with _clients_lock:
+            if cl in _clients:
+                _clients.remove(cl)
+        # TODO: broadcast a destroy for cl.player_nid/cl.ship_nid so the others drop
+        # the disconnected player (destroy wire format not yet decoded; for now their
+        # ship just goes inert until those clients reconnect).
+        log(f"[mp] client slot={cl.slot} disconnected (remaining={len(_clients)})")
         conn.close()
         log(f"[CONN] {addr} done")
 
