@@ -13,6 +13,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 import json, time, hashlib, base64, threading, socket as _socket, sys, os, struct
 
+# Host advertised to clients for the game server + ping. Default 127.0.0.1 works for
+# same-machine play AND for LAN clients that tunnel/forward localhost ports to this
+# server (SSH -L or socat). For DIRECT LAN connect (remote client dials this box),
+# set MB_SERVER_IP=<this machine's LAN IP> so clients don't dial themselves.
+SERVER_HOST = os.environ.get("MB_SERVER_IP", "127.0.0.1")
+
 # ── Logging ────────────────────────────────────────────────────────────────────
 
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ubernet_stub.log")
@@ -325,7 +331,7 @@ class UberNetStub(BaseHTTPRequestHandler):
                 "result": "Success",
                 "Regions": [{
                     "Name": "local", "Available": True,
-                    "PingUrl": "http://127.0.0.1:8080/ping",
+                    "PingUrl": f"http://{SERVER_HOST}:8080/ping",
                     "GameCount": 1, "GamePlayersCount": 1,
                 }],
             }, seq)
@@ -334,7 +340,7 @@ class UberNetStub(BaseHTTPRequestHandler):
         if "Matchmake" in self.path:
             self.send_json(200, {
                 "Ticket":         "gameticket123",
-                "ServerHostname": "127.0.0.1",
+                "ServerHostname": SERVER_HOST,
                 "ServerPort":     9090,
                 "WebSocketPort":  9091,
             }, seq)
@@ -408,7 +414,7 @@ class UberNetStub(BaseHTTPRequestHandler):
                 "result": "Success",
                 "Regions": [{
                     "Name": "local", "Available": True,
-                    "PingUrl": "http://127.0.0.1:8080/ping",
+                    "PingUrl": f"http://{SERVER_HOST}:8080/ping",
                     "GameCount": 1, "GamePlayersCount": 1,
                 }],
             }, seq)

@@ -27,11 +27,27 @@ def log(msg):
     with open(LOG, "a") as f:
         f.write(line + "\n")
 
+# Per-connection send lock: in multiplayer, a client's own thread AND other clients'
+# relay threads both write to its socket. Without serialization those sendall()s
+# interleave -> corrupted message stream (stalls the launch, desyncs ships). One lock
+# per connection so writes to a given socket are atomic (different sockets stay parallel).
+_conn_locks = {}
+_conn_locks_meta = threading.Lock()
+
+def _send_lock_for(conn):
+    with _conn_locks_meta:
+        lk = _conn_locks.get(conn)
+        if lk is None:
+            lk = threading.Lock()
+            _conn_locks[conn] = lk
+        return lk
+
 def send_msg(conn, payload: bytes):
-    """Send a length-prefixed message."""
+    """Send a length-prefixed message (serialized per-connection)."""
     msg = bytes([len(payload)]) + payload
     log(f"  → send {len(msg)}b: {msg.hex()} {msg!r}")
-    conn.sendall(msg)
+    with _send_lock_for(conn):
+        conn.sendall(msg)
 
 def recv_msg(conn):
     """Read one length-prefixed message."""
@@ -595,6 +611,8 @@ MULTIPLAYER = True
 MP_SHIPS = True                    # share+relay ships between clients (see each other
                                    # fly). If a ship-handling bug crashes clients, set
                                    # False for a stable lobby-only baseline.
+MP_DIAG = False                    # verbose per-frame [diag] dump of a ship's transform
+                                   # fields (pos/vecC/vecD/quat) — for sync debugging.
 
 _clients = []                      # list[ClientState] currently connected
 _clients_lock = threading.Lock()
@@ -632,11 +650,24 @@ def _player_create_msg(nid, name, carrier_idx):
     return (vle(1) + vle(nid) + vle(OBJ_PLAYER)
             + vle(0x02) + vle(len(nb)) + nb + zigzag(carrier_idx))
 
+# s23: a remote ship self-simulates iff ship+0x110 != 0, and the bind sets
+# ship+0x110 = ownerPlayer+0x4a (the "is local player" flag). In this DEBUG build
+# remote players never init +0x4a (0xCD garbage) -> remote ship reads as local ->
+# self-propels. Creating the remote ship with NO owner makes the bind skip setting
+# ship+0x110, leaving it at the ctor value (expected 0 = non-local -> interpolate).
+# Trade-off: no owner association (name/kill attribution); fine for motion sync.
+# s23 test: owner-less remote ship DID drop the self-sim path but ALSO removed the
+# ally HUD indicator (no owner -> no team -> no marker), making it untrackable. So keep
+# the owner; the real fix is zeroing the remote player's +0x4a (binary patch) so the
+# owned ship reads as non-local. Left here as a toggle for experiments.
+MP_REMOTE_SHIP_OWNERLESS = False
+
 def _remote_ship_msg(cl):
     """Plain FLYING ship create (REMOTE ids) so OTHER clients see cl's ship — no launch
     sequence / op2 / op3 (those are the owning client's local UI only)."""
+    owner = -1 if MP_REMOTE_SHIP_OWNERLESS else cl.rplayer
     return repl_create_ship(cl.rship, spec_name=cl.spec,
-                            owner_nid=cl.rplayer, ship_state=1, pos=cl.spawn_pos)
+                            owner_nid=owner, ship_state=1, pos=cl.spawn_pos)
 
 def _broadcast_others(cl, msg):
     """Send a framed message to every connected client except cl."""
@@ -930,13 +961,14 @@ def handle(conn, addr):
                 st = parse_ship_state(data, cl.ship_nid)
                 if st:
                     ship_state = st
-                    # DIAG: every ~40 frames, dump the transform fields so we can see
-                    # if quat (orientation) changes when the player rotates + velocity mag.
-                    _diag_n += 1
-                    if _diag_n % 40 == 0:
-                        r = lambda v: tuple(round(c, 1) for c in v)
-                        log(f"  [diag] slot{cl.slot} pos={r(st['pos'])} vecC={r(st['vecC'])} "
-                            f"vecD={r(st['vecD'])} quat={tuple(round(c,3) for c in st['quat'])}")
+                    # DIAG (MP_DIAG): every ~40 frames dump the transform fields to see
+                    # if quat changes when rotating + velocity magnitude.
+                    if MP_DIAG:
+                        _diag_n += 1
+                        if _diag_n % 40 == 0:
+                            r = lambda v: tuple(round(c, 1) for c in v)
+                            log(f"  [diag] slot{cl.slot} pos={r(st['pos'])} vecC={r(st['vecC'])} "
+                                f"vecD={r(st['vecD'])} quat={tuple(round(c,3) for c in st['quat'])}")
                     # MP RELAY: the raw [2][5][00] stream is client->server (runs
                     # Ship::serverProcessMessage, asserts isServer -> crashes a client).
                     # So convert it to a type-1 transform UPDATE on this client's REMOTE
@@ -1065,6 +1097,12 @@ def handle(conn, addr):
                 carrier_pos = PIRATE_CARRIER_POS if cl.carrier_idx == 1 else GOV_CARRIER_POS
                 tx, ty, tz = CARRIER_TUBES[cl.tube]
                 cl.spawn_pos = (carrier_pos[0] + tx, carrier_pos[1] + ty, carrier_pos[2] + tz)
+                # MP: announce the ship to the others NOW (before the ~10s launch
+                # sequence) so they see this player launching, not 10s later.
+                cl.deployed = True
+                if MP_SHIPS:
+                    _broadcast_others(cl, _remote_ship_msg(cl))
+                    log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
                 if OP2_ON_REQUEST:
                     dep = repl_submsg(cl.player_nid, player_deploy_ship(
                         spec_idx=0, owner_nid=cl.player_nid, carrier_idx=cl.carrier_idx))
@@ -1084,11 +1122,6 @@ def handle(conn, addr):
                         log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
                             f"({picked!r}) state={SHIP_STATE} on pick: {ship.hex()}")
                         send_msg(conn, ship)
-                # MP: this client is now deployed — let the others see its ship.
-                cl.deployed = True
-                if MP_SHIPS:
-                    _broadcast_others(cl, _remote_ship_msg(cl))
-                    log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
                 # ★2026-06-02 s2: op3 = Player::HandleSubMsgClient case 3 ->
                 # FUN_0042fcd0: if local (player+0x46) calls HumanUI vtable[0x40]
                 # (=0x4512a0, the close-hangar/launch transition -> flip +0x7f to
