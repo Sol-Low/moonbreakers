@@ -82,10 +82,24 @@ islocal_new = (b"\x8a\x41\x4a"      # MOV AL, [ECX+0x4a]
 islocal_new += b"\xcc" * (len(ISLOCAL_OLD) - len(islocal_new))  # pad (never executed)
 assert len(islocal_new) == len(ISLOCAL_OLD), len(islocal_new)
 
+# ---- Patch 3 (OVERLAY): suppress the stuck "Launching in 0..." HUD overlay ----
+# FUN_0044f5b0 draws "LOC0173:Launching in %0%..." when (FUN_00454220()!=0 && local_1d!=0).
+# The launch countdown reaches 0 but the overlay never hides (the proper clear is the op3
+# close-hangar transition, which also tears down the whole HUD + snaps the camera, so it's
+# unusable). Both guard tests already jump to 0x44f84c (past the block) to skip drawing, so
+# we turn the first JZ into an unconditional JMP -> the overlay is never drawn.
+# Trade-off: no launch countdown text at all (it was broken/stuck anyway).
+OVERLAY_VA  = 0x44f732
+OVERLAY_OLD = bytes.fromhex("0f8414010000")          # JZ 0x44f84c
+# JMP rel32 to same target: 0x44f84c - (0x44f732+5) = 0x115, pad to 6 bytes with NOP
+overlay_new = b"\xe9" + struct.pack("<i", 0x44f84c - (OVERLAY_VA + 5)) + b"\x90"
+assert len(overlay_new) == len(OVERLAY_OLD), len(overlay_new)
+
 PATCHES = [
     (f(SITE_VA),    bytes.fromhex("8b4dec83c11051"), detour,      "detour @0x4d456f -> cave"),
     (f(CAVE_VA),    b"\x00" * len(cave),             cave,        f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
     (f(ISLOCAL_VA), ISLOCAL_OLD,                     islocal_new, "is_local_player @0x411b00 -> (==1)"),
+    (f(OVERLAY_VA), OVERLAY_OLD,                     overlay_new, "suppress 'Launching in 0' overlay @0x44f732"),
 ]
 
 def main():
