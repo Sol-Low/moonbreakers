@@ -642,8 +642,13 @@ class ClientState:
         self.rplayer = 2000 + self.slot   # how others see this client's player
         self.rship   = 2100 + self.slot   # how others see this client's ship
         self.name = PLAYER_NAME if self.slot == 0 else f"Player{self.slot + 1}"
-        self.carrier_idx = 0          # all on the gov carrier for now (spawn together)
-        self.tube = self.slot % len(CARRIER_TUBES)
+        # Opposite teams: even slots = gov carrier (team 0, -X), odd slots = pirate
+        # carrier (team 1, +X). carrier_idx -> world+0xf8[idx] drives the player's team;
+        # the spawn carrier + ship-spec UI follow it. Each client is its own player_nid 1
+        # at its carrier_idx, and sees the other client on the opposite team.
+        self.carrier_idx = self.slot % 2
+        # one tube per player ON THEIR OWN carrier (slots sharing a carrier get distinct tubes)
+        self.tube = (self.slot // 2) % len(CARRIER_TUBES)
         self.spec = SHIP_SPEC
         self.deployed = False
         self.spawn_pos = None
