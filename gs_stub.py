@@ -271,25 +271,30 @@ def repl_update_ship_state(net_id, state):
     Wire: [1][net_id][0x01 dirty][state byte]."""
     return vle(1) + vle(net_id) + bytes([0x01, state & 0xFF])
 
-def repl_update_ship_transform(net_id, pos, orient):
+def repl_update_ship_transform(net_id, pos, orient, vel=(0.0, 0.0, 0.0), interp=0.0):
     """Ship TRANSFORM UPDATE (server->client) for a REMOTE ship: type-1 update routed to
     Ship::Deserialize (client-apply path), NOT the [2][nid][00] state stream (that runs
-    Ship::serverProcessMessage which asserts isServer -> crashes a client). DIAG showed
-    vecC@off32 is the SMOOTH world position (use it); vecD velocity is mis-scaled (real
-    motion ~167/s vs vecD~38) so integrating it dead-reckons the remote ship off. So we
-    ZERO the velocity (kill dead-reckon) and PIN both position fields to the smooth pos
-    every frame: 0x10 (FUN_00536d90, vecC field) AND 0x100 (FUN_0040bb90, ship+0x16c) —
-    covers whichever the renderer uses. Plus 0x40 orientation.
+    Ship::serverProcessMessage which asserts isServer -> crashes a client).
+
+    ★s24 DEAD-RECKON FIX: the per-ship tick FUN_00531590 ALWAYS advances the ship's 0x294
+    physics buffer via the flight integrator FUN_00531350 (dead reckoning), regardless of
+    local/remote. The is_local binary patch only stops the SECOND (0x17c) sim; for a remote
+    ship the renderer now mirrors 0x294, which is still extrapolated by VELOCITY between our
+    snapshots. So the velocity MUST be correct or the ship drifts/overshoots ("goes faster").
+    The wire vecD is mis-scaled, so instead we pass an EXPLICITLY COMPUTED velocity
+    (delta-pos / delta-t across successive snapshots, world units/s) into the 0x20 vel field.
+    With correct vel, extrapolation between snapshots is accurate and each snapshot re-anchors
+    position. pos goes to both 0x10 (FUN_00536d90, vecC/0x294 buffer) and 0x100 (ship+0x16c).
     Deserialize field order (FUN_00533380) for dirty 0x170: 0x10 3f pos (pre-block),
     0x40 4f orient (pre-block); 0x7e block -> 1f interp lead, 0x20 3f vel; then 0x100 3f
     pos. dirty 0x170 >= 0x80 -> VLE-encoded.
-    Wire: [1][nid][vle 0x170][3f pos][4f orient][1f interp][3f vel=0][3f pos]."""
+    Wire: [1][nid][vle 0x170][3f pos][4f orient][1f interp][3f vel][3f pos]."""
     dirty = 0x10 | 0x20 | 0x40 | 0x100
     p = vle(1) + vle(net_id) + vle(dirty)
-    p += struct.pack("<3f", *pos)            # 0x10  vecC field
+    p += struct.pack("<3f", *pos)            # 0x10  vecC field (-> 0x294 dead-reckon buffer)
     p += struct.pack("<4f", *orient)         # 0x40  orientation
-    p += struct.pack("<f", 0.0)              # 0x7e block leading interp float
-    p += struct.pack("<3f", 0.0, 0.0, 0.0)   # 0x20  velocity = 0 (no dead-reckon)
+    p += struct.pack("<f", interp)           # 0x7e block leading interp float (sample timestamp)
+    p += struct.pack("<3f", *vel)            # 0x20  velocity (computed dpos/dt)
     p += struct.pack("<3f", *pos)            # 0x100 ship+0x16c render position
     return p
 
@@ -332,6 +337,7 @@ def parse_ship_state(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
     f = lambda off: struct.unpack_from("<f", data, off)[0]
     vec = lambda off: (f(off), f(off + 4), f(off + 8))
     return {
+        "interp": f(3),                        # off3 = interp/time lead (sample timestamp)
         "vecC": vec(32),                       # large; pos candidate / state pos
         "vecD": vec(44),                       # medium; ~velocity
         "quat": (f(56), f(60), f(64), f(68)),  # unit orientation quat
@@ -642,6 +648,8 @@ class ClientState:
         self.deployed = False
         self.spawn_pos = None
         self.alive = True
+        self.prev_vecC = None         # last relayed world pos (for velocity calc)
+        self.prev_t = 0.0             # monotonic time of last snapshot
 
 def _player_create_msg(nid, name, carrier_idx):
     """[1][nid][OBJ_PLAYER][dirty=0x02][name][zigzag carrier_idx]. Used both for a
@@ -967,16 +975,32 @@ def handle(conn, addr):
                         _diag_n += 1
                         if _diag_n % 40 == 0:
                             r = lambda v: tuple(round(c, 1) for c in v)
-                            log(f"  [diag] slot{cl.slot} pos={r(st['pos'])} vecC={r(st['vecC'])} "
+                            log(f"  [diag] slot{cl.slot} interp={round(st['interp'],3)} "
+                                f"pos={r(st['pos'])} vecC={r(st['vecC'])} "
                                 f"vecD={r(st['vecD'])} quat={tuple(round(c,3) for c in st['quat'])}")
                     # MP RELAY: the raw [2][5][00] stream is client->server (runs
                     # Ship::serverProcessMessage, asserts isServer -> crashes a client).
                     # So convert it to a type-1 transform UPDATE on this client's REMOTE
                     # ship id and send THAT to the others (Ship::Deserialize, client-safe).
                     if MP_SHIPS:
-                        # pos = vecC (smooth world pos), pinned to both pos fields with
-                        # zeroed velocity so the remote ship can't dead-reckon off.
-                        upd = repl_update_ship_transform(cl.rship, st["vecC"], st["quat"])
+                        # pos = vecC (smooth world pos). The remote ship dead-reckons by
+                        # VELOCITY between snapshots (FUN_00531350 on the 0x294 buffer), so
+                        # compute the true world velocity from the position delta and feed it
+                        # in — accurate extrapolation, each snapshot re-anchors pos.
+                        now = time.monotonic()
+                        cur = st["vecC"]
+                        vel = (0.0, 0.0, 0.0)
+                        if cl.prev_vecC is not None:
+                            dt = now - cl.prev_t
+                            if dt > 1e-4:
+                                vel = tuple((cur[i] - cl.prev_vecC[i]) / dt for i in range(3))
+                        cl.prev_vecC = cur
+                        cl.prev_t = now
+                        # Relay the sender's OWN interp timestamp (off3) so the receiver's
+                        # interp ring can order samples (sending 0.0 broke ordering -> the
+                        # ship dead-reckoned the stale launch velocity = "rocket forward").
+                        upd = repl_update_ship_transform(cl.rship, cur, st["quat"], vel,
+                                                         interp=st["interp"])
                         _broadcast_others(cl, upd)
 
             # SECONDARY-FIRE experiment: client sends [2][1][07] (Player op7, no payload)

@@ -1,6 +1,19 @@
 #!/usr/bin/env python3
-"""PERMANENT static patch: make standalone-build's UberNet URL = localhost,
-with NO winedbg needed.
+"""PERMANENT static patches for the runnable mb_server.exe (rebuilt from .orig).
+
+This is the single source of truth: it copies mb_debug.exe.orig -> mb_server.exe
+and applies every permanent patch. Re-run it any time to regenerate.
+
+Patch 1 (URL):  make standalone-build's UberNet URL = localhost (no winedbg).
+Patch 2 (SYNC): normalize is_local_player (FUN_00411b00) so only +0x4a==1 counts
+                as the local player. Replicator-created remote player objects skip
+                the C++ ctor, leaving owner+0x4a = 0xCD (debug heap fill), which the
+                original byte-return treated as "true" -> remote ships self-simulated
+                (constant forward drift, faster than the owner, desync). Returning
+                (byte==1) maps 0xCD->0 so remote ships stop self-propelling, while
+                the real local player (set to 1 at 0x47a7d6) is unaffected.
+
+--- Patch 1 (URL) details ---
 
 The standalone service's base-URL std::string lives at service+0x14 (="standalone-build/",
 set from the argv positional deep in init). We can't repoint it to a .data cave
@@ -58,9 +71,21 @@ rel_to_cave = (CAVE_VA - (SITE_VA + 5)) & 0xFFFFFFFF
 detour = b"\xe9" + struct.pack("<I", rel_to_cave) + b"\x90\x90"
 assert len(detour) == 7, len(detour)
 
+# ---- Patch 2 (SYNC): rewrite is_local_player FUN_00411b00 -> return (this->+0x4a == 1) ----
+# thiscall, this in ECX, leaf. Original 24-byte body returned the raw byte in AL.
+ISLOCAL_VA  = 0x411b00
+ISLOCAL_OLD = bytes.fromhex("558bec51c745fccccccccc894dfc8b45fc8a404a8be55dc3")  # 24B
+islocal_new = (b"\x8a\x41\x4a"      # MOV AL, [ECX+0x4a]
+               b"\x3c\x01"          # CMP AL, 1
+               b"\x0f\x94\xc0"      # SETE AL          ; 0xCD -> 0, 1 -> 1
+               b"\xc3")             # RET
+islocal_new += b"\xcc" * (len(ISLOCAL_OLD) - len(islocal_new))  # pad (never executed)
+assert len(islocal_new) == len(ISLOCAL_OLD), len(islocal_new)
+
 PATCHES = [
-    (f(SITE_VA), bytes.fromhex("8b4dec83c11051"), detour, "detour @0x4d456f -> cave"),
-    (f(CAVE_VA), b"\x00" * len(cave),             cave,   f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
+    (f(SITE_VA),    bytes.fromhex("8b4dec83c11051"), detour,      "detour @0x4d456f -> cave"),
+    (f(CAVE_VA),    b"\x00" * len(cave),             cave,        f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
+    (f(ISLOCAL_VA), ISLOCAL_OLD,                     islocal_new, "is_local_player @0x411b00 -> (==1)"),
 ]
 
 def main():
