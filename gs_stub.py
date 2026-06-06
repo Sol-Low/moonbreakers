@@ -1050,8 +1050,19 @@ def handle(conn, addr):
                     f"shipvel={tuple(round(c,1) for c in shipvel)} "
                     f"fwd={tuple(round(c,2) for c in quat_forward(quat))}: {shot.hex()}")
                 send_msg(conn, shot)
-                # TODO(mp): relay shots to others (needs owner/shooter id translation
-                # + a global shot net_id). Deferred — movement relay first.
+                # MP: replicate the shot to the OTHER clients so they SEE the projectile.
+                # Translate the firer's local ids to its REMOTE ids (owner -> rplayer,
+                # shooter -> rship; both objects exist on the other clients). shot_nid is
+                # already globally unique (per-client 1000+slot*100 range), so reuse it as
+                # the shot's net_id everywhere. target=-1 (no lock translation; arena
+                # damage is server-authoritative and not simulated here anyway).
+                if MP_SHIPS:
+                    relay = repl_create_shot(shot_nid, SHOT_SPEC_IDX, owner_nid=cl.rplayer,
+                                             shooter_nid=cl.rship, target_nid=-1,
+                                             pos=pos, quat=quat, vel=vel, scalar=1.0)
+                    _broadcast_others(cl, relay)
+                    log(f"  [mp] relay shot nid={shot_nid} owner={cl.rplayer} "
+                        f"shooter={cl.rship} to others")
                 shot_nid += 1
                 continue
 
