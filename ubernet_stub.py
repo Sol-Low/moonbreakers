@@ -226,10 +226,14 @@ def _load_profiles() -> dict:
 _PROFILES = _load_profiles()   # { uber_id: {"CustomizationData": {name: value}, "KeyBindings": [...], "ProfileItems": [...]} }
 
 def _profile_for(uber_id: str) -> dict:
+    new = str(uber_id) not in _PROFILES
     p = _PROFILES.setdefault(str(uber_id), {})
-    p.setdefault("CustomizationData", {})   # stored as {name: value} for upsert
+    # New accounts start with tutorials pre-dismissed (evergreen), same as account 1.
+    p.setdefault("CustomizationData", dict(_DEFAULT_HELP_SEEN) if new else {})
     p.setdefault("KeyBindings", [])
     p.setdefault("ProfileItems", [])
+    # Per-account currency (persisted). Track B will earn/spend these; static for now.
+    p.setdefault("VirtualCurrency", dict(_VIRTUAL_CURRENCY))
     return p
 
 def _save_profiles():
@@ -243,6 +247,43 @@ def _save_profiles():
 
 def _custom_as_list(p: dict) -> list:
     return [{"Name": n, "Value": v} for n, v in p["CustomizationData"].items()]
+
+
+# ── Accounts (per-login identity) ────────────────────────────────────────────────
+# Two same-machine clients share one Steam account (the auth ticket embeds the same
+# SteamID; only per-request nonces differ), so we can't tell them apart by ticket
+# content. Instead we assign accounts by LOGIN ORDER: the 1st Authenticate -> Player1,
+# the 2nd -> Player2, etc. We hand each a DISTINCT SessionTicket, and the client echoes
+# it back as the "X-Authorization" header on every later request, so we map each request
+# to its account. (On real LAN with different Steam accounts this order scheme still
+# works; SteamID-keyed accounts would be a future refinement for stable cross-session
+# identity.) Profiles + currency are persisted per UberId in ubernet_profile.json.
+ACCOUNT_NAMES = ["Player1", "Player2", "Player3", "Player4"]
+_accounts_by_ticket = {}      # session_ticket -> {"uber_id","name","ticket"}
+_accounts_seq = [0]
+_accounts_lock = threading.Lock()
+
+def _new_account() -> dict:
+    """Allocate the next account by login order and register its session ticket."""
+    with _accounts_lock:
+        n = _accounts_seq[0]; _accounts_seq[0] += 1
+        uid = str(n + 1)                                  # UberId "1","2",...
+        name = ACCOUNT_NAMES[n] if n < len(ACCOUNT_NAMES) else f"Player{n + 1}"
+        ticket = f"stubtoken-{uid}"
+        acct = {"uber_id": uid, "name": name, "ticket": ticket}
+        _accounts_by_ticket[ticket] = acct
+    _log(f"  [account] login #{uid} -> {name!r} (ticket {ticket})")
+    return acct
+
+def _account_for(handler) -> dict:
+    """Resolve a request's account from the X-Authorization session ticket the client
+    echoes after auth. Falls back to account 1 for pre-auth / unknown-ticket calls."""
+    tok = handler.headers.get("X-Authorization")
+    acct = _accounts_by_ticket.get(tok)
+    if acct is None:
+        acct = _accounts_by_ticket.get("stubtoken-1") \
+               or {"uber_id": "1", "name": ACCOUNT_NAMES[0], "ticket": "stubtoken-1"}
+    return acct
 
 
 class UberNetStub(BaseHTTPRequestHandler):
@@ -307,16 +348,19 @@ class UberNetStub(BaseHTTPRequestHandler):
         seq = self._log_request(body)
 
         if "Authenticate" in self.path:
+            acct = _new_account()
+            with _profile_lock:
+                cur = _profile_for(acct["uber_id"])["VirtualCurrency"]
             self.send_json(200, {
                 "Registered":    True,
-                "SessionTicket": "stubtoken123",
+                "SessionTicket": acct["ticket"],
                 "TicketIsValid": True,
-                "UberId":        "1",
+                "UberId":        acct["uber_id"],
                 "UserInfo": {
-                    "UberName":        "Player1",
-                    "DisplayName":     "Player1",
-                    "UberId":          "1",
-                    "VirtualCurrency": _VIRTUAL_CURRENCY,
+                    "UberName":        acct["name"],
+                    "DisplayName":     acct["name"],
+                    "UberId":          acct["uber_id"],
+                    "VirtualCurrency": cur,
                     "TicketIsValid":   True,
                     "UserTitleData":   {},
                 },
@@ -351,12 +395,13 @@ class UberNetStub(BaseHTTPRequestHandler):
             return
 
         if "login" in self.path:
+            acct = _account_for(self)
             self.send_json(200, {
                 "Registered":    True,
-                "SessionTicket": "stubtoken123",
-                "uber_id":       "1",
-                "uber_name":     "Player1",
-                "DisplayName":   "Player1",
+                "SessionTicket": acct["ticket"],
+                "uber_id":       acct["uber_id"],
+                "uber_name":     acct["name"],
+                "DisplayName":   acct["name"],
                 "game":          "roids",
                 "Canceled":      False,
             }, seq)
@@ -371,8 +416,9 @@ class UberNetStub(BaseHTTPRequestHandler):
                 req = json.loads(body) if body else {}
             except Exception:
                 req = {}
+            acct = _account_for(self)
             with _profile_lock:
-                p = _profile_for("1")   # single account for now (UberId "1")
+                p = _profile_for(acct["uber_id"])
                 # CustomizationData is sent as a list of {Name, Value}; the game often
                 # posts only the changed entries, so UPSERT by Name rather than replace.
                 for entry in (req.get("CustomizationData") or []):
@@ -386,7 +432,8 @@ class UberNetStub(BaseHTTPRequestHandler):
                     p["ProfileItems"] = req["ProfileItems"]
                 _save_profiles()
                 ncustom = len(p["CustomizationData"])
-            _log(f"  [profile] saved (CustomizationData keys={ncustom})")
+            _log(f"  [profile] {acct['name']} (UberId {acct['uber_id']}) saved "
+                 f"(CustomizationData keys={ncustom})")
             self.send_json(200, {"result": "Success"}, seq)
             return
 
@@ -438,11 +485,14 @@ class UberNetStub(BaseHTTPRequestHandler):
                 _log(f"    (gdb) continue")
                 time.sleep(DEBUG_HOLD)
                 _log(f"  [DEBUG_HOLD] Releasing UserInfo response")
+            acct = _account_for(self)
+            with _profile_lock:
+                cur = _profile_for(acct["uber_id"])["VirtualCurrency"]
             _user = {
-                "UberName":        "Player1",
-                "DisplayName":     "Player1",
-                "UberId":          "1",
-                "VirtualCurrency": _VIRTUAL_CURRENCY,
+                "UberName":        acct["name"],
+                "DisplayName":     acct["name"],
+                "UberId":          acct["uber_id"],
+                "VirtualCurrency": cur,
                 "TicketIsValid":   True,
                 "UserTitleData":   {},
             }
@@ -473,8 +523,9 @@ class UberNetStub(BaseHTTPRequestHandler):
                 _log(f"  [DEBUG_HOLD] Profile paused {DEBUG_HOLD}s")
                 time.sleep(DEBUG_HOLD)
                 _log(f"  [DEBUG_HOLD] Releasing Profile")
+            acct = _account_for(self)
             with _profile_lock:
-                p = _profile_for("1")
+                p = _profile_for(acct["uber_id"])
                 resp = {
                     "result":            "Success",
                     "ProfileItems":      list(p["ProfileItems"]),
