@@ -183,7 +183,25 @@ _CATALOG = [
     for sid, cls, dname in _SHIPS
 ]
 
-_VIRTUAL_CURRENCY = {"UN": 999999}
+# Currency codes the client actually reads (RE'd from the balance-display fn
+# FUN_0043d0f0 -> GetVirtualCurrency(FUN_00725570); code literals "CR"/"H3" at 0x8fc7dc):
+#   "CR" = Cred  (credibility / soft currency, earned in matches, buys upgrades)
+#   "H3" = He-3  (premium currency, unlocks ships faster + buys boosts)
+# The old "UN" code was never read by the client, so currency displayed as 0/0.
+CUR_CRED = "CR"
+CUR_HE3  = "H3"
+START_CRED = 50000     # generous starting balances (match-reward earning not wired yet)
+START_HE3  = 5000
+_VIRTUAL_CURRENCY = {CUR_CRED: START_CRED, CUR_HE3: START_HE3}
+
+def _grant_currency(uber_id: str, code: str, delta: int) -> int:
+    """Add (or subtract, if delta<0) currency for an account; persists. Returns new balance.
+    Clamps at 0. Used by purchases (spend) and, later, match rewards (earn)."""
+    with _profile_lock:
+        cur = _profile_for(uber_id)["VirtualCurrency"]
+        cur[code] = max(0, int(cur.get(code, 0)) + int(delta))
+        _save_profiles()
+        return cur[code]
 
 # ── Persistent player profile ────────────────────────────────────────────────────
 # The game stores account progress as Profile "CustomizationData" key/value pairs:
@@ -232,8 +250,11 @@ def _profile_for(uber_id: str) -> dict:
     p.setdefault("CustomizationData", dict(_DEFAULT_HELP_SEEN) if new else {})
     p.setdefault("KeyBindings", [])
     p.setdefault("ProfileItems", [])
-    # Per-account currency (persisted). Track B will earn/spend these; static for now.
-    p.setdefault("VirtualCurrency", dict(_VIRTUAL_CURRENCY))
+    # Per-account currency (persisted). Track B earns/spends these.
+    cur = p.setdefault("VirtualCurrency", dict(_VIRTUAL_CURRENCY))
+    cur.pop("UN", None)                              # drop legacy code the client never read
+    cur.setdefault(CUR_CRED, START_CRED)             # ensure the real codes exist
+    cur.setdefault(CUR_HE3, START_HE3)
     return p
 
 def _save_profiles():
