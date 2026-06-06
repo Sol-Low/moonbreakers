@@ -38,18 +38,19 @@ Turns the tech demo into an actual fight. Right now nothing deals damage.
 # Track B — Accounts, progression & economy (meta-game, mostly UberNet side)
 Persistent player identity and the XP / credits / He3 / upgrade loop.
 
-- ⬜ **Proper player accounts.** Today both clients auth as the same UberId "1" / "Player1".
-  Give each its own account → distinct UberId → distinct profile, inventory, currency, stats.
-  (Auth path in `ubernet_stub.py`; key everything by UberId, persist per account.)
-- ⬜ **Economy: He3 + credits + XP.** `_VIRTUAL_CURRENCY` is static `{"UN": 999999}`.
-  Model the real currencies (He3 = match resource, credits = soft currency) + an XP/level
-  track; make balances per-account and persistent (extend the profile JSON store).
+- ✅ **Proper player accounts.** Each login is a distinct account by order (1st→Player1/UberId 1,
+  2nd→Player2…), correlated via the SessionTicket echoed as `X-Authorization`. Profiles +
+  currency persisted per UberId. *(Future: SteamID-keyed accounts for stable LAN identity.)*
+- ✅ **Economy currencies.** Real codes RE'd: `CR` (Cred) + `H3` (He-3) — the old `UN` was never
+  read. Per-account, persistent, starting CR 50000 / H3 5000, with `_grant_currency` (earn/spend).
 - ⬜ **Match results → rewards.** On match end, `gs_stub` reports outcome/stats → `ubernet_stub`
-  awards XP / He3 / credits and persists them. (Bridge between the two stubs.)
-- ⬜ **Upgrade system.** Ship/weapon upgrades purchased with currency, persisted per account,
-  and applied to ship stats at spawn. Stats live in `SHIP_CFG` controlSpec / weapon mults
-  (s10 noted no-upgrade weapon mults = 1.0 — upgrades raise these). Needs: upgrade catalog,
-  owned-upgrade inventory, and gs_stub applying them to the spawned ship config.
+  awards Cred/He-3/XP via `_grant_currency` and persists. Play/win bonuses are damage-independent;
+  kill-based rewards need Track A. Scoring formula in `specs/scoring/*.json`.
+- ❓ **Upgrade system — BLOCKED (lost data).** Ships reference upgrade *categories* (common,
+  Magazine, missilefuel, Afterburner, FuelRegen, Laserbeam × 5 levels), but the **definitions**
+  (effects + CR/H3 costs) were server-provided via TitleData `upgrades_json`, which is **lost**.
+  Requires reconstruction: RE the `upgrades_json` parser schema → author definitions → wire
+  purchase→ownership→apply-to-stats (`SHIP_CFG`). **Parked** until we choose to invest.
 - ⬜ **Unlocks / store.** Ships + items gated by progression. `_CATALOG` / `_INVENTORY` exist as
   static lists; wire purchase (spend currency → grant item) + ownership checks.
 
