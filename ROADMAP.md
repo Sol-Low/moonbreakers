@@ -31,8 +31,17 @@ Turns the tech demo into an actual fight. Right now nothing deals damage.
   (op3 / `FUN_0042fcd0`).
 - ⬜ **Death + respawn.** Ship destroyed → killcam / return to hangar → relaunch.
   Needs the destroy/death wire (also unblocks disconnect cleanup, Track C).
-- 🟡 **Primary-fire tracers (cosmetic, optional).** `[2][5][01]` is client-predicted
-  hitscan — no projectile object. Could synthesize fast tracer shots; low value w/o damage.
+- 🟡 **Primary fire not replicated.** `[2][5][01]` is client-predicted hitscan — no projectile
+  object — so the other player doesn't see your gun fire. Could synthesize fast tracer shots
+  (cosmetic; low value w/o damage). *(Issue: "primary fire is not replicated".)*
+- ⬜ **Secondary weapon types — all ships fire the same nuclear torpedo.** gs_stub spawns one
+  fixed shot (`SHOT_SPEC_IDX=5`) for every secondary. Ships have distinct secondaries per their
+  `weaponSpec` (dumbfire rockets, advanced torpedoes, lock-on missiles…). Map each ship's
+  hardpoint/weaponSpec → correct projectile spec + behavior (homing vs dumbfire).
+- ⬜ **Projectiles don't despawn on hit/detonate.** Spawned `NetPersistentShot`s are never
+  destroyed (no destroy message sent), so torpedoes persist after detonating. Likely also the
+  cause of the **torpedo arming sound spazzing out on a 2nd shot** (stale shots never cleaned
+  up). Needs the RepObj destroy/teardown wire — shared with Track C disconnect cleanup + death.
 - ⬜ **Win/score conditions.** MCO state carries `winner` + match-state enum; track score → end.
 
 # Track B — Accounts, progression & economy (meta-game, mostly UberNet side)
@@ -68,11 +77,18 @@ Make a session survive normal play.
 - 🔜 **Launch-snap fix.** Warm the interp ring with a couple of transform samples at
   remote-ship create time so it doesn't snap right after the launch sequence.
 - ⬜ **Position-offset tuning.** Tighten the interp lead / clock alignment between ships.
-- ⬜ **"Launching in 0…" overlay** cleanup (pre-existing, cosmetic, also in single-player).
+- 🟡 **"Launching in 0…" overlay** — suppressed via binary patch (overlay no longer draws).
+  Cleaner fix TBD: let the launch state machine complete naturally (likely create at state 2
+  and let the client run 2→3→1 itself, setting ship+0xfc, instead of forcing states) so the
+  overlay hides on its own AND the launch sequence feels right. Suspected the forced-state
+  sequence in `send_launch_sequence` skips the client's natural launch-completion.
 
 # Track E — Content & LAN deployment
 - 🔜 **Player 2 on a laptop (real LAN).** *Not started.* `MB_SERVER_IP` override is in place;
   test over the network (vs same-machine). Open ports 8080, 9090, 9091 / firewall.
+- ⬜ **Carrier turrets missing.** Carriers should have defensive turrets. The carrier spec has
+  `turret` bones (and Beacon/hangar bones), s17. Spawn turret objects on each carrier (and later
+  wire them into combat). *(Issue: "missing turrets on the carriers".)*
 - ⬜ **Target dummies** for solo combat testing (paused — needs mouse, not RDP).
 - ⬜ **Maps / game modes.** Currently fixed. Real maps are procedural server recipes
   (`FUN_0045ccf0`: broken-moon / rock-field / broadsides); reproduce in the stub.
