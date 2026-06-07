@@ -6,6 +6,41 @@ against a local Python stack (`ubernet_stub.py` + `gs_stub.py`) — no official 
 
 ---
 
+## Setup & launch (quick start)
+
+**Prerequisites**
+- A **licensed Steam install** of Moon Breakers (appid 208030) on each machine — it
+  provides `media/`, the debug build `mb_debug.exe`, and every DLL the client needs
+  (including the debug CRT `msvcr100d`/`msvcp100d` and `steam_appid.txt`).
+- **Server box** (Linux): Python 3 and Proton (run via `protontricks-launch`). Build the
+  patched client once: `python3 wdbg/patch_url_permanent.py` (copies
+  `mb_debug.exe.orig` → `mb_server.exe` and points its hardcoded UberNet URL at
+  localhost). On first run the launchers create `moonbreakers.conf` from the example —
+  edit it for your paths (`GAMEDIR`, Proton version, etc.).
+
+**One machine** (server + client together):
+```sh
+./run_server.sh        # UberNet + game-server stubs on :8080 / :9090 / :9091
+./run_game.sh          # the patched client
+```
+
+**Two machines (real LAN)** — full details in "LAN play" below. Short version:
+1. Server box: `MB_SERVER_IP=<server-lan-ip> ./run_server.sh --lan`, then `./run_game.sh`.
+   Open ufw ports 8080/9090/9091 to your subnet (once).
+2. Build the second client on the server: `./build_lan_client.sh <server-lan-ip>` →
+   produces `mb_lan.exe` (the server IP is baked in).
+3. On the **Windows** machine: copy `mb_lan.exe` into its Steam
+   `...\steamapps\common\Moon Breakers\`, drop the committed **`mb_lan.bat`** next to it
+   (it's in this repo — clone it or copy the one file), and **double-click `mb_lan.bat`**.
+
+> Why a special exe: the UberNet base URL is a **hardcoded string literal** in the binary,
+> not a launch argument, so each client must have the server's address baked in. `mb_lan.bat`
+> itself is portable (it just adds the required `standalone-build` mode arg); only `mb_lan.exe`
+> is server-specific. Game binaries aren't committed (they're modified copies of a commercial
+> game) — build/transfer them yourself.
+
+---
+
 ## LAN play (two machines)
 
 The UberNet base URL is a **hardcoded string literal** in the binary — *not* an argv
