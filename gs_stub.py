@@ -17,7 +17,7 @@ Replicator wire format (server → client):
     → obj_type=1 is roids::Player; adding one Player populates RoidsWorld+0x134
       and triggers state machine 1→2 (Idle→Lobby)
 """
-import socket, threading, struct, time, sys, os, json, glob, random, math
+import socket, threading, struct, time, sys, os, json, glob, random, math, collections
 
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gs_stub.log")
 
@@ -619,6 +619,12 @@ MP_SHIPS = True                    # share+relay ships between clients (see each
                                    # False for a stable lobby-only baseline.
 MP_DIAG = False                    # verbose per-frame [diag] dump of a ship's transform
                                    # fields (pos/vecC/vecD/quat) — for sync debugging.
+MP_TELEMETRY = False               # log periodic [tel] (receive cadence: rate, arr_dt,
+                                   # pos_step, rot_deg/samp) + [emit] (upsampler output
+                                   # rot_deg) summaries. Diagnostic; off by default (it
+                                   # measured: client sends ~14Hz, off3 even, arrivals
+                                   # jittery, and the upsampler emits rotation correctly).
+MP_TELEMETRY_WINDOW = 90           # samples per [tel] summary line.
 
 # ── Remote-ship interpolation timing (s34) ──────────────────────────────────────
 # A remote ship's orientation ONLY updates when the client's interp ring CONSUMES a
@@ -640,17 +646,61 @@ MP_SMOOTH_INTERP = True
 # (slight position lead). ~one send interval is a good start.
 INTERP_LAG = 0.05
 
+# Which position to relay as the sample (s34 jitter pass):
+#   "interp"   = off32 = vecC, the sender's stable world position (centroid). CORRECT.
+#   "official" = off74 = ship+0x16c — TESTED s34: NOT a stable world pos, it moves with
+#                orientation (forward/bone-relative point) -> position FLINGS on rotation.
+MP_POS_FIELD = "interp"
+# The remote ship is propelled by the client's OWN spec-speed dead-reckon (FUN_00531350),
+# NOT by the velocity we send, and our computed velocity (dpos / network-jittery dt) is a
+# noise source. Default off. Flip True only if disabling it reintroduces drift.
+MP_SEND_VELOCITY = False
+
+# ── Snapshot interpolation / upsampling (s34, the jitter fix) ────────────────────
+# Telemetry showed the client sends state at only ~14Hz (72ms) while rendering at ~60Hz;
+# the client's dead-reckon bridges each 72ms gap by flying FORWARD at spec speed along a
+# STALE facing -> diverges, worst while turning = position fling + jitter. Fix: gs_stub
+# buffers received samples and EMITS smooth interpolated transforms at MP_UPSAMPLE_HZ,
+# rendered INTERP_DELAY in the past so it interpolates BETWEEN two real samples (never
+# extrapolates). The client then gets a fresh sample every frame -> its dead-reckon barely
+# acts -> smooth on-path motion. Set False for the legacy 1:1 relay.
+# DEBUG: pin every player to one team (0=gov, 1=pirate) to split a team-correlated bug
+# from a slot-order bug. None = normal opposite teams. (Forced-pirate test confirmed both
+# ships rotate accurately up close -> sync pipeline is sound; "gov can't see rotation" is
+# likely the ~2000u opposite-team spawn distance, not a team bug.)
+MP_FORCE_CARRIER_IDX = None
+MP_INTERP_UPSAMPLE = True
+MP_UPSAMPLE_HZ = 60          # emit rate of the interpolated stream (match client fps)
+# Render this far behind real-time. Must exceed one source interval (~72ms) + arrival
+# jitter so a future sample is (almost) always available to interpolate toward.
+# TUNING (s34, hardware): 0.15 gave accurate position+rotation (verified close-range), but
+# ~0.5s total perceived latency (our 0.15 + the CLIENT's own interp ring stacks on top).
+# Dropping to 0.10 (with LAG 0.03) STARVED the consume -> client fell back to spec-speed
+# forward dead-reckon = rocket-away DESYNC. So ~0.13-0.15 is the floor for this 14Hz source.
+# The real latency lever is RAISING the client's send rate (it's only ~14Hz) so a smaller
+# delay still has a future sample — that's a client-side investigation, not a stub knob.
+INTERP_DELAY = 0.15
+
 _clients = []                      # list[ClientState] currently connected
 _clients_lock = threading.Lock()
-_slot_seq = [0]                    # monotonically increasing slot allocator
+_used_slots = set()                # slots currently in use; reused on disconnect so two
+                                   # players always get slot0+slot1 -> gov+pirate (the slot
+                                   # %2 team rule broke when a monotonic counter climbed
+                                   # across reconnects, spawning everyone on one team).
+
+def _alloc_slot():                 # lowest free slot; call under _clients_lock
+    s = 0
+    while s in _used_slots:
+        s += 1
+    _used_slots.add(s)
+    return s
 
 class ClientState:
     def __init__(self, conn, addr):
         self.conn = conn
         self.addr = addr
         with _clients_lock:
-            self.slot = _slot_seq[0]
-            _slot_seq[0] += 1
+            self.slot = _alloc_slot()
         # SELF ids: EVERY client is net_id 1 (player) / 5 (ship) in its OWN view — the
         # proven single-player path. The engine assumes the local player is net_id 1
         # (s22: a slot at player_nid=21 asserted/crashed on deploy after "Creating
@@ -666,9 +716,14 @@ class ClientState:
         # carrier (team 1, +X). carrier_idx -> world+0xf8[idx] drives the player's team;
         # the spawn carrier + ship-spec UI follow it. Each client is its own player_nid 1
         # at its carrier_idx, and sees the other client on the opposite team.
-        self.carrier_idx = self.slot % 2
-        # one tube per player ON THEIR OWN carrier (slots sharing a carrier get distinct tubes)
-        self.tube = (self.slot // 2) % len(CARRIER_TUBES)
+        # MP_FORCE_CARRIER_IDX (debug): pin EVERY player to one team to disentangle a
+        # team-correlated bug from a slot-order bug. None = normal opposite-teams.
+        if MP_FORCE_CARRIER_IDX is None:
+            self.carrier_idx = self.slot % 2
+            self.tube = (self.slot // 2) % len(CARRIER_TUBES)
+        else:
+            self.carrier_idx = MP_FORCE_CARRIER_IDX
+            self.tube = self.slot % len(CARRIER_TUBES)   # keep same-team ships apart
         self.spec = SHIP_SPEC
         self.deployed = False
         self.spawn_pos = None
@@ -677,6 +732,9 @@ class ClientState:
         self.prev_t = 0.0             # monotonic time of last snapshot
         self.ts0 = None               # sender off3 at first relayed sample (scale anchor)
         self.relay_t0 = 0.0           # monotonic time of that first relayed sample
+        self.tel = None               # telemetry accumulator (see relay block)
+        self.samples = collections.deque(maxlen=24)  # (recv_t, pos, quat) for upsampling
+        self.samples_lock = threading.Lock()
 
 def _player_create_msg(nid, name, carrier_idx):
     """[1][nid][OBJ_PLAYER][dirty=0x02][name][zigzag carrier_idx]. Used both for a
@@ -715,6 +773,78 @@ def _broadcast_others(cl, msg):
             send_msg(c.conn, msg)
         except Exception as e:
             log(f"  [mp] broadcast -> slot{c.slot} failed: {e}")
+
+def _nlerp(q0, q1, a):
+    """Normalized linear quaternion interp. nlerp (not slerp) is cheap, can't produce a
+    garbage/non-unit quat, and is visually ~identical to slerp for the small angles between
+    14Hz samples. Flips q1 to the near hemisphere so it takes the short path."""
+    if sum(q0[i] * q1[i] for i in range(4)) < 0.0:
+        q1 = tuple(-c for c in q1)
+    q = tuple(q0[i] + a * (q1[i] - q0[i]) for i in range(4))
+    n = math.sqrt(sum(c * c for c in q))
+    return tuple(c / n for c in q) if n > 1e-6 else q1
+
+def _sample_at(samples, t):
+    """Interpolate (pos, quat) at time t from ascending [(recv_t,pos,quat)]. Clamps to the
+    ends (hold) when t is outside the buffered window — i.e. never extrapolates."""
+    if t <= samples[0][0]:
+        return samples[0][1], samples[0][2]
+    if t >= samples[-1][0]:
+        return samples[-1][1], samples[-1][2]
+    for i in range(len(samples) - 1):
+        t0, p0, q0 = samples[i]
+        t1, p1, q1 = samples[i + 1]
+        if t0 <= t < t1:
+            a = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
+            pos = tuple(p0[k] + a * (p1[k] - p0[k]) for k in range(3))
+            return pos, _nlerp(q0, q1, a)
+    return samples[-1][1], samples[-1][2]
+
+def _interp_emitter():
+    """Emit a smooth interpolated transform for every remote ship at MP_UPSAMPLE_HZ,
+    rendered INTERP_DELAY in the past (interpolate between two real ~14Hz samples instead
+    of letting the client extrapolate). Decouples receiver smoothness from the slow source
+    rate. Wrapped so a transient error can never kill the stub."""
+    period = 1.0 / MP_UPSAMPLE_HZ
+    etel = {}   # slot -> [prev_quat, n, sum_rot, max_rot] : telemetry of EMITTED orientation
+    while True:
+        loop_t = time.monotonic()
+        try:
+            if MULTIPLAYER and MP_SHIPS and MP_INTERP_UPSAMPLE:
+                render_t = loop_t - INTERP_DELAY
+                with _clients_lock:
+                    clients = [c for c in _clients if c.alive and c.deployed]
+                for cl in clients:
+                    if cl.ts0 is None:
+                        continue
+                    with cl.samples_lock:
+                        samples = list(cl.samples)
+                    if len(samples) < 2:
+                        continue
+                    pos, quat = _sample_at(samples, render_t)
+                    # Even 60Hz timestamps on the anchored off3 scale (so the client's interp
+                    # ring seed/threshold behave as before) -> one sample consumed per frame.
+                    sample_t = cl.ts0 + (loop_t - cl.relay_t0) - INTERP_LAG
+                    upd = repl_update_ship_transform(cl.rship, pos, quat, (0.0, 0.0, 0.0),
+                                                     interp=sample_t)
+                    _broadcast_others(cl, upd)
+                    if MP_TELEMETRY:   # is the EMITTED orientation actually changing?
+                        e = etel.get(cl.slot)
+                        if e is None:
+                            etel[cl.slot] = [quat, 0, 0.0, 0.0]
+                        else:
+                            qd = abs(sum(quat[k] * e[0][k] for k in range(4)))
+                            deg = math.degrees(2 * math.acos(min(1.0, qd)))
+                            e[0] = quat; e[1] += 1; e[2] += deg; e[3] = max(e[3], deg)
+                            if e[1] >= MP_UPSAMPLE_HZ:   # ~1s of emits
+                                log(f"  [emit] -> rship={cl.rship} ({cl.name}) {e[1]} emits "
+                                    f"rot_deg/emit avg/max={e[2]/e[1]:.2f}/{e[3]:.2f}")
+                                etel[cl.slot] = [quat, 0, 0.0, 0.0]
+        except Exception as e:
+            log(f"  [interp] emitter error: {e}")
+        slp = period - (time.monotonic() - loop_t)
+        if slp > 0:
+            time.sleep(slp)
 
 def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos):
     """Authentic launch: create docked (state 2) -> LAUNCHING (3); client runs the tube
@@ -1010,40 +1140,67 @@ def handle(conn, addr):
                     # So convert it to a type-1 transform UPDATE on this client's REMOTE
                     # ship id and send THAT to the others (Ship::Deserialize, client-safe).
                     if MP_SHIPS:
-                        # pos = vecC (smooth world pos). The remote ship dead-reckons by
-                        # VELOCITY between snapshots (FUN_00531350 on the 0x294 buffer), so
-                        # compute the true world velocity from the position delta and feed it
-                        # in — accurate extrapolation, each snapshot re-anchors pos.
                         now = time.monotonic()
-                        cur = st["vecC"]
-                        vel = (0.0, 0.0, 0.0)
-                        if cl.prev_vecC is not None:
-                            dt = now - cl.prev_t
-                            if dt > 1e-4:
-                                vel = tuple((cur[i] - cl.prev_vecC[i]) / dt for i in range(3))
-                        cl.prev_vecC = cur
-                        cl.prev_t = now
-                        # Sample timestamp for the receiver's interp ring. The ring consumes
-                        # samples while sample.time <= playback_clock (which seeds from the
-                        # first sample then free-runs at the receiver's real dt). Relaying the
-                        # sender's raw off3 carries its frame/network jitter -> burst-consume
-                        # -> laggy/steppy rotation. MP_SMOOTH_INTERP re-stamps on a smooth
-                        # real-wall-rate clock anchored to the sender's first off3 (same scale,
-                        # so the seed/threshold behave identically), trailing by INTERP_LAG so
-                        # samples are reliably "due" each frame -> orientation tracks promptly.
-                        if MP_SMOOTH_INTERP:
-                            if cl.ts0 is None:
-                                cl.ts0 = st["interp"]
-                                cl.relay_t0 = now
-                            sample_t = cl.ts0 + (now - cl.relay_t0) - INTERP_LAG
+                        cur = st["pos"] if MP_POS_FIELD == "official" else st["vecC"]
+                        # Anchor the sample-time scale to the sender's first off3 (shared by
+                        # both relay paths) so the client interp ring's seed/threshold are
+                        # unchanged from the known-good behavior.
+                        if cl.ts0 is None:
+                            cl.ts0 = st["interp"]
+                            cl.relay_t0 = now
+                        if MP_INTERP_UPSAMPLE:
+                            # Buffer the sample; _interp_emitter broadcasts a smooth 60Hz
+                            # interpolated stream from these (see its docstring).
+                            with cl.samples_lock:
+                                cl.samples.append((now, cur, st["quat"]))
                         else:
-                            sample_t = st["interp"]   # legacy: relay sender off3 verbatim
-                        if MP_DIAG and _diag_n % 40 == 0:
-                            log(f"  [diag] slot{cl.slot} stamp={round(sample_t,3)} "
-                                f"off3={round(st['interp'],3)} |v|={round(sum(c*c for c in vel)**0.5,1)}")
-                        upd = repl_update_ship_transform(cl.rship, cur, st["quat"], vel,
-                                                         interp=sample_t)
-                        _broadcast_others(cl, upd)
+                            # Legacy 1:1 relay (no upsampling).
+                            vel = (0.0, 0.0, 0.0)
+                            if MP_SEND_VELOCITY and cl.prev_vecC is not None:
+                                dt = now - cl.prev_t
+                                if dt > 1e-4:
+                                    vel = tuple((cur[i] - cl.prev_vecC[i]) / dt for i in range(3))
+                            cl.prev_vecC = cur
+                            cl.prev_t = now
+                            if MP_SMOOTH_INTERP:
+                                sample_t = cl.ts0 + (now - cl.relay_t0) - INTERP_LAG
+                            else:
+                                sample_t = st["interp"]   # relay sender off3 verbatim
+                            upd = repl_update_ship_transform(cl.rship, cur, st["quat"], vel,
+                                                             interp=sample_t)
+                            _broadcast_others(cl, upd)
+
+                        # TELEMETRY: accumulate relay cadence stats and log a summary every
+                        # MP_TELEMETRY_WINDOW samples. Reveals whether jitter is from the
+                        # SEND RATE (arrival dt large/uneven), sender-clock mismatch (off3 dt
+                        # vs arrival dt), or big per-sample position steps. div = |off74-vecC|.
+                        if MP_TELEMETRY:
+                            t = cl.tel
+                            if t is None or t["arr_prev"] is None:
+                                cl.tel = {"n": 0, "arr_prev": now, "off3_prev": st["interp"],
+                                          "pos_prev": cur, "quat_prev": st["quat"],
+                                          "arr": [], "off3": [], "step": [], "div": [], "rot": []}
+                            else:
+                                t["arr"].append(now - t["arr_prev"]); t["arr_prev"] = now
+                                t["off3"].append(st["interp"] - t["off3_prev"]); t["off3_prev"] = st["interp"]
+                                t["step"].append(math.dist(cur, t["pos_prev"])); t["pos_prev"] = cur
+                                t["div"].append(math.dist(st["pos"], st["vecC"]))
+                                # per-sample orientation change in degrees: 2*acos(|dot|)
+                                qd = abs(sum(st["quat"][k] * t["quat_prev"][k] for k in range(4)))
+                                t["rot"].append(math.degrees(2 * math.acos(min(1.0, qd))))
+                                t["quat_prev"] = st["quat"]
+                                t["n"] += 1
+                                if t["n"] >= MP_TELEMETRY_WINDOW:
+                                    def stat(a): return (sum(a)/len(a), min(a), max(a)) if a else (0,0,0)
+                                    am = stat(t["arr"]); om = stat(t["off3"])
+                                    sm = stat(t["step"]); dm = stat(t["div"]); rm = stat(t["rot"])
+                                    rate = 1.0/am[0] if am[0] > 0 else 0
+                                    log(f"  [tel] {cl.name} slot{cl.slot} n={t['n']} rate={rate:.0f}Hz "
+                                        f"arr_dt avg/max={am[0]*1e3:.0f}/{am[2]*1e3:.0f}ms "
+                                        f"pos_step avg/max={sm[0]:.1f}/{sm[2]:.1f} "
+                                        f"rot_deg/samp avg/max={rm[0]:.1f}/{rm[2]:.1f} "
+                                        f"off74-vecC avg/max={dm[0]:.1f}/{dm[2]:.1f}")
+                                    cl.tel = None
 
             # SECONDARY-FIRE experiment: client sends [2][1][07] (Player op7, no payload)
             # on FireSecondary. Server-authoritative; gs_stub normally ignores it -> no
@@ -1219,6 +1376,7 @@ def handle(conn, addr):
         with _clients_lock:
             if cl in _clients:
                 _clients.remove(cl)
+            _used_slots.discard(cl.slot)   # free the slot for reuse
         # TODO: broadcast a destroy for cl.player_nid/cl.ship_nid so the others drop
         # the disconnected player (destroy wire format not yet decoded; for now their
         # ship just goes inert until those clients reconnect).
@@ -1235,6 +1393,10 @@ def main():
     s.bind(("0.0.0.0", 9090))
     s.listen(5)
     log("[*] Game server stub listening on :9090")
+
+    if MP_INTERP_UPSAMPLE:
+        threading.Thread(target=_interp_emitter, daemon=True).start()
+        log(f"[*] interp upsampler @ {MP_UPSAMPLE_HZ}Hz, delay {int(INTERP_DELAY*1000)}ms")
 
     while True:
         try:
