@@ -6,6 +6,37 @@ against a local Python stack (`ubernet_stub.py` + `gs_stub.py`) — no official 
 
 ---
 
+## LAN play (two machines)
+
+The UberNet base URL is a **hardcoded string literal** in the binary — *not* an argv
+launch option (the `standalone-build` arg only selects the mode). So a client on a
+second machine needs the server's LAN IP baked into its own exe.
+
+**On the server box** (also runs a local client):
+```sh
+sudo ufw allow from <your-subnet>/24 to any port 8080,9090,9091 proto tcp   # once
+./run_server.sh --lan        # advertises this box's LAN IP (auto-detected) to clients
+./run_game.sh                # local host client (uses localhost — fine)
+```
+`--lan` exports `MB_SERVER_IP` so matchmake hands clients the box's LAN IP for the
+game server instead of `127.0.0.1`. Override the IP with `MB_SERVER_IP=<ip>`.
+
+**Build + deploy the second client:**
+```sh
+./build_lan_client.sh [SERVER_IP]   # default: auto-detect; makes mb_lan.exe + mb_lan.bat
+```
+Copy the two generated files into the *client* machine's Steam
+`common/Moon Breakers` dir (all DLLs it needs — including the debug CRT
+`msvcr100d`/`msvcp100d` — already ship in the depot), then run **`mb_lan.bat`**
+(it passes the required `standalone-build` mode arg). The binaries are build
+artifacts and aren't committed; transfer over the LAN, e.g.
+`scp '<gamedir>/mb_lan.*' user@client:'.../common/Moon Breakers/'`.
+
+Accounts are assigned by login order (first client in → Player1). Launch the host,
+then the second client; both pick Play → Matchmake.
+
+---
+
 ## ★ CURRENT STATUS (2026-05-30) — NAVIGABLE LOBBY + SHIP-SELECT REACHED
 
 Against the Python stubs alone, the game now goes:

@@ -7,9 +7,14 @@
 # Usage:
 #   ./run_server.sh            start both stubs, live output (Ctrl-C stops both)
 #   ./run_server.sh --bg       start both in background, print PIDs
+#   ./run_server.sh --lan      advertise this box's LAN IP to clients (real LAN play)
 #   ./run_server.sh --kill     stop running stubs
 #   ./run_server.sh --status   show what's listening on the stub ports
 #   ./run_server.sh --help     show this help
+#
+# LAN play: pass --lan so matchmake hands clients this machine's LAN IP for the
+# game server (instead of 127.0.0.1, which a remote client reads as itself).
+# Auto-detects the IP; override with MB_SERVER_IP=<ip>. See README "LAN play".
 #
 # Services:
 #   UberNet  HTTP  :8080  + WebSocket :9091   (auth, matchmake, profile save)
@@ -31,16 +36,29 @@ fi
 # shellcheck disable=SC1090
 [[ -f "$CONF" ]] && source "$CONF"
 
-BG=0; KILL=0; STATUS=0
+BG=0; KILL=0; STATUS=0; LAN=0
 for arg in "$@"; do
     case "$arg" in
         --bg)      BG=1 ;;
+        --lan)     LAN=1 ;;
         --kill)    KILL=1 ;;
         --status)  STATUS=1 ;;
         --help|-h) grep '^#' "$0" | sed '1d;s/^# \?//'; exit 0 ;;
         *) echo "Unknown option: $arg  (try --help)" >&2; exit 1 ;;
     esac
 done
+
+# ── LAN mode: advertise this box's LAN IP for the game server ────────────────────
+# MB_SERVER_IP is inherited by the python stubs (matchmake uses it as ServerHostname).
+if [[ $LAN -eq 1 && -z "${MB_SERVER_IP:-}" ]]; then
+    MB_SERVER_IP="$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+')"
+    [[ -z "$MB_SERVER_IP" ]] && { echo "ERROR: --lan could not auto-detect a LAN IP; set MB_SERVER_IP=<ip> manually." >&2; exit 1; }
+fi
+if [[ -n "${MB_SERVER_IP:-}" ]]; then
+    export MB_SERVER_IP
+    echo "LAN: advertising game server at $MB_SERVER_IP:$GAMESERVER_PORT (clients must reach this IP)"
+    echo "     open the firewall once: sudo ufw allow from <subnet>/24 to any port $UBERNET_PORT,$GAMESERVER_PORT,$WEBSOCKET_PORT proto tcp"
+fi
 
 _port_line() { ss -tlnp 2>/dev/null | grep ":$1 " || echo "not listening"; }
 

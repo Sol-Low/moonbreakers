@@ -31,8 +31,12 @@ Detour site 0x4d456f: 8b4dec 83c110 51  (MOV ECX,[EBP-0x14]; ADD ECX,0x10; PUSH 
 import shutil, os, struct, sys
 
 GD   = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
-EXE  = os.path.join(GD, "mb_server.exe")
+# Output exe + baked UberNet URL are overridable so we can build a LAN variant:
+#   MB_PATCH_OUT=mb_lan.exe MB_PATCH_URL=http://192.168.86.25:8080/ python3 patch_url_permanent.py
+# Defaults reproduce the same-machine mb_server.exe (localhost).
+EXE  = os.path.join(GD, os.environ.get("MB_PATCH_OUT", "mb_server.exe"))
 ORIG = os.path.join(GD, "mb_debug.exe.orig")
+URL_STR = os.environ.get("MB_PATCH_URL", "http://localhost:8080/")
 
 TXT_BASE = 0x400c00              # file = VA - TXT_BASE
 def f(va): return va - TXT_BASE
@@ -41,9 +45,13 @@ SITE_VA = 0x4d456f               # detour origin
 RET_VA  = 0x4d4576               # continue here after cave (after original PUSH ECX)
 CAVE_VA = 0x8f27a1               # executable cave (end-of-.text padding)
 
-# "http://localhost:8080/" as little-endian dwords (22 chars + null pad to 24)
-URL = b"http://localhost:8080/\x00\x00"
-URL_DW = [struct.unpack_from("<I", URL, i)[0] for i in range(0, 24, 4)]   # 6 dwords
+# Bake URL_STR into the heap buffer (cap=31). Pad with NULs to a dword boundary
+# (and ensure at least one trailing NUL terminator), then split into LE dwords.
+URL_SIZE = len(URL_STR)
+assert URL_SIZE <= 31, f"URL too long for cap-31 heap buffer: {URL_SIZE}"
+URL = URL_STR.encode() + b"\x00"                 # NUL terminator
+URL += b"\x00" * (-len(URL) % 4)                 # pad up to dword boundary
+URL_DW = [struct.unpack_from("<I", URL, i)[0] for i in range(0, len(URL), 4)]
 
 def movmem_eax(disp, imm):
     """MOV dword ptr [EAX+disp], imm32"""
@@ -58,7 +66,7 @@ cave += b"\x50"                  # PUSH EAX
 cave += b"\x8b\x41\x04"          # MOV EAX,[ECX+4]         ; EAX = *(service+0x14) = heap buf
 for i, dw in enumerate(URL_DW):
     cave += movmem_eax(i*4, dw)  # MOV [EAX + i*4], dword_i
-cave += b"\xc7\x41\x14" + struct.pack("<I", 22)   # MOV [ECX+0x14],22  ; size = service+0x24
+cave += b"\xc7\x41\x14" + struct.pack("<I", URL_SIZE)   # MOV [ECX+0x14],len  ; size = service+0x24
 cave += b"\x58"                  # POP EAX
 cave += b"\x51"                  # PUSH ECX                ; original combiner base arg
 # JMP back to RET_VA

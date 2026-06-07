@@ -84,8 +84,11 @@ Make a session survive normal play.
   sequence in `send_launch_sequence` skips the client's natural launch-completion.
 
 # Track E — Content & LAN deployment
-- 🔜 **Player 2 on a laptop (real LAN).** *Not started.* `MB_SERVER_IP` override is in place;
-  test over the network (vs same-machine). Open ports 8080, 9090, 9091 / firewall.
+- 🟡 **Player 2 on a laptop (real LAN).** Tooling done, gameplay test pending hardware.
+  `./run_server.sh --lan` (auto-detects + advertises LAN IP via `MB_SERVER_IP`);
+  `./build_lan_client.sh [ip]` bakes the server IP into `mb_lan.exe` + `mb_lan.bat`
+  (URL is a hardcoded literal, not argv). Stubs bind `0.0.0.0`; all client DLLs incl.
+  debug CRT ship in the depot. Open ports 8080/9090/9091 (ufw). See README "LAN play".
 - ⬜ **Carrier turrets missing.** Carriers should have defensive turrets. The carrier spec has
   `turret` bones (and Beacon/hangar bones), s17. Spawn turret objects on each carrier (and later
   wire them into combat). *(Issue: "missing turrets on the carriers".)*
