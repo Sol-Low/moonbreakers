@@ -74,9 +74,17 @@ Make a session survive normal play.
 - ⬜ **Reconnect handling** (client drops and rejoins mid-match).
 
 # Track D — Sync & feel polish
+- ✅ **Remote-ship motion sync (position + rotation).** Server-side snapshot interpolation:
+  gs_stub buffers the client's ~14Hz state and a 60Hz emitter broadcasts an interpolated
+  transform (pos lerp + quat nlerp) rendered `INTERP_DELAY` in the past. Fixes the
+  fling/jitter from the client extrapolating forward at spec speed between sparse samples.
+  Hardware-verified accurate. Details: `wdbg/SYNC_2026-06-06.md`.
+- ⬜ **Latency reduction (~0.5s today).** Floor is set by the client's **~14Hz state send
+  rate** (our `INTERP_DELAY` can't go below ~0.13s without starving → desync). The real
+  lever is finding/patching the client's state-send tick to raise the rate, which would let
+  the interp delay drop proportionally. *(client-side investigation)*
 - 🔜 **Launch-snap fix.** Warm the interp ring with a couple of transform samples at
   remote-ship create time so it doesn't snap right after the launch sequence.
-- ⬜ **Position-offset tuning.** Tighten the interp lead / clock alignment between ships.
 - 🟡 **"Launching in 0…" overlay** — suppressed via binary patch (overlay no longer draws).
   Cleaner fix TBD: let the launch state machine complete naturally (likely create at state 2
   and let the client run 2→3→1 itself, setting ship+0xfc, instead of forcing states) so the
@@ -84,11 +92,12 @@ Make a session survive normal play.
   sequence in `send_launch_sequence` skips the client's natural launch-completion.
 
 # Track E — Content & LAN deployment
-- 🟡 **Player 2 on a laptop (real LAN).** Tooling done, gameplay test pending hardware.
-  `./run_server.sh --lan` (auto-detects + advertises LAN IP via `MB_SERVER_IP`);
-  `./build_lan_client.sh [ip]` bakes the server IP into `mb_lan.exe` + `mb_lan.bat`
-  (URL is a hardcoded literal, not argv). Stubs bind `0.0.0.0`; all client DLLs incl.
-  debug CRT ship in the depot. Open ports 8080/9090/9091 (ufw). See README "LAN play".
+- ✅ **Player 2 on a laptop (real LAN).** Validated on hardware: two machines, both
+  joined, behavior matches same-machine play. `./run_server.sh --lan` (auto-detects +
+  advertises LAN IP via `MB_SERVER_IP`); `./build_lan_client.sh [ip]` bakes the server
+  IP into `mb_lan.exe` + `mb_lan.bat` (URL is a hardcoded literal, not argv). Stubs bind
+  `0.0.0.0`; all client DLLs incl. debug CRT ship in the depot. **Must open ufw ports
+  8080 (login) AND 9090/9091 (match) for the LAN subnet.** See README "LAN play".
 - ⬜ **Carrier turrets missing.** Carriers should have defensive turrets. The carrier spec has
   `turret` bones (and Beacon/hangar bones), s17. Spawn turret objects on each carrier (and later
   wire them into combat). *(Issue: "missing turrets on the carriers".)*
