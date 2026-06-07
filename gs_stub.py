@@ -620,6 +620,26 @@ MP_SHIPS = True                    # share+relay ships between clients (see each
 MP_DIAG = False                    # verbose per-frame [diag] dump of a ship's transform
                                    # fields (pos/vecC/vecD/quat) — for sync debugging.
 
+# ── Remote-ship interpolation timing (s34) ──────────────────────────────────────
+# A remote ship's orientation ONLY updates when the client's interp ring CONSUMES a
+# sample (FUN_00536580); between samples FUN_00531350 dead-reckons position forward
+# along the facing but does NOT rotate. The ring consumes samples while
+# sample.time <= playback_clock(ship+0x294), where the playback clock seeds from the
+# first sample and free-runs at the RECEIVER's real frame-dt. So consume cadence —
+# i.e. how smoothly rotation tracks — is governed entirely by the timestamp we put on
+# each relayed sample. Relaying the SENDER's raw stream timestamp (off3) carries its
+# frame-time + network jitter, so samples land out of cadence with the receiver's
+# smooth clock and orientation gets consumed in BURSTS (frozen, then snaps) = "rotation
+# delayed / not happening". MP_SMOOTH_INTERP re-stamps each sample on a smooth
+# real-wall-rate clock (anchored to the sender's first off3 so the absolute scale /
+# seed / threshold behave exactly as before, just jitter-free).
+MP_SMOOTH_INTERP = True
+# Seconds the relayed sample time trails the smooth clock. Must exceed inter-sample +
+# network jitter so samples are reliably "due" each frame (else they wait in the future
+# = stall); larger = more forward dead-reckon between the last sample and render time
+# (slight position lead). ~one send interval is a good start.
+INTERP_LAG = 0.05
+
 _clients = []                      # list[ClientState] currently connected
 _clients_lock = threading.Lock()
 _slot_seq = [0]                    # monotonically increasing slot allocator
@@ -655,6 +675,8 @@ class ClientState:
         self.alive = True
         self.prev_vecC = None         # last relayed world pos (for velocity calc)
         self.prev_t = 0.0             # monotonic time of last snapshot
+        self.ts0 = None               # sender off3 at first relayed sample (scale anchor)
+        self.relay_t0 = 0.0           # monotonic time of that first relayed sample
 
 def _player_create_msg(nid, name, carrier_idx):
     """[1][nid][OBJ_PLAYER][dirty=0x02][name][zigzag carrier_idx]. Used both for a
@@ -1001,11 +1023,26 @@ def handle(conn, addr):
                                 vel = tuple((cur[i] - cl.prev_vecC[i]) / dt for i in range(3))
                         cl.prev_vecC = cur
                         cl.prev_t = now
-                        # Relay the sender's OWN interp timestamp (off3) so the receiver's
-                        # interp ring can order samples (sending 0.0 broke ordering -> the
-                        # ship dead-reckoned the stale launch velocity = "rocket forward").
+                        # Sample timestamp for the receiver's interp ring. The ring consumes
+                        # samples while sample.time <= playback_clock (which seeds from the
+                        # first sample then free-runs at the receiver's real dt). Relaying the
+                        # sender's raw off3 carries its frame/network jitter -> burst-consume
+                        # -> laggy/steppy rotation. MP_SMOOTH_INTERP re-stamps on a smooth
+                        # real-wall-rate clock anchored to the sender's first off3 (same scale,
+                        # so the seed/threshold behave identically), trailing by INTERP_LAG so
+                        # samples are reliably "due" each frame -> orientation tracks promptly.
+                        if MP_SMOOTH_INTERP:
+                            if cl.ts0 is None:
+                                cl.ts0 = st["interp"]
+                                cl.relay_t0 = now
+                            sample_t = cl.ts0 + (now - cl.relay_t0) - INTERP_LAG
+                        else:
+                            sample_t = st["interp"]   # legacy: relay sender off3 verbatim
+                        if MP_DIAG and _diag_n % 40 == 0:
+                            log(f"  [diag] slot{cl.slot} stamp={round(sample_t,3)} "
+                                f"off3={round(st['interp'],3)} |v|={round(sum(c*c for c in vel)**0.5,1)}")
                         upd = repl_update_ship_transform(cl.rship, cur, st["quat"], vel,
-                                                         interp=st["interp"])
+                                                         interp=sample_t)
                         _broadcast_others(cl, upd)
 
             # SECONDARY-FIRE experiment: client sends [2][1][07] (Player op7, no payload)
