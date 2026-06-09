@@ -163,7 +163,10 @@ def _load_ship_cfg(specs_dir=SPECS_DIR):
     {config.ID: [10 cfg floats]} table. Any unreadable spec is skipped (falls back to
     DEFAULT_CFG at lookup time). Temporary baseline = the ships' own stock stats."""
     table = {}
-    for gov in glob.glob(os.path.join(specs_dir, "*_government.json")):
+    # s41: scan BOTH *_government.json AND *_pirates.json (keyed by config.ID, e.g.
+    # LT_FTR_1_GOV / LT_FTR_1_PIR) so pirate ships get their real stats, not DEFAULT_CFG.
+    for gov in glob.glob(os.path.join(specs_dir, "*_government.json")) \
+             + glob.glob(os.path.join(specs_dir, "*_pirates.json")):
         try:
             with open(gov) as f:
                 g = json.load(f)
@@ -193,9 +196,11 @@ SHIP_CFG = _load_ship_cfg()
 # Pulled from each ship's *_government.json config.maxHealth/startingHealth (s31).
 DEFAULT_HP = 100.0
 def _load_ship_hp(specs_dir=SPECS_DIR):
-    """{config.ID: maxHealth} from *_government.json (config.maxHealth/startingHealth)."""
+    """{config.ID: maxHealth} from *_government.json + *_pirates.json (s41: was gov-only ->
+    pirate ships fell back to DEFAULT_HP=100; a 4000hp bomber died in one hit)."""
     table = {}
-    for gov in glob.glob(os.path.join(specs_dir, "*_government.json")):
+    for gov in glob.glob(os.path.join(specs_dir, "*_government.json")) \
+             + glob.glob(os.path.join(specs_dir, "*_pirates.json")):
         try:
             with open(gov) as f:
                 conf = json.load(f).get("config", {})
@@ -633,18 +638,47 @@ COMBAT_ENABLED   = True    # master switch for hit/damage adjudication
 COMBAT_SELF_TEST = False   # True = wire smoke-test (fire damages the SHOOTER'S OWN ship, even
                            # solo). False = REAL COMBAT: ray-cast each shot vs ENEMY ships and
                            # damage the ones in the line of fire (server-authoritative).
-COMBAT_PRIMARY_DMG   = 600.0  # ★TEST VALUE (s40b): one-shot kill (500hp mamba) so a SINGLE hit
-                              # confirms the full loop (damage->death->explosion). Dial back to
-                              # ~12 for real balance once confirmed.
-COMBAT_SECONDARY_DMG = 600.0  # ★TEST VALUE: one torpedo = instant kill (confirm). ~150 for real.
+COMBAT_PRIMARY_DMG   = 25.0   # damage per PRIMARY-fire msg that hits (s41c: bumped 12->25 so gun
+                              # fire is more perceptible — gun fires rapidly, ~150 dps held).
+COMBAT_SECONDARY_DMG = 150.0  # damage per SECONDARY (torpedo) hit -> ~3-4 torpedoes kill a mamba
 COMBAT_TEST_DMG  = 200.0   # damage used in COMBAT_SELF_TEST mode only
-COMBAT_HIT_RADIUS = 150.0  # enemy hit-sphere radius (world units) for the ray test — generous
-                           # for easy confirmation (positions are interpolated/laggy). Tighten later.
+COMBAT_HIT_RADIUS = 400.0  # enemy hit-sphere radius (world units) for the ray test. s41c: 120 was
+                           # too tight for PRIMARY (gun aim + interp lag rarely put the ray within
+                           # 120u of the enemy -> "gun does nothing"). 400 = generous/auto-aim-ish so
+                           # gunfire connects when roughly pointed at the foe.
+COMBAT_DIAG       = True   # s41c: log primary-fire adjudication (received? parsed? nearest enemy
+                           # ray distance?) to diagnose misses. Rate-limited ~1/s per shooter.
 COMBAT_MAX_RANGE  = 9000.0 # max shot reach for the ray hit test (covers the wider arena)
 COMBAT_WEAPON_FX_IDX = -1  # weaponSpecIdx for op3 hit FX (-1 = none/safe; 0..21 = pool idx)
 COMBAT_ATTRIBUTION = False # send attacker Player net_id as op3 instigator (kill credit);
                            # -1 (none) first for max safety, enable once the wire is proven
 COMBAT_RESPAWN_HP = True   # reset HP to max after death (instant; full respawn flow TBD)
+DEATH_CLOSE_HANGAR = True  # s41c: on death also send the dead player Player op3 (close-hangar) so
+                           # they actually LOSE the ship -> lost-ship/killcam UI + respawn timer
+                           # (FUN_00478160) instead of flying on after the op1 explosion VFX.
+DEATH_RESPAWN      = True   # s41c: after op3 (lose ship -> spectator/killcam), send op0 (team-assign)
+                           # to bring the dead player back to the ship-SELECT to relaunch (respawn).
+RESPAWN_DELAY      = 4.0    # seconds after death before op0 (let the killcam play)
+
+# ── Track A: weapon cosmetics (s41) — make incoming PRIMARY (gun) fire VISIBLE ─────
+# Secondary (torpedo) already spawns a visible NetPersistentShot. Primary is a hitscan
+# burst the game does NOT replicate, so other players never see your gun fire. We
+# synthesize machine-gun tracer shots (poolID 0 gov / 1 pirate, standard_cannon) for the
+# OTHER clients along each bullet direction. They auto-despawn via the shot's 1.2s
+# lifetime; net_ids recycle in a per-client ring (reused only long after the shot expired,
+# so no "net_id already exists" clash and no destroy wire needed).
+TRACER_PRIMARY     = False  # s41b: OFF after the crash. poolID 0 (machine gun) is a "Simulated"
+                            # shot -> server-spawning it crashes the recipient (shot.cpp:565 assert
+                            # replicator()->isServer()). Only "networked" shots are safe to replicate.
+                            # Flipped PRIMARY_POOL to the ROCKET (networked, like the torpedo we
+                            # already spawn safely) so it CAN be re-enabled -> a fast rocket stands in
+                            # as the gun-fire tracer (looks like a bolt/rocket, not a true gun streak).
+PRIMARY_POOL_GOV   = 20     # ROCKET shot-pool idx (networked, SAFE); gov=20 / pirate=21
+PRIMARY_SHOT_SPEED = 750.0  # fast streak (rocket spec speed is 400; we override via vel)
+TRACER_NID_BASE    = 600    # net_id ring base (clear of rocks 200 / dummies 300 / shots 1000+)
+TRACER_RING        = 64     # net_ids per client, recycled cyclically
+TRACER_MAX_PER_MSG = 2      # cap tracers spawned per primary-fire message
+TRACER_MIN_DT      = 0.08   # min seconds between tracers per shooter (rate cap ~12/s)
 SHOT_VEL_MODE   = "shipvel"  # "shipvel" = ship's travel dir (vecD) * speed [robust];
                              # "quat" = quat_forward(orientation) * speed [convention guess];
                              # "zero" = no velocity (test if the shot self-propels)
@@ -870,6 +904,9 @@ class ClientState:
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
         self.last_pos = None
+        self.tracer_i = 0          # s41: recycled tracer net_id counter (gun-fire cosmetic)
+        self.last_tracer_t = 0.0   # s41: tracer rate-limit timestamp
+        self.last_diag_t = 0.0     # s41c: COMBAT_DIAG primary-fire log rate-limit
         self.prev_vecC = None         # last relayed world pos (for velocity calc)
         self.clk_seeded = False       # s38: first emitted transform seeds the receiver's
                                       # clock MP_INTERP_BUFFER behind the frontier (see emitter)
@@ -935,6 +972,18 @@ def _ray_sphere_hit(origin, direction, center, radius, max_range):
     closest = tuple(origin[i] + t * d[i] for i in range(3))
     return math.dist(closest, center) <= radius
 
+def _ray_closest_dist(origin, direction, center, max_range):
+    """Closest approach distance from `center` to the ray (origin, direction), or None if the
+    point is behind the origin / beyond max_range. For COMBAT_DIAG primary-miss logging."""
+    dlen = math.sqrt(sum(c * c for c in direction)) or 1.0
+    d = tuple(c / dlen for c in direction)
+    dx = tuple(center[i] - origin[i] for i in range(3))
+    t = sum(dx[i] * d[i] for i in range(3))
+    if t < 0.0 or t > max_range:
+        return None
+    closest = tuple(origin[i] + t * d[i] for i in range(3))
+    return math.dist(closest, center)
+
 def apply_damage(victim, dmg, impact, attacker=None):
     """Server-authoritative damage (Track A). Subtract victim HP, replicate the hit to the
     victim's client (op3 = FX + damage numbers, on its own ship nid 5) and to every other
@@ -970,8 +1019,26 @@ def apply_damage(victim, dmg, impact, attacker=None):
         _broadcast_others(victim, repl_death(victim.rship))
         log(f"  [combat] {victim.name} DESTROYED"
             + (f" by {attacker.name}" if attacker and not is_self else ""))
+        if DEATH_CLOSE_HANGAR:
+            try:
+                # Player op3 = close-hangar -> lost-ship/killcam UI + respawn timer (FUN_00478160).
+                # Takes the ship away from the dead player (op1 only plays the explosion VFX).
+                send_msg(victim.conn, repl_submsg(victim.player_nid, bytes([0x03])))
+                log(f"  [combat] {victim.name} -> op3 close-hangar (lose ship -> respawn)")
+            except Exception as e:
+                log(f"  [combat] op3 -> victim failed: {e}")
+        victim.deployed = False           # dead: stop adjudicating hits until they re-deploy
         if COMBAT_RESPAWN_HP:
-            victim.hp = victim.max_hp     # instant HP reset (full respawn flow TBD)
+            victim.hp = victim.max_hp     # HP reset for the respawn (re-deploy also resets it)
+        if DEATH_RESPAWN:
+            def _respawn(v):
+                try:
+                    # op0 (Player team-assign) re-opens the ship-SELECT UI -> user relaunches.
+                    send_msg(v.conn, repl_submsg(v.player_nid, bytes([0x00])))
+                    log(f"  [combat] {v.name} -> op0 respawn (ship-select)")
+                except Exception as e:
+                    log(f"  [combat] op0 respawn -> {v.name} failed: {e}")
+            threading.Timer(RESPAWN_DELAY, _respawn, args=(victim,)).start()
 
 def _combat_hit_enemies(shooter, rays, dmg):
     """Server-side hit adjudication: `rays` = list of (origin, direction). Apply `dmg` ONCE to
@@ -990,6 +1057,30 @@ def _combat_hit_enemies(shooter, rays, dmg):
                 victims.append(tgt)
                 break
     return victims
+
+def _spawn_tracers(cl, dirs):
+    """COSMETIC (s41): spawn visible machine-gun tracers (NetPersistentShot) for the OTHER
+    clients along the shooter's primary-fire bullet directions, from its muzzle (~last_pos), so
+    the TARGET can SEE incoming gun fire (primary isn't normally replicated). Each tracer
+    auto-despawns via the machine-gun shot lifetime (1.2s); net_ids recycle in a per-client ring
+    (reused only long after expiry -> no 'net_id exists' clash, no destroy wire needed). Rate-
+    limited so held fire doesn't flood the net."""
+    if not (TRACER_PRIMARY and MULTIPLAYER and cl.last_pos is not None):
+        return
+    now = time.monotonic()
+    if now - cl.last_tracer_t < TRACER_MIN_DT:
+        return
+    cl.last_tracer_t = now
+    pool = PRIMARY_POOL_GOV + (cl.carrier_idx & 1)      # gov=0 / pirate=1 machine gun
+    for d in dirs[:TRACER_MAX_PER_MSG]:
+        mag = math.sqrt(sum(c * c for c in d)) or 1.0
+        vel = tuple(c / mag * PRIMARY_SHOT_SPEED for c in d)
+        nid = TRACER_NID_BASE + cl.slot * TRACER_RING + (cl.tracer_i % TRACER_RING)
+        cl.tracer_i += 1
+        msg = repl_create_shot(nid, pool, owner_nid=cl.rplayer, shooter_nid=cl.rship,
+                               target_nid=-1, pos=cl.last_pos,
+                               quat=(0.0, 0.0, 0.0, 1.0), vel=vel, scalar=1.0)
+        _broadcast_others(cl, msg)
 
 def _nlerp(q0, q1, a):
     """Normalized linear quaternion interp. nlerp (not slerp) is cheap, can't produce a
@@ -1517,19 +1608,30 @@ def handle(conn, addr):
             # DIRECTIONS, so ray-cast each from the shooter's tracked position and damage any
             # enemy in the line of fire. (Not relayed as visible tracers — the victim gets the
             # op3 hit FX from apply_damage; tracer cosmetics are a separate, deferred item.)
-            if COMBAT_ENABLED and data[:3] == bytes([0x02, cl.ship_nid, 0x01]):
-                if COMBAT_SELF_TEST:
-                    apply_damage(cl, COMBAT_PRIMARY_DMG, cl.last_pos or (0.0, 0.0, 0.0),
+            # PRIMARY FIRE: [2][victimShipNid][01][burst]. ★s41d: the client already did the
+            # hitscan — the NID is the ENEMY SHIP IT HIT (that victim's rship as this shooter
+            # sees it, e.g. 11/13). So we don't ray-cast; we map the nid -> victim and apply
+            # damage directly (client detects the hit, server adjudicates the damage = standard
+            # hitscan model). nid = our own ship(5) / player(1) / unknown -> not a tracked enemy
+            # -> fall through so Player messages ([2][1][..]) still route correctly.
+            if COMBAT_ENABLED and len(data) >= 3 and data[0] == 0x02 and data[2] == 0x01:
+                with _clients_lock:
+                    victim = next((c for c in _clients if c.rship == data[1] and c is not cl
+                                   and c.alive and c.deployed), None)
+                if victim is not None:
+                    apply_damage(victim, COMBAT_PRIMARY_DMG, victim.last_pos or (0.0, 0.0, 0.0),
                                  attacker=cl)
-                elif cl.last_pos is not None:
-                    dirs = parse_primary_burst(data, cl.ship_nid)
-                    if dirs:
-                        rays = [(cl.last_pos, d) for d in dirs]
-                        v = _combat_hit_enemies(cl, rays, COMBAT_PRIMARY_DMG)
-                        if v:
-                            log(f"  [combat] {cl.name} primary hit "
-                                f"{', '.join(t.name for t in v)}")
-                continue
+                    if COMBAT_DIAG and (time.monotonic() - cl.last_diag_t) > 1.0:
+                        cl.last_diag_t = time.monotonic()
+                        log(f"  [combat] {cl.name} primary hit {victim.name} "
+                            f"(nid {data[1]}, hp {victim.hp:.0f}/{victim.max_hp:.0f})")
+                    continue
+                elif COMBAT_DIAG and (time.monotonic() - cl.last_diag_t) > 1.0:
+                    cl.last_diag_t = time.monotonic()
+                    with _clients_lock:
+                        rs = sorted(c.rship for c in _clients if c is not cl)
+                    log(f"  [diag] {cl.name} primary nid {data[1]} -> no tracked enemy "
+                        f"(enemy rships={rs})")
 
             # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
             if data[:3] == bytes([0x02, cl.player_nid, 0x04]) and not match_started:
