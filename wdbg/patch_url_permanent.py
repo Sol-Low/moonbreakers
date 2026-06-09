@@ -12,6 +12,12 @@ Patch 2 (SYNC): normalize is_local_player (FUN_00411b00) so only +0x4a==1 counts
                 (constant forward drift, faster than the owner, desync). Returning
                 (byte==1) maps 0xCD->0 so remote ships stop self-propelling, while
                 the real local player (set to 1 at 0x47a7d6) is unaffected.
+Patch 3 (OVERLAY): suppress the stuck "Launching in 0..." HUD overlay.
+Patch 4 (SEND RATE): raise the local-ship state-send frequency (_DAT_0091cd7c, the
+                send PERIOD, stock 0.06667s/~15 Hz) via MB_SEND_HZ (default 30). This
+                is the root latency/smoothness lever for remote-ship sync: a denser
+                source stream lets the gs_stub upsampler interpolate over smaller gaps
+                so INTERP_DELAY can drop. Pair a higher rate with a lower INTERP_DELAY.
 
 --- Patch 1 (URL) details ---
 
@@ -103,11 +109,33 @@ OVERLAY_OLD = bytes.fromhex("0f8414010000")          # JZ 0x44f84c
 overlay_new = b"\xe9" + struct.pack("<i", 0x44f84c - (OVERLAY_VA + 5)) + b"\x90"
 assert len(overlay_new) == len(OVERLAY_OLD), len(overlay_new)
 
+# ---- Patch 4 (SEND RATE): raise the local-ship state-send frequency ----
+# In the per-ship tick FUN_00531590, the LOCAL player serializes+sends its own state only
+# when worldtime >= ship+0x168, then re-arms: ship+0x168 = worldtime + _DAT_0091cd7c.
+# So _DAT_0091cd7c (.rdata @0x91cd7c) IS the state-send PERIOD. Stock = 0.06667s (~15 Hz),
+# which is the *source* cadence that floors remote-ship latency/smoothness: between sends the
+# receiver only has the forward dead-reckon (FUN_00531350, no rotation) until the next sample,
+# and our gs_stub upsampler can only interpolate between these sparse samples. Lowering the
+# period -> denser source samples -> the upsampler interpolates over smaller gaps -> INTERP_DELAY
+# can drop -> lower perceived latency AND more accurate rotation during turns.
+# Single READ xref (the send gate); nothing else depends on it -> safe to retune.
+# Bandwidth is trivial on LAN (~50 B/sample * Hz * players). Default 30 Hz (conservative 2x);
+# set MB_SEND_HZ=60 to match the stub's 60 Hz emitter exactly.
+# VA<->file (.rdata): file = VA - 0x401400   (.rdata RVA 0x4f3000 -> raw 0x4f1c00).
+RDATA_BASE   = 0x401400
+def fr(va): return va - RDATA_BASE
+SEND_HZ      = float(os.environ.get("MB_SEND_HZ", "30"))
+SENDRATE_VA  = 0x91cd7c
+SENDRATE_OLD = bytes.fromhex("8988883d")             # 0.06667s (~15 Hz), stock value
+sendrate_new = struct.pack("<f", 1.0 / SEND_HZ)
+assert len(sendrate_new) == len(SENDRATE_OLD)
+
 PATCHES = [
-    (f(SITE_VA),    bytes.fromhex("8b4dec83c11051"), detour,      "detour @0x4d456f -> cave"),
-    (f(CAVE_VA),    b"\x00" * len(cave),             cave,        f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
-    (f(ISLOCAL_VA), ISLOCAL_OLD,                     islocal_new, "is_local_player @0x411b00 -> (==1)"),
-    (f(OVERLAY_VA), OVERLAY_OLD,                     overlay_new, "suppress 'Launching in 0' overlay @0x44f732"),
+    (f(SITE_VA),       bytes.fromhex("8b4dec83c11051"), detour,       "detour @0x4d456f -> cave"),
+    (f(CAVE_VA),       b"\x00" * len(cave),             cave,         f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
+    (f(ISLOCAL_VA),    ISLOCAL_OLD,                     islocal_new,  "is_local_player @0x411b00 -> (==1)"),
+    (f(OVERLAY_VA),    OVERLAY_OLD,                     overlay_new,  "suppress 'Launching in 0' overlay @0x44f732"),
+    (fr(SENDRATE_VA),  SENDRATE_OLD,                    sendrate_new, f"state-send period @0x91cd7c -> {SEND_HZ:g} Hz"),
 ]
 
 def main():

@@ -1,0 +1,29 @@
+# cmds_findhealth.txt — locate the REAL health field empirically (2026-06-08 s39f).
+# ship+0x3c0 turned out to be a position vec3, not health. Find the field that holds
+# 500.0 (mamba maxHealth = 0x43fa0000) on the live local ship.
+#
+# FUN_00531590 = per-ship client tick, ECX=ship at entry. Fires every frame per ship
+# once in-arena. RUN: deploy + fly, then it fires. Look for 43fa0000 in the dumps;
+# its offset from $ecx = the health field. (winedbg prints dwords as the value, so a
+# 500.0 float reads "43fa0000" directly.) islocal[+110]=01 marks YOUR ship.
+
+break *0x00531590
+echo ### bp ship-tick @531590 (ECX=ship). DEPLOY + FLY, then it fires. ###
+
+c
+echo == TICK 1 == ship ptr:
+print $ecx
+echo islocal[+110] (01=your ship):
+x/1x $ecx+0x110
+echo dump $ecx+0x100 .. +0x460 (find 43fa0000 = health 500):
+x/216x $ecx+0x100
+
+c
+echo == TICK 2 == ship ptr:
+print $ecx
+echo islocal[+110]:
+x/1x $ecx+0x110
+echo dump $ecx+0x100 .. +0x460:
+x/216x $ecx+0x100
+
+quit

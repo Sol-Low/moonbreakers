@@ -188,6 +188,27 @@ def _load_ship_cfg(specs_dir=SPECS_DIR):
 
 SHIP_CFG = _load_ship_cfg()
 
+# Per-ship max health for the Track A combat model. gs_stub is the authoritative server
+# (the op3 client damage handler is FX-only, ship.cpp:0x5f8) so it owns HP in Python.
+# Pulled from each ship's *_government.json config.maxHealth/startingHealth (s31).
+DEFAULT_HP = 100.0
+def _load_ship_hp(specs_dir=SPECS_DIR):
+    """{config.ID: maxHealth} from *_government.json (config.maxHealth/startingHealth)."""
+    table = {}
+    for gov in glob.glob(os.path.join(specs_dir, "*_government.json")):
+        try:
+            with open(gov) as f:
+                conf = json.load(f).get("config", {})
+            sid = conf.get("ID")
+            hp = conf.get("maxHealth", conf.get("startingHealth"))
+            if sid and hp:
+                table[sid] = float(hp)
+        except Exception:
+            pass
+    print(f"[cfg] loaded HP for {len(table)} ships")
+    return table
+SHIP_HP = _load_ship_hp()
+
 def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
                      pos=None, orient=None):
     """Ship create (obj_type=4) — spawn the local player's flyable ship.
@@ -252,7 +273,16 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
     if ship_state:
         p += bytes([ship_state & 0xFF])   # ship+0xf8 launch-state (dirty 0x1)
     if dirty & 0x7e:
-        p += struct.pack("<f", 0.0)       # movement-apply block interp scalar
+        # ★s38 CLOCK-DOMAIN FIX (winedbg 2026-06-08): this interp scalar SEEDS the
+        # remote ship's playback clock (ship+0x294) via the create's first movement-
+        # apply (gate clock=-1.0 from bind -> SEED). Sending 0.0 seeded the clock into
+        # the WRONG domain (0.0 + client wall-clock), leaving it ~0.47s AHEAD of the
+        # sender-off3 sample stream -> no future sample to interp toward -> forward
+        # dead-reckon = frozen rotation / "extremely delayed". A NEGATIVE seed keeps
+        # clock<0 so the FIRST real repl_update_ship_transform re-seeds it to a genuine
+        # in-domain sample_t. Spawn pos/orient still apply. winedbg clockwatch:
+        # HIT3 clock=10.60 vs sample_t=10.13 (gap +0.47).
+        p += struct.pack("<f", -1.0)      # movement-apply block interp scalar (defer clock seed)
     return p
 
 def repl_update_ship_state(net_id, state):
@@ -321,6 +351,34 @@ def repl_create_shot(net_id, spec_idx, owner_nid, shooter_nid, target_nid,
     p += struct.pack("<f", scalar)
     return p
 
+def repl_damage(ship_nid, dmg, impact=(0.0, 0.0, 0.0),
+                instigator_nid=-1, weapon_idx=-1, idx2=-1):
+    """Ship DAMAGE event (server->client). Routed to Ship::clientProcessMessage
+    (FUN_00533ab0) message type 3 -> FUN_0042f330 parses a DamageInfo, then
+    FUN_00534ca0 (ship.cpp:0x5f8, asserts !isServer) renders it: hit FX on remote
+    ships, damage-indicator numbers for the local player. Decoded 2026-06-08 (s39).
+    The client handler is FX-ONLY — gs_stub owns the authoritative HP.
+    DamageInfo wire (read order FUN_0042f330):
+      [uvarint weaponSpecIdx]  (FUN_00411450; -1 -> 0xFFFFFFFF = none/no-FX)
+      [3f impact x,y,z]        (FUN_00411510)
+      [svle instigatorNid]     (FUN_00411410; attacker roids::Player nid, -1=none)
+      [svle idx2]              (FUN_00411410; FUN_00412320 lookup, -1=none/safe)
+      [f32 damage]             (FUN_00411510; HP removed)"""
+    p  = bytes([0x03])                          # Ship clientProcessMessage type 3 = damage
+    p += vle(weapon_idx & 0xFFFFFFFF)           # uvarint; -1 -> 0xFFFFFFFF (client cmp == -1)
+    p += struct.pack("<3f", *impact)            # impact world pos
+    p += zigzag(instigator_nid)                 # signed VLE attacker Player nid (-1 = none)
+    p += zigzag(idx2)                           # signed VLE (-1 = none)
+    p += struct.pack("<f", float(dmg))          # damage amount
+    return repl_submsg(ship_nid, p)             # -> [2][ship_nid][03]...
+
+def repl_death(ship_nid):
+    """Ship DEATH (server->client). Ship::clientProcessMessage type 1 = FUN_00535180
+    (death/explosion FX, killcam gate). The server emits this op1 at mHealth<0 from
+    FUN_00534230 (same op1 the turret death uses). Decoded 2026-06-08 (s39b).
+    Reads no wire fields -> bare opcode."""
+    return repl_submsg(ship_nid, bytes([0x01]))
+
 def parse_ship_state(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
     """Parse a client->server ship-state stream msg [2][NID_SHIP=5][00][...] (86 bytes),
     reversed from Ship state reader FUN_00533c10. Returns a dict of the fields we need
@@ -373,6 +431,33 @@ def parse_shot_event(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
     pos = struct.unpack_from("<3f", data, off); off += 12
     quat = struct.unpack_from("<4f", data, off)
     return {"widx": widx, "target": tgt, "pos": pos, "quat": quat}
+
+def parse_primary_burst(data, ship_nid):
+    """Parse a PRIMARY hitscan-fire burst [2][shipNid][01][...] (client->server).
+    From Ship::serverProcessMessage subtype 1 = FUN_0042fbb0: reads a uvarint count, then
+    `count` per-bullet DamageInfos (FUN_0042f330). Each DamageInfo:
+      [uvarint weaponSpecIdx][3f DIRECTION (unit, world)][svle instigator][svle idx2][f32 dmg]
+    The vec3 is the firing DIRECTION (a ~unit vector), NOT a hit position — so the SERVER must
+    ray-cast it from the shooter to find what was hit. Returns a list of unit direction vec3
+    (one per bullet), or None if not a primary-fire message."""
+    if len(data) < 4 or data[:3] != bytes([0x02, ship_nid, 0x01]):
+        return None
+    try:
+        off = 3
+        count, off = _read_vle(data, off)
+        if count > 64:                       # sanity guard against a misparse
+            return None
+        dirs = []
+        for _ in range(count):
+            _widx, off = _read_vle(data, off)               # weaponSpecIdx
+            d = struct.unpack_from("<3f", data, off); off += 12   # firing direction
+            _inst, off = _read_zz(data, off)                # instigator nid
+            _idx2, off = _read_zz(data, off)                # team
+            off += 4                                        # f32 damage (we use COMBAT_PRIMARY_DMG)
+            dirs.append(d)
+        return dirs
+    except Exception:
+        return None
 
 def quat_forward(q):
     """Forward (local +Z) world vector from quat. Stream order assumed (w,x,y,z) since
@@ -437,7 +522,13 @@ PIRATE_CARRIER     = True
 # this game (pirate carrier at (0,0,3000) rendered "way above"), so we separate the
 # two carriers along X and keep Z equal -> they sit side-by-side, same altitude, easy
 # to read. (Was stacked vertically when they differed only in Z.)
-CARRIER_SEPARATION = 8000.0
+# s36: pulled in from 8000 to 1000 so the two spawns are ~700-900u apart (carriers are
+# ~400-500u wide via the ±200 tube span, so ±500 = no model overlap) -> can see each
+# other right after launch instead of flying across the map every test. Bump back up
+# (e.g. 8000) for "real match" spacing.
+CARRIER_SEPARATION = 1000.0   # back together (s40b) for close-range combat confirmation
+                              # (6000 spread it too far to reliably engage). Revisit arena
+                              # size AFTER the hit->damage->death loop is confirmed end-to-end.
 GOV_CARRIER_POS    = (-CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 0, left
 PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
 # Faction-slot mapping is INVERTED vs the MCO byte order (observed 2026-06-04 s17):
@@ -533,6 +624,27 @@ SHOT_SPEC_IDX   = 5      # shot-pool index (live probe: HUD drew idx 5; 0..21 al
 SHOT_SPEED      = 150.0  # forward speed applied to the missile
 SHOT_NID_BASE   = 100    # net_id of the first spawned shot; increments per shot
 SHOT_POS_FIELD  = "pos"  # which parsed field to spawn from: "pos"(off74) or "vecC"(off32)
+
+# ── Track A: combat hit/damage (s39, wdbg/COMBAT_2026-06-08.md) ─────────────────
+# gs_stub adjudicates shot->ship hits server-side and replicates op3 (damage FX +
+# numbers) / op1 (death/explosion). The op3 client handler is FX-ONLY, so gs_stub
+# owns HP (per-ship maxHealth in SHIP_HP).
+COMBAT_ENABLED   = True    # master switch for hit/damage adjudication
+COMBAT_SELF_TEST = False   # True = wire smoke-test (fire damages the SHOOTER'S OWN ship, even
+                           # solo). False = REAL COMBAT: ray-cast each shot vs ENEMY ships and
+                           # damage the ones in the line of fire (server-authoritative).
+COMBAT_PRIMARY_DMG   = 600.0  # ★TEST VALUE (s40b): one-shot kill (500hp mamba) so a SINGLE hit
+                              # confirms the full loop (damage->death->explosion). Dial back to
+                              # ~12 for real balance once confirmed.
+COMBAT_SECONDARY_DMG = 600.0  # ★TEST VALUE: one torpedo = instant kill (confirm). ~150 for real.
+COMBAT_TEST_DMG  = 200.0   # damage used in COMBAT_SELF_TEST mode only
+COMBAT_HIT_RADIUS = 150.0  # enemy hit-sphere radius (world units) for the ray test — generous
+                           # for easy confirmation (positions are interpolated/laggy). Tighten later.
+COMBAT_MAX_RANGE  = 9000.0 # max shot reach for the ray hit test (covers the wider arena)
+COMBAT_WEAPON_FX_IDX = -1  # weaponSpecIdx for op3 hit FX (-1 = none/safe; 0..21 = pool idx)
+COMBAT_ATTRIBUTION = False # send attacker Player net_id as op3 instigator (kill credit);
+                           # -1 (none) first for max safety, enable once the wire is proven
+COMBAT_RESPAWN_HP = True   # reset HP to max after death (instant; full respawn flow TBD)
 SHOT_VEL_MODE   = "shipvel"  # "shipvel" = ship's travel dir (vecD) * speed [robust];
                              # "quat" = quat_forward(orientation) * speed [convention guess];
                              # "zero" = no velocity (test if the shot self-propels)
@@ -619,7 +731,7 @@ MP_SHIPS = True                    # share+relay ships between clients (see each
                                    # False for a stable lobby-only baseline.
 MP_DIAG = False                    # verbose per-frame [diag] dump of a ship's transform
                                    # fields (pos/vecC/vecD/quat) — for sync debugging.
-MP_TELEMETRY = False               # log periodic [tel] (receive cadence: rate, arr_dt,
+MP_TELEMETRY = True                # log periodic [tel] (receive cadence: rate, arr_dt,
                                    # pos_step, rot_deg/samp) + [emit] (upsampler output
                                    # rot_deg) summaries. Diagnostic; off by default (it
                                    # measured: client sends ~14Hz, off3 even, arrivals
@@ -669,17 +781,36 @@ MP_SEND_VELOCITY = False
 # ships rotate accurately up close -> sync pipeline is sound; "gov can't see rotation" is
 # likely the ~2000u opposite-team spawn distance, not a team bug.)
 MP_FORCE_CARRIER_IDX = None
-MP_INTERP_UPSAMPLE = True
+MP_INTERP_UPSAMPLE = True    # REQUIRED for smooth remote ships. The client only updates a
+                             # remote ship's orientation (and re-anchors its position) when its
+                             # interp ring CONSUMES a sample; between consumes it dead-reckons
+                             # FORWARD along the last facing (FUN_00531350). So it needs a
+                             # sample every render frame. A 1:1 relay at the ~24Hz source rate
+                             # consumes too sparsely -> long forward-fly along a frozen heading
+                             # = "no visible rotation + position drifts far then snaps". The
+                             # 60Hz emitter interpolates between the sparse source samples so
+                             # the client consumes every frame. (The earlier "4-5s bloat" was
+                             # actually the s36 timestamp-crawl bug, now fixed, NOT the 60Hz.)
 MP_UPSAMPLE_HZ = 60          # emit rate of the interpolated stream (match client fps)
 # Render this far behind real-time. Must exceed one source interval (~72ms) + arrival
 # jitter so a future sample is (almost) always available to interpolate toward.
 # TUNING (s34, hardware): 0.15 gave accurate position+rotation (verified close-range), but
 # ~0.5s total perceived latency (our 0.15 + the CLIENT's own interp ring stacks on top).
 # Dropping to 0.10 (with LAG 0.03) STARVED the consume -> client fell back to spec-speed
-# forward dead-reckon = rocket-away DESYNC. So ~0.13-0.15 is the floor for this 14Hz source.
-# The real latency lever is RAISING the client's send rate (it's only ~14Hz) so a smaller
-# delay still has a future sample — that's a client-side investigation, not a stub knob.
+# forward dead-reckon = rocket-away DESYNC. So ~0.13-0.15 was the floor for the stock 14Hz source.
+# s36: reverted to the s35 known-good 0.15 to re-establish the working baseline before
+# changing the client send rate. (0.08 was part of a multi-change regression.)
 INTERP_DELAY = 0.15
+
+# ★s38 INTERP BUFFER (winedbg 2026-06-08): after the clock-domain fix, the client
+# clock seeds in-domain and tracks the sample frontier VERY closely (LAN latency ~1ms),
+# so the interp buffer is ~0 -> bursty TCP arrival (s36: 130-260ms spikes) starves the
+# consume between bursts -> micro forward dead-reckon = jitter. A uniform offset on every
+# sample cancels at seed (client seeds from the same stream), so we make ONLY the FIRST
+# emitted sample per ship arrive this much "older" -> the receiver seeds its clock this
+# far BEHIND the frontier and permanently trails it, keeping future samples buffered
+# through bursts. Trades a little latency for smoothness. 0 = old (no buffer / jittery).
+MP_INTERP_BUFFER = 0.12
 
 _clients = []                      # list[ClientState] currently connected
 _clients_lock = threading.Lock()
@@ -709,8 +840,15 @@ class ClientState:
         # 5 -> rship when forwarding so everyone has a consistent, collision-free view.
         self.player_nid = 1
         self.ship_nid = 5
-        self.rplayer = 2000 + self.slot   # how others see this client's player
-        self.rship   = 2100 + self.slot   # how others see this client's ship
+        # s37b: SMALL remote net_ids (was 2000+/2100+). The freeze is a client-side
+        # consume failure where our type-1 UPDATES don't land on the remote ship's
+        # Deserialize (create works/renders, but ship+0x294 never seeds). Prime suspect:
+        # the replicator indexes objects by net_id as a DIRECT vector index, so big ids
+        # (2100+) may route create-vs-update differently / land OOB (heap-dependent =
+        # intermittent). Use ids in the free 6-199 band (taken: 0-5 fixed, 200+ rocks,
+        # 300+ dummies, 1000+ shots) to test that.
+        self.rplayer = 10 + self.slot * 2   # how others see this client's player (10,12,..)
+        self.rship   = 11 + self.slot * 2   # how others see this client's ship   (11,13,..)
         self.name = PLAYER_NAME if self.slot == 0 else f"Player{self.slot + 1}"
         # Opposite teams: even slots = gov carrier (team 0, -X), odd slots = pirate
         # carrier (team 1, +X). carrier_idx -> world+0xf8[idx] drives the player's team;
@@ -728,7 +866,13 @@ class ClientState:
         self.deployed = False
         self.spawn_pos = None
         self.alive = True
+        # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
+        self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
+        self.hp = self.max_hp
+        self.last_pos = None
         self.prev_vecC = None         # last relayed world pos (for velocity calc)
+        self.clk_seeded = False       # s38: first emitted transform seeds the receiver's
+                                      # clock MP_INTERP_BUFFER behind the frontier (see emitter)
         self.prev_t = 0.0             # monotonic time of last snapshot
         self.ts0 = None               # sender off3 at first relayed sample (scale anchor)
         self.relay_t0 = 0.0           # monotonic time of that first relayed sample
@@ -753,7 +897,11 @@ def _player_create_msg(nid, name, carrier_idx):
 # ally HUD indicator (no owner -> no team -> no marker), making it untrackable. So keep
 # the owner; the real fix is zeroing the remote player's +0x4a (binary patch) so the
 # owned ship reads as non-local. Left here as a toggle for experiments.
-MP_REMOTE_SHIP_OWNERLESS = False
+MP_REMOTE_SHIP_OWNERLESS = False  # s36: ownerless made the remote ship INVISIBLE (not just
+                                  # marker-less) -> not viable. The owner is needed for the ship
+                                  # to render/associate. Keep owned; if the intermittent self-sim
+                                  # (ship+0x110 from owner+0x4a) needs fixing, do it via a binary
+                                  # patch that forces ship+0x110=0 for remote ships, not this.
 
 def _remote_ship_msg(cl):
     """Plain FLYING ship create (REMOTE ids) so OTHER clients see cl's ship — no launch
@@ -773,6 +921,75 @@ def _broadcast_others(cl, msg):
             send_msg(c.conn, msg)
         except Exception as e:
             log(f"  [mp] broadcast -> slot{c.slot} failed: {e}")
+
+def _ray_sphere_hit(origin, direction, center, radius, max_range):
+    """True if the ray from `origin` along `direction` passes within `radius` of `center`
+    within `max_range`. Cheap projection test (NOT a full per-tick projectile sim) — good
+    enough to adjudicate "did this shot hit that ship" at fire time."""
+    dlen = math.sqrt(sum(c * c for c in direction)) or 1.0
+    d = tuple(c / dlen for c in direction)
+    dx = tuple(center[i] - origin[i] for i in range(3))
+    t = sum(dx[i] * d[i] for i in range(3))           # projection of center onto the ray
+    if t < 0.0 or t > max_range:
+        return False
+    closest = tuple(origin[i] + t * d[i] for i in range(3))
+    return math.dist(closest, center) <= radius
+
+def apply_damage(victim, dmg, impact, attacker=None):
+    """Server-authoritative damage (Track A). Subtract victim HP, replicate the hit to the
+    victim's client (op3 = FX + damage numbers, on its own ship nid 5) and to every other
+    client (op3 on the victim's REMOTE ship -> hit sparks where they see it). On death send
+    op1 (explosion/killcam) to all and reset HP (instant respawn). The op3 client handler is
+    FX-only (ship.cpp:0x5f8), so HP lives here only. Decoded wires: s39/s39b."""
+    if not victim.alive or not victim.deployed:
+        return
+    victim.hp -= dmg
+    dead = victim.hp <= 0.0
+    is_self = attacker is victim
+    if COMBAT_ATTRIBUTION and attacker is not None:
+        inst_victim = victim.player_nid if is_self else attacker.rplayer
+        inst_others = attacker.rplayer
+    else:
+        inst_victim = inst_others = -1
+    try:
+        send_msg(victim.conn, repl_damage(victim.ship_nid, dmg, impact,
+                                          instigator_nid=inst_victim,
+                                          weapon_idx=COMBAT_WEAPON_FX_IDX))
+    except Exception as e:
+        log(f"  [combat] op3 -> victim failed: {e}")
+    _broadcast_others(victim, repl_damage(victim.rship, dmg, impact,
+                                          instigator_nid=inst_others,
+                                          weapon_idx=COMBAT_WEAPON_FX_IDX))
+    log(f"  [combat] {'SELF-' if is_self else ''}hit {victim.name} -{dmg:.0f} "
+        f"-> hp={victim.hp:.0f}/{victim.max_hp:.0f}{' DEAD' if dead else ''}")
+    if dead:
+        try:
+            send_msg(victim.conn, repl_death(victim.ship_nid))
+        except Exception as e:
+            log(f"  [combat] op1 -> victim failed: {e}")
+        _broadcast_others(victim, repl_death(victim.rship))
+        log(f"  [combat] {victim.name} DESTROYED"
+            + (f" by {attacker.name}" if attacker and not is_self else ""))
+        if COMBAT_RESPAWN_HP:
+            victim.hp = victim.max_hp     # instant HP reset (full respawn flow TBD)
+
+def _combat_hit_enemies(shooter, rays, dmg):
+    """Server-side hit adjudication: `rays` = list of (origin, direction). Apply `dmg` ONCE to
+    each ENEMY ship (opposite team) hit by ANY ray. Returns the list of victims hit. Used by
+    both primary (per-bullet directions) and secondary (the projectile's path)."""
+    with _clients_lock:
+        enemies = [c for c in _clients
+                   if c is not shooter and c.alive and c.deployed
+                   and c.last_pos is not None and c.carrier_idx != shooter.carrier_idx]
+    victims = []
+    for tgt in enemies:
+        for (origin, direction) in rays:
+            if _ray_sphere_hit(origin, direction, tgt.last_pos,
+                               COMBAT_HIT_RADIUS, COMBAT_MAX_RANGE):
+                apply_damage(tgt, dmg, tgt.last_pos, attacker=shooter)
+                victims.append(tgt)
+                break
+    return victims
 
 def _nlerp(q0, q1, a):
     """Normalized linear quaternion interp. nlerp (not slerp) is cheap, can't produce a
@@ -825,6 +1042,13 @@ def _interp_emitter():
                     # Even 60Hz timestamps on the anchored off3 scale (so the client's interp
                     # ring seed/threshold behave as before) -> one sample consumed per frame.
                     sample_t = cl.ts0 + (loop_t - cl.relay_t0) - INTERP_LAG
+                    # s38: seed the receiver's clock MP_INTERP_BUFFER behind the frontier
+                    # on the FIRST emit only (subsequent emits use the true sample_t). This
+                    # builds a persistent interp buffer that absorbs bursty arrival -> the
+                    # clock always has future samples to interpolate through = smooth.
+                    if not cl.clk_seeded:
+                        cl.clk_seeded = True
+                        sample_t -= MP_INTERP_BUFFER
                     upd = repl_update_ship_transform(cl.rship, pos, quat, (0.0, 0.0, 0.0),
                                                      interp=sample_t)
                     _broadcast_others(cl, upd)
@@ -1094,6 +1318,7 @@ def handle(conn, addr):
         ship_state = None       # last parsed [2][shipNid][00] (pos/quat/vel) for shot spawn
         shot_nid = 1000 + cl.slot * 100   # per-client shot net_id range (avoid collisions)
         _diag_n = 0             # frame counter for periodic state-field diagnostics
+        _ss_n = 0               # raw ship-state capture counter (MP_DIAG)
         while True:
             hdr = conn.recv(1)
             if not hdr:
@@ -1120,12 +1345,22 @@ def handle(conn, addr):
             if not (is_heartbeat or is_shipstate):
                 log(f"  ← msg {len(data)}b: {data.hex()} {data!r}")
 
+            # RAW CAPTURE (MP_DIAG): dump len + full hex + the off56 quat bytes of the
+            # first few ship-state packets so we can see whether the orientation field is
+            # actually changing on the wire (rot_deg=0 telemetry suggests a frozen quat).
+            if is_shipstate and MP_DIAG:
+                _ss_n += 1
+                if _ss_n % 12 == 0 and _ss_n <= 12 * 30:   # ~every 0.5s for ~15s
+                    q56 = data[56:72].hex() if len(data) >= 72 else "?"
+                    log(f"  [ss] slot{cl.slot} len={len(data)} quat@56={q56} | {data.hex()}")
+
             # Track the ship's live transform from its per-frame state stream so a
             # spawned shot can originate at the ship (not the world origin).
             if is_shipstate:
                 st = parse_ship_state(data, cl.ship_nid)
                 if st:
                     ship_state = st
+                    cl.last_pos = st["pos"]   # off74 world pos, for server-side hit tests
                     # DIAG (MP_DIAG): every ~40 frames dump the transform fields to see
                     # if quat changes when rotating + velocity magnitude.
                     if MP_DIAG:
@@ -1142,9 +1377,9 @@ def handle(conn, addr):
                     if MP_SHIPS:
                         now = time.monotonic()
                         cur = st["pos"] if MP_POS_FIELD == "official" else st["vecC"]
-                        # Anchor the sample-time scale to the sender's first off3 (shared by
-                        # both relay paths) so the client interp ring's seed/threshold are
-                        # unchanged from the known-good behavior.
+                        # Anchor the sample-time scale to the sender's first off3 (s35
+                        # known-good). The "crawl fix" (ts0=INTERP_LAG, start at 0) was tested
+                        # cleanly and did NOT change the frozen-rotation symptom -> reverted.
                         if cl.ts0 is None:
                             cl.ts0 = st["interp"]
                             cl.relay_t0 = now
@@ -1185,8 +1420,15 @@ def handle(conn, addr):
                                 t["off3"].append(st["interp"] - t["off3_prev"]); t["off3_prev"] = st["interp"]
                                 t["step"].append(math.dist(cur, t["pos_prev"])); t["pos_prev"] = cur
                                 t["div"].append(math.dist(st["pos"], st["vecC"]))
-                                # per-sample orientation change in degrees: 2*acos(|dot|)
-                                qd = abs(sum(st["quat"][k] * t["quat_prev"][k] for k in range(4)))
+                                # per-sample orientation change in degrees: 2*acos(|dot|).
+                                # NOTE: the wire quats are NOT unit-normalized, so dot can be
+                                # >1 and clamp to 0 (= falsely "no rotation"). Normalize both
+                                # before the dot (the [emit] metric already nlerp-normalizes).
+                                def _qn(q):
+                                    n = math.sqrt(sum(c * c for c in q)) or 1.0
+                                    return tuple(c / n for c in q)
+                                qa, qb = _qn(st["quat"]), _qn(t["quat_prev"])
+                                qd = abs(sum(qa[k] * qb[k] for k in range(4)))
                                 t["rot"].append(math.degrees(2 * math.acos(min(1.0, qd))))
                                 t["quat_prev"] = st["quat"]
                                 t["n"] += 1
@@ -1258,6 +1500,35 @@ def handle(conn, addr):
                     log(f"  [mp] relay shot nid={shot_nid} owner={cl.rplayer} "
                         f"shooter={cl.rship} to others")
                 shot_nid += 1
+
+                # ── Track A: adjudicate the SECONDARY (torpedo) hit server-side (s39) ──
+                if COMBAT_ENABLED:
+                    if COMBAT_SELF_TEST:
+                        apply_damage(cl, COMBAT_TEST_DMG, pos, attacker=cl)
+                    else:
+                        v = _combat_hit_enemies(cl, [(pos, vel)], COMBAT_SECONDARY_DMG)
+                        if v:
+                            log(f"  [combat] {cl.name} torpedo hit "
+                                f"{', '.join(t.name for t in v)}")
+                continue
+
+            # PRIMARY FIRE: hitscan burst [2][shipNid][01] (client-predicted gun). gs_stub
+            # adjudicates it server-side (Track A combat): the burst carries per-bullet firing
+            # DIRECTIONS, so ray-cast each from the shooter's tracked position and damage any
+            # enemy in the line of fire. (Not relayed as visible tracers — the victim gets the
+            # op3 hit FX from apply_damage; tracer cosmetics are a separate, deferred item.)
+            if COMBAT_ENABLED and data[:3] == bytes([0x02, cl.ship_nid, 0x01]):
+                if COMBAT_SELF_TEST:
+                    apply_damage(cl, COMBAT_PRIMARY_DMG, cl.last_pos or (0.0, 0.0, 0.0),
+                                 attacker=cl)
+                elif cl.last_pos is not None:
+                    dirs = parse_primary_burst(data, cl.ship_nid)
+                    if dirs:
+                        rays = [(cl.last_pos, d) for d in dirs]
+                        v = _combat_hit_enemies(cl, rays, COMBAT_PRIMARY_DMG)
+                        if v:
+                            log(f"  [combat] {cl.name} primary hit "
+                                f"{', '.join(t.name for t in v)}")
                 continue
 
             # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
@@ -1327,6 +1598,8 @@ def handle(conn, addr):
                             picked = SHIP_SPEC
                 log(f"  [server] requested spec = {picked!r}")
                 cl.spec = picked
+                cl.max_hp = SHIP_HP.get(cl.spec, DEFAULT_HP)   # HP from the picked ship
+                cl.hp = cl.max_hp
                 # spawn point = this client's carrier + its assigned launch tube
                 carrier_pos = PIRATE_CARRIER_POS if cl.carrier_idx == 1 else GOV_CARRIER_POS
                 tx, ty, tz = CARRIER_TUBES[cl.tube]

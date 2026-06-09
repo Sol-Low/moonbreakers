@@ -79,10 +79,26 @@ Make a session survive normal play.
   transform (pos lerp + quat nlerp) rendered `INTERP_DELAY` in the past. Fixes the
   fling/jitter from the client extrapolating forward at spec speed between sparse samples.
   Hardware-verified accurate. Details: `wdbg/SYNC_2026-06-06.md`.
-- ⬜ **Latency reduction (~0.5s today).** Floor is set by the client's **~14Hz state send
-  rate** (our `INTERP_DELAY` can't go below ~0.13s without starving → desync). The real
-  lever is finding/patching the client's state-send tick to raise the rate, which would let
-  the interp delay drop proportionally. *(client-side investigation)*
+- ✅ **Remote-ship freeze SOLVED (s38, winedbg-on-client, LAN-verified).** The recurring
+  intermittent "rotation frozen / extremely delayed / drift+snap" (open since s33) was a
+  CLOCK-DOMAIN bug: the create packet's movement-block interp scalar `0.0` seeded the remote
+  playback clock `ship+0x294` into the wrong domain (0.0 + client wall-clock) → it free-ran
+  ~0.47s AHEAD of the sample stream → no future sample → forward dead-reckon. FIX (gs_stub,
+  no patch): create interp scalar `0.0`→`-1.0` so the first real update re-seeds the clock
+  in-domain; spawn pos/orient still apply. + `MP_INTERP_BUFFER=0.12` (first-emit-only
+  sample_t offset) to trail the frontier and absorb TCP-burst jitter. Both ships see each
+  other's rotation in near-realtime on hardware. winedbg method/addrs: `wdbg/cmds_clockwatch.txt`
+  + `wdbg/cmds_bindwatch.txt`, project memory s38.
+- 🔜 **Latency/stutter reduction — LEVER FOUND + PARTLY VALIDATED (s36).** The client's
+  state-send PERIOD is `_DAT_0091cd7c` (.rdata @0x91cd7c, stock 0.06667s/15 Hz, single xref in
+  `FUN_00531590`'s local-send gate); `patch_url_permanent.py` Patch 4 (`MB_SEND_HZ`) rewrites
+  it. HARDWARE RESULT: `MB_SEND_HZ=30` (~24 Hz actual) + s35 gs_stub config tracks pos+rotation
+  near AND far (s35 was close-range only), slightly stuttery. The 60 Hz server upsampler is
+  REQUIRED (client dead-reckons forward along a frozen facing between ring consumes, so it needs
+  a sample every frame). NEXT, one change at a time: `MB_SEND_HZ=60` (denser/more-even source →
+  less stutter), then `INTERP_DELAY` 0.15→0.10 for latency. Known-good baseline + disproven
+  theories (TCP-bloat, timestamp-crawl, "upsampler optional" — all WRONG): `wdbg/SYNC_2026-06-06.md`
+  (s36 hardware results).
 - 🔜 **Launch-snap fix.** Warm the interp ring with a couple of transform samples at
   remote-ship create time so it doesn't snap right after the launch sequence.
 - 🟡 **"Launching in 0…" overlay** — suppressed via binary patch (overlay no longer draws).

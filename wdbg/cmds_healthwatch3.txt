@@ -1,0 +1,259 @@
+# cmds_healthwatch3.txt — watch the FREE-FLIGHT ship's health (ship+0x74) during damage.
+# Advance 220 frames so we're PAST the launch->flight transition (the launch ship gets
+# freed ~frame 120-150; the free-flight ship is stable by ~180, per findhealth2).
+break *0x00531590
+echo ### tick bp. DEPLOY; advances 220 frames to free-flight, then watches health. ###
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+echo == FREE-FLIGHT TICK == ship ptr:
+print $ecx
+echo health region +0x70..+0x80 (expect a 43fa0000=500):
+x/4x $ecx+0x70
+delete 1
+watch *(int*)($ecx+0x74)
+echo ### watching ship+0x74. RAM ASTEROID HARD + FIRE TORPEDO now. ###
+c
+echo == +0x74 WRITE 1 == new-value-shown-above; writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 2 == new-value-shown-above; writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 3 == new-value-shown-above; writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 4 == new-value-shown-above; writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 5 == new-value-shown-above; writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 6 == new-value-shown-above; writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 7 == new-value-shown-above; writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 8 == new-value-shown-above; writer EIP:
+x/1i $eip
+echo ### done ###
+quit

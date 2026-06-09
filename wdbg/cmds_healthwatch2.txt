@@ -1,0 +1,163 @@
+# cmds_healthwatch2.txt — watch ship+0x74 (=500.0 health candidate) for WRITERS during
+# play/damage. ship+0x74 holds 43fa0000 (500) on the live local ship (s39f).
+# Advances past launch, deletes the tick bp, sets a write-watchpoint on +0x74, then
+# every writer's EIP is reported. RAM AN ASTEROID + fire a torpedo to exercise damage.
+# If +0x74 drops via a client code addr -> client-side health update FOUND.
+# If it never changes through real damage -> +0x74 is maxHealth (static), health is
+# in the separate Damageable object.
+break *0x00531590
+echo ### tick bp. DEPLOY; it advances ~120 frames then watches health. ###
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+echo == FLYING TICK == ship ptr:
+print $ecx
+echo health[+0x74] (expect 43fa0000=500):
+x/1x $ecx+0x74
+delete 1
+watch *(int*)($ecx+0x74)
+echo ### tick bp deleted; watching ship+0x74. RAM ASTEROID + FIRE now. ###
+c
+echo == +0x74 WRITE 1 == writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 2 == writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 3 == writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 4 == writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 5 == writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 6 == writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 7 == writer EIP:
+x/1i $eip
+c
+echo == +0x74 WRITE 8 == writer EIP:
+x/1i $eip
+echo ### done. ###
+quit

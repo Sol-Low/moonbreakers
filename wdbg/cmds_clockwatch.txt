@@ -1,0 +1,97 @@
+# cmds_clockwatch.txt — measure the remote-ship playback clock vs incoming sample
+# time (2026-06-08). Bind/rebind clean, float-precision clean => the freeze is in
+# the consume/clock advance. This reads, at the commit gate inside FUN_00533380
+# (the RECEIVE path -> fires only for the remote ship):
+#
+#   0x533845: FLD [EDX+0x294]   EDX = ship (from [EBP-0x14])
+#     clock     = *(float*)(EDX + 0x294)   <- ship+0x294[0] playback clock
+#     sample_t  = *(float*)(EBP - 0x18C)   <- newest incoming sample timestamp
+#
+# Timestamps live in the ~240 (seconds-since-match) domain (decoded from wire:
+# 0x43718077 ~= 241.5). So read each x/1x as a float:
+#   BF800000 = -1.0 (clock pre-seed)
+#   438xxxxx ~= 256, 437xxxxx ~= 240..256, 436xxxxx ~= 224..240
+#
+# WATCH:
+#   (1) does `clock` ADVANCE hit-to-hit? frozen clock = the bug.
+#   (2) gap = sample_t - clock. ~0.2-0.5 = healthy buffer. SECONDS / growing =
+#       queue piling up faster than the clock drains it = "extremely delayed".
+#
+# winedbg `x` takes NO size letter -> x/1x.
+
+break *0x00533845
+echo ### bp @533845 commit gate. each hit: clock=[edx+294] sample_t=[ebp-18c] ###
+
+c
+echo == HIT 1 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 2 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 3 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 4 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 5 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 6 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 7 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 8 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 9 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 10 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 11 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+
+c
+echo == HIT 12 == clock:
+x/1x $edx+0x294
+echo sample_t:
+x/1x $ebp-0x18c
+echo ===== done. clock should climb ~0.2/hit; gap sample_t-clock small+stable if healthy =====
+quit

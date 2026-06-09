@@ -1,0 +1,72 @@
+# cmds_bindwatch.txt — find the remote-ship sync freeze (2026-06-08)
+#
+# HYPOTHESIS: bind FUN_0052f840 re-fires on an ALREADY-LIVE remote ship.
+#   Bind ends with `ship+0x294 = -1.0` (the playback-clock init). If it runs a
+#   2nd time on a ship that was already seeded, 0x294 resets to -1.0 -> engine
+#   dead-reckons forward forever (frozen rotation + drift) = the freeze symptom.
+#
+# Bind is __thiscall(param_1=ECX=ship). Called from the type-1 update
+# FUN_00533380 only when ship+0x118 (mSpec) == 0 (ship not yet bound).
+#   At entry (0x52f840):  ECX            = ship `this`
+#                         [esp+4]        = owner Player ptr (param_2)
+#                         [esp+8]        = spec ptr        (param_3)
+#   ship+0x294 (float)    = playback clock BEFORE bind
+#                           BF800000 (-1.0) = fresh; POSITIVE = already-seeded
+#                           live ship => RE-BIND = the bug
+#   ship+0x118 (int)      = mSpec BEFORE bind (0 = genuine first bind;
+#                           nonzero => rebinding a bound ship = bug)
+#
+# NOTE: winedbg `x` takes NO size letter -> use `x/1x` (not x/1wx).
+# DECISIVE: repeated ECX, or 0x294 positive, or 0x118 nonzero at entry => rebind.
+# Expected GOOD: exactly 2 distinct ECX, each 0x294=BF800000 & 0x118=0.
+
+break *0x0052f840
+echo ### bp @0052f840 bind. x/1x reads: 294=clock 118=spec ###
+
+c
+echo ===== BIND HIT 1 =====
+echo -- ship this (ECX) --
+print $ecx
+echo -- ship+0x294 clock (BF800000=-1 ok / positive=REBIND) --
+x/1x $ecx+0x294
+echo -- ship+0x118 spec (0=ok / nonzero=REBIND) --
+x/1x $ecx+0x118
+echo -- ship+0x110 is_local --
+x/1x $ecx+0x110
+echo -- owner ptr [esp+4] --
+x/1x $esp+4
+echo -- spec arg [esp+8] --
+x/1x $esp+8
+
+c
+echo ===== BIND HIT 2 =====
+print $ecx
+x/1x $ecx+0x294
+x/1x $ecx+0x118
+x/1x $ecx+0x110
+
+c
+echo ===== BIND HIT 3 (UNEXPECTED in 2-ship match) =====
+print $ecx
+x/1x $ecx+0x294
+x/1x $ecx+0x118
+
+c
+echo ===== BIND HIT 4 =====
+print $ecx
+x/1x $ecx+0x294
+x/1x $ecx+0x118
+
+c
+echo ===== BIND HIT 5 =====
+print $ecx
+x/1x $ecx+0x294
+x/1x $ecx+0x118
+
+c
+echo ===== BIND HIT 6 =====
+print $ecx
+x/1x $ecx+0x294
+x/1x $ecx+0x118
+echo ===== 6 binds. >2 ECX / repeat ECX / positive 0x294 / nonzero 0x118 => REBIND. =====
+quit

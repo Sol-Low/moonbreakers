@@ -1,0 +1,51 @@
+# cmds_healthwatch.txt — find what drives the local health bar (2026-06-08 s39d).
+# Automated: break at the ship bind (FUN_0052f840, ECX=ship), read the health field,
+# set a WRITE WATCHPOINT on ship+0x3c0, then report every writer's EIP. Catches any
+# client-side health writer that static analysis can't see.
+#
+# RUN ON A CLIENT (solo is fine): launch -> matchmake -> ready -> pick ship -> DEPLOY
+# (that fires the bind). Then FLY + FIRE A TORPEDO / take damage to exercise writes.
+#
+# Expect at bind: health[+3c0] ~= 0x43fa0000 (=500.0, mamba) confirms +0x3c0 = mHealth.
+# If a write fires on a client code addr during damage -> that's the missing channel.
+# If it NEVER fires through damage+death -> bar field isn't written client-side (patch).
+
+break *0x0052f840
+echo ### bp @52f840 ship bind. waiting for DEPLOY... ###
+
+c
+echo == BIND 1 == ship ptr:
+print $ecx
+echo health[+3c0] (expect cdcd=uninit at entry, 0x43fa0000=500 later):
+x/1x $ecx+0x3c0
+echo abfuel[+3d8]:
+x/1x $ecx+0x3d8
+echo islocal[+110] (1=local ship):
+x/1x $ecx+0x110
+
+# Watch the LOCAL ship's health dword. Solo = first bind is the local ship.
+watch *(int*)($ecx+0x3c0)
+echo ### WATCHPOINT set on ship+0x3c0. First write = health INIT; later = damage. ###
+
+c
+echo == HEALTH WRITE 1 (likely the INIT to 500) == writer EIP:
+x/1i $eip
+
+c
+echo == HEALTH WRITE 2 == writer EIP:
+x/1i $eip
+
+c
+echo == HEALTH WRITE 3 == writer EIP:
+x/1i $eip
+
+c
+echo == HEALTH WRITE 4 == writer EIP:
+x/1i $eip
+
+c
+echo == HEALTH WRITE 5 == writer EIP:
+x/1i $eip
+
+echo ### done (5 writes captured, or still waiting if fewer). quit to end. ###
+quit
