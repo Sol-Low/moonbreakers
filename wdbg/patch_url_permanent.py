@@ -29,8 +29,14 @@ overwrite the EXISTING heap buffer in place (cap=31 >= 22) -> _Ptr stays a valid
 heap pointer, no assertion. Auth is request #1, and service+0x14 is the persistent
 service URL, so this one overwrite fixes every later request too.
 
+s43: the URL is stored as a FIXED-WIDTH 32-byte NUL-padded slot at the end of the cave
+and copied with REP MOVSD. Fixed width => the cave length (and the file offsets of the
+URL bytes URLSLOT_FILEOFF + the size immediate URLSIZE_FILEOFF) are independent of the
+URL, so a different server address can be swapped in by overwriting just those bytes
+(no full re-patch). run_game.sh (Linux) and mb_setip.ps1 (Windows) both rely on this.
+
 VA<->file (.text): file = VA - 0x400c00   (.text VA 0x401000 -> file 0x400)
-Executable cave: end-of-.text zero padding, VA 0x8f27a1 (file 0x4f1ba1, ~95 bytes free).
+Executable cave: end-of-.text zero padding, VA 0x8f27a1 (file 0x4f1ba1, ~94 bytes free).
 
 Detour site 0x4d456f: 8b4dec 83c110 51  (MOV ECX,[EBP-0x14]; ADD ECX,0x10; PUSH ECX)
 """
@@ -51,34 +57,51 @@ SITE_VA = 0x4d456f               # detour origin
 RET_VA  = 0x4d4576               # continue here after cave (after original PUSH ECX)
 CAVE_VA = 0x8f27a1               # executable cave (end-of-.text padding)
 
-# Bake URL_STR into the heap buffer (cap=31). Pad with NULs to a dword boundary
-# (and ensure at least one trailing NUL terminator), then split into LE dwords.
+# ---- URL storage: a FIXED-WIDTH 32-byte data slot in the cave ----
+# The buffer at *(service+0x14) is a heap std::string with cap=31 (32-byte alloc). We
+# store the baked URL as a fixed 32-byte, NUL-padded blob at the END of the cave and
+# copy it with REP MOVSD (8 dwords) at runtime. Fixed width is deliberate: the cave code
+# length is then INDEPENDENT of the URL, so the URL bytes and size immediate live at
+# CONSTANT file offsets. That lets a different IP be swapped in by overwriting just those
+# bytes — no re-running this whole patcher — which is how the Windows client (mb_setip,
+# no Python) re-points itself. The exposed offsets are URLSLOT_FILEOFF / URLSIZE_FILEOFF.
+URL_CAP  = 32                                    # fixed slot = 8 dwords (= the 32B alloc)
 URL_SIZE = len(URL_STR)
-assert URL_SIZE <= 31, f"URL too long for cap-31 heap buffer: {URL_SIZE}"
-URL = URL_STR.encode() + b"\x00"                 # NUL terminator
-URL += b"\x00" * (-len(URL) % 4)                 # pad up to dword boundary
-URL_DW = [struct.unpack_from("<I", URL, i)[0] for i in range(0, len(URL), 4)]
+assert URL_SIZE <= URL_CAP - 1, f"URL too long for cap-31 buffer: {URL_SIZE}"
+url_slot = URL_STR.encode() + b"\x00" * (URL_CAP - URL_SIZE)   # 32B, NUL-padded
 
-def movmem_eax(disp, imm):
-    """MOV dword ptr [EAX+disp], imm32"""
-    if disp == 0:
-        return b"\xc7\x00" + struct.pack("<I", imm)
-    return b"\xc7\x40" + bytes([disp]) + struct.pack("<I", imm)
+# ---- build cave code (fixed length; data blob appended after) ----
+# Preserves EAX/ESI/EDI (downstream of the detour site relies on them); leaves ECX =
+# service+0x10 and re-pushes it = the original `PUSH ECX` the detour replaced.
+code  = b"\x8b\x4d\xec"          # MOV ECX,[EBP-0x14]      ; ECX = service
+code += b"\x56\x57\x50"          # PUSH ESI; PUSH EDI; PUSH EAX
+code += b"\x8b\x79\x14"          # MOV EDI,[ECX+0x14]      ; EDI = *(service+0x14) = dst heap buf
+ESI_IMM_OFF = len(code) + 1      # offset of the imm32 inside "MOV ESI,imm32"
+code += b"\xbe" + b"\x00\x00\x00\x00"                   # MOV ESI, <data_va>  (patched below)
+URLSIZE_CODE_OFF = len(code) + 3 # offset of the imm32 inside "MOV [ECX+0x24],imm32"
+code += b"\xc7\x41\x24" + struct.pack("<I", URL_SIZE)  # MOV [ECX+0x24], size
+code += b"\x51"                  # PUSH ECX                ; save service base (REP clobbers ECX)
+code += b"\xb9" + struct.pack("<I", URL_CAP // 4)       # MOV ECX, 8
+code += b"\xf3\xa5"              # REP MOVSD               ; copy 8 dwords data_va -> heap buf
+code += b"\x59"                  # POP ECX                 ; ECX = service base
+code += b"\x58\x5f\x5e"          # POP EAX; POP EDI; POP ESI
+code += b"\x83\xc1\x10"          # ADD ECX,0x10            ; ECX = service+0x10 (original arg)
+code += b"\x51"                  # PUSH ECX                ; the original combiner base arg
+jmp_back_src = CAVE_VA + len(code) + 5
+code += b"\xe9" + struct.pack("<I", (RET_VA - jmp_back_src) & 0xFFFFFFFF)  # JMP back to RET_VA
 
-# ---- build cave code ----
-cave  = b"\x8b\x4d\xec"          # MOV ECX,[EBP-0x14]      ; service
-cave += b"\x83\xc1\x10"          # ADD ECX,0x10            ; ECX = service+0x10
-cave += b"\x50"                  # PUSH EAX
-cave += b"\x8b\x41\x04"          # MOV EAX,[ECX+4]         ; EAX = *(service+0x14) = heap buf
-for i, dw in enumerate(URL_DW):
-    cave += movmem_eax(i*4, dw)  # MOV [EAX + i*4], dword_i
-cave += b"\xc7\x41\x14" + struct.pack("<I", URL_SIZE)   # MOV [ECX+0x14],len  ; size = service+0x24
-cave += b"\x58"                  # POP EAX
-cave += b"\x51"                  # PUSH ECX                ; original combiner base arg
-# JMP back to RET_VA
-jmp_back_src = CAVE_VA + len(cave) + 5
-rel_back = (RET_VA - jmp_back_src) & 0xFFFFFFFF
-cave += b"\xe9" + struct.pack("<I", rel_back)
+DATA_VA = CAVE_VA + len(code)                    # URL blob sits right after the code
+code = code[:ESI_IMM_OFF] + struct.pack("<I", DATA_VA) + code[ESI_IMM_OFF + 4:]
+cave = code + url_slot
+
+# Constant file offsets of the swappable fields (for build_lan_client.sh / mb_setip):
+URLSLOT_FILEOFF = f(DATA_VA)                     # 32-byte NUL-padded URL string
+URLSIZE_FILEOFF = f(CAVE_VA) + URLSIZE_CODE_OFF  # 4-byte LE size immediate
+
+# ---- detour at SITE_VA: JMP CAVE_VA + 2 NOP (overwrites 7 bytes) ----
+rel_to_cave = (CAVE_VA - (SITE_VA + 5)) & 0xFFFFFFFF
+detour = b"\xe9" + struct.pack("<I", rel_to_cave) + b"\x90\x90"
+assert len(detour) == 7, len(detour)
 
 # ---- detour at SITE_VA: JMP CAVE_VA + 2 NOP (overwrites 7 bytes) ----
 rel_to_cave = (CAVE_VA - (SITE_VA + 5)) & 0xFFFFFFFF
@@ -139,9 +162,11 @@ PATCHES = [
 ]
 
 def main():
+    assert len(cave) <= 94, f"cave {len(cave)}B exceeds the ~94B end-of-.text pad"
     shutil.copyfile(ORIG, EXE)
     print(f"reset {EXE} from clean .orig")
     print(f"cave len = {len(cave)} bytes @ file 0x{f(CAVE_VA):x}")
+    print(f"url slot @ file 0x{URLSLOT_FILEOFF:x} ({URL_CAP}B), size imm @ file 0x{URLSIZE_FILEOFF:x}")
     with open(EXE, "r+b") as fh:
         for off, old, new, desc in PATCHES:
             fh.seek(off); cur = fh.read(len(old))
@@ -150,7 +175,7 @@ def main():
                 sys.exit(1)
             fh.seek(off); fh.write(new)
             print(f"  ok 0x{off:x}: {desc}\n     {old.hex()} -> {new.hex()}")
-    print("done. mb_server.exe now self-fixes the UberNet URL (no winedbg).")
+    print(f"done -> {os.path.basename(EXE)} @ {URL_STR}")
 
 if __name__ == "__main__":
     main()

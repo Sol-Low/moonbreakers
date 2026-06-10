@@ -12,6 +12,13 @@
 #   ./run_game.sh --mode MODE     override the launch mode (default standalone-build)
 #   ./run_game.sh --help          show this help
 #
+# Server address (no separate build step): set MB_SERVER_IP in moonbreakers.conf to
+# point this client at a backend on another machine. The launcher bakes that address
+# into mb_server.exe automatically, and only when it changed (the UberNet URL is a
+# hardcoded string literal in the exe, so it must be baked in — see docs/ARCHITECTURE.md
+# §2). Leave MB_SERVER_IP empty for localhost. For a Windows second machine use
+# build_lan_client.sh / mb_lan.bat instead.
+#
 # For development with the debugger attached, use wdbg/run_wdbg.sh instead.
 set -u
 SCRIPTDIR="$(cd "$(dirname "$0")" && pwd)"
@@ -25,6 +32,9 @@ GAME_EXE="mb_server.exe"
 GAME_MODE="standalone-build"
 UBERNET_PORT="8080"
 GAMESERVER_PORT="9090"
+MB_SERVER_IP="${MB_SERVER_IP:-}"   # backend host this client talks to ("" = localhost)
+MB_SERVER_URL=""                   # full override; wins over MB_SERVER_IP if set
+MB_SEND_HZ="${MB_SEND_HZ:-30}"     # baked send-rate patch (see patch_url_permanent.py)
 
 # ── load local config (create from template on first run) ───────────────────────
 CONF="$SCRIPTDIR/moonbreakers.conf"
@@ -47,6 +57,45 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+
+# ── auto-bake the server address into the exe (only when it changed) ─────────────
+# The UberNet base URL is a hardcoded literal in the binary, so a client pointed at a
+# different backend needs that address baked in. Rather than make the user run a
+# separate build step, do it here from MB_SERVER_IP/MB_SERVER_URL — but only for the
+# managed mb_server.exe, and only when the target URL differs from what's baked (a
+# marker file records the last bake). A custom --exe (e.g. mb.exe, mb_clientb.exe) is
+# left untouched.
+if [[ -n "$MB_SERVER_URL" ]]; then
+    TARGET_URL="$MB_SERVER_URL"
+elif [[ -n "$MB_SERVER_IP" ]]; then
+    TARGET_URL="http://${MB_SERVER_IP}:${UBERNET_PORT}/"
+else
+    TARGET_URL="http://localhost:${UBERNET_PORT}/"
+fi
+if [[ "$GAME_EXE" == "mb_server.exe" ]]; then
+    ORIG="$GAMEDIR/mb_debug.exe.orig"
+    MARKER="$GAMEDIR/.mb_server.exe.baked"          # records "URL|SEND_HZ" of last bake
+    WANT="${TARGET_URL}|${MB_SEND_HZ}"
+    HAVE="$( [[ -f "$MARKER" ]] && cat "$MARKER" || true )"
+    if [[ ! -f "$GAMEDIR/$GAME_EXE" || "$HAVE" != "$WANT" ]]; then
+        if [[ -f "$ORIG" ]]; then
+            echo "Baking server address into $GAME_EXE -> $TARGET_URL (send ${MB_SEND_HZ}Hz)"
+            if MB_PATCH_OUT="$GAME_EXE" MB_PATCH_URL="$TARGET_URL" MB_SEND_HZ="$MB_SEND_HZ" \
+                 python3 "$SCRIPTDIR/wdbg/patch_url_permanent.py"; then
+                printf '%s' "$WANT" > "$MARKER"
+            else
+                echo "ERROR: bake failed — check wdbg/patch_url_permanent.py output above." >&2
+                exit 1
+            fi
+        elif [[ ! -f "$GAMEDIR/$GAME_EXE" ]]; then
+            echo "ERROR: $GAMEDIR/$GAME_EXE missing and $ORIG not found to build it." >&2
+            exit 1
+        else
+            echo "WARNING: $ORIG not found — can't re-bake; launching existing $GAME_EXE as-is" >&2
+            echo "         (it may point at a stale server address)." >&2
+        fi
+    fi
+fi
 
 # ── sanity: stubs up? game exe present? ─────────────────────────────────────────
 for p in "$UBERNET_PORT" "$GAMESERVER_PORT"; do

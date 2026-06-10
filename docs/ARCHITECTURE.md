@@ -53,9 +53,21 @@ the server's address baked in.
 | 4 | `MB_SEND_HZ` env (default 30) | client state-send period `.rdata` @0x91cd7c (stock 15 Hz) |
 
 VA→file offsets: `.text` = VA − 0x400c00; `.rdata` = VA − 0x401400.
-Outputs: `mb_server.exe` (localhost, server box) and via `build_lan_client.sh <ip>`
-→ `mb_lan.exe` (server LAN IP baked in) + portable `mb_lan.bat`.
 **Do not revert** the Wine-compat NOP at 0x47e705 (`_CrtSetCheckCount` skip).
+
+**Patch 1 cave is fixed-width (s43):** the URL is a **32-byte NUL-padded slot** at the
+end of the cave, copied into the heap `std::string` (`*(service+0x14)`, cap 31) by
+`REP MOVSD`. Because the slot is a constant size, the cave length — and thus the file
+offsets of the URL bytes (`URLSLOT_FILEOFF`) and the size immediate (`URLSIZE_FILEOFF`) —
+don't depend on the URL. So the server address can be **re-pointed by overwriting just
+those bytes**, no full re-patch. This is what makes runtime config work without Python:
+- **Linux:** `run_game.sh` reads `MB_SERVER_IP`/`MB_SERVER_URL` from `moonbreakers.conf`
+  and auto-bakes `mb_server.exe` (full patcher run) only when the target changed (cached
+  in `.mb_server.exe.baked`). One config line, normal `./run_game.sh`.
+- **Windows:** `build_lan_client.sh` emits `mb_lan.exe` + `mb_setip.ps1` (a PowerShell
+  poke of the two offsets — proven byte-identical to a full re-bake) + an interactive
+  `mb_lan.bat` that prompts for the IP and remembers it (`mb_server_ip.txt`). No Python
+  on the client.
 
 ## 3. Replicator wire protocol (TCP :9090)
 

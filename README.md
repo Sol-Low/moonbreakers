@@ -52,22 +52,31 @@ First run creates `moonbreakers.conf` from the example — edit `GAMEDIR` /
 `PROTON_VERSION` for your machine. In game: **Play → Matchmake → Ready → pick a
 ship → fly**. Stub logs: `ubernet_stub.log`, `gs_stub.log`.
 
+> **Pointing a client at another machine's backend:** set `MB_SERVER_IP` in
+> `moonbreakers.conf` (or run `MB_SERVER_IP=<ip> ./run_game.sh`). The launcher bakes
+> that address into `mb_server.exe` automatically, only when it changed — no separate
+> build step. Empty = localhost. (The UberNet URL is a hardcoded string literal in the
+> exe, so it has to be baked in; see docs/ARCHITECTURE.md §2.)
+
 ## LAN play — two machines
 
-The backend URL is a hardcoded string in the exe (not a launch option), so the
-second machine needs a client with the server's LAN IP baked in.
+A Linux second machine just sets `MB_SERVER_IP` in its own `moonbreakers.conf` and
+runs `./run_game.sh` (see the note above). For a **Windows** second machine, build a
+client bundle on the server box:
 
 **On the server box:**
 ```sh
 sudo ufw allow from <subnet>/24 to any port 8080,9090,9091 proto tcp   # once
 ./run_server.sh --lan          # advertises this box's LAN IP (override: MB_SERVER_IP=<ip>)
 ./run_game.sh                  # local client (localhost is fine here)
-./build_lan_client.sh          # → mb_lan.exe (+ mb_lan.bat) with the IP baked in
+./build_lan_client.sh          # → mb_lan.exe + mb_lan.bat + mb_setip.ps1 (IP prefilled)
 ```
 
-**On the second machine:** copy `mb_lan.exe` + `mb_lan.bat` into its Steam
-`...\steamapps\common\Moon Breakers\` and run **`mb_lan.bat`**. All needed DLLs
-(including the debug CRT) already ship in the Steam depot.
+**On the second machine:** copy the three generated files (`mb_lan.exe`,
+`mb_lan.bat`, `mb_setip.ps1`) into its Steam `...\steamapps\common\Moon Breakers\`
+and run **`mb_lan.bat`**. It prompts for the server IP (Enter keeps the last one),
+re-points the exe, and launches — so you can change the server later without
+rebuilding on Linux. All needed DLLs (including the debug CRT) ship in the depot.
 
 Accounts are assigned by login order (first client in → Player1). Start the
 server box's client first, then the second machine; both Play → Matchmake.

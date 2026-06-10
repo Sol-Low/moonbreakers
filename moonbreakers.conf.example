@@ -22,6 +22,15 @@ PROTON_VERSION="GE-Proton10-34"
 GAME_EXE="mb_server.exe"
 GAME_MODE="standalone-build"
 
+# Backend server address for THIS client. Leave empty for localhost (server on this
+# same machine). To point at a backend on another box, set its LAN IP here — run_game.sh
+# bakes it into mb_server.exe automatically on the next launch (only when it changed; no
+# separate build step). The matching ufw ports must be open on the server (see README).
+# MB_SERVER_IP="192.168.1.50"
+MB_SERVER_IP=""
+# Full URL override (wins over MB_SERVER_IP) if your backend isn't at http://IP:8080/.
+# MB_SERVER_URL="http://10.0.0.5:8080/"
+
 # ── Backend stubs (run_server.sh) ───────────────────────────────────────────
 # Ports the stub servers listen on (currently fixed in the stub sources; listed
 # here so the launchers can report status and warn if they're not up).
