@@ -368,7 +368,8 @@ def repl_update_ship_state(net_id, state):
     Wire: [1][net_id][0x01 dirty][state byte]."""
     return vle(1) + vle(net_id) + bytes([0x01, state & 0xFF])
 
-def repl_update_ship_transform(net_id, pos, orient, vel=(0.0, 0.0, 0.0), interp=0.0):
+def repl_update_ship_transform(net_id, pos, orient, vel=(0.0, 0.0, 0.0), interp=0.0,
+                               fire=None, aim=None):
     """Ship TRANSFORM UPDATE (server->client) for a REMOTE ship: type-1 update routed to
     Ship::Deserialize (client-apply path), NOT the [2][nid][00] state stream (that runs
     Ship::serverProcessMessage which asserts isServer -> crashes a client).
@@ -383,16 +384,30 @@ def repl_update_ship_transform(net_id, pos, orient, vel=(0.0, 0.0, 0.0), interp=
     With correct vel, extrapolation between snapshots is accurate and each snapshot re-anchors
     position. pos goes to both 0x10 (FUN_00536d90, vecC/0x294 buffer) and 0x100 (ship+0x16c).
     Deserialize field order (FUN_00533380) for dirty 0x170: 0x10 3f pos (pre-block),
-    0x40 4f orient (pre-block); 0x7e block -> 1f interp lead, 0x20 3f vel; then 0x100 3f
-    pos. dirty 0x170 >= 0x80 -> VLE-encoded.
-    Wire: [1][nid][vle 0x170][3f pos][4f orient][1f interp][3f vel][3f pos]."""
+    0x40 4f orient (pre-block); 0x7e block -> 1f interp lead, [0x2 fire bools], 0x20 3f vel;
+    then 0x100 3f pos. dirty >= 0x80 -> VLE-encoded.
+    Wire: [1][nid][vle dirty][3f pos][4f orient][1f interp]([3B fire])[3f vel][3f aim].
+
+    s44 FIRING: pass fire=(b0,b1[,b3]) to set dirty bit 0x2 — the 0x2 block in
+    Ship::Deserialize reads exactly three bytes (b0->ship+0x178, b1->0x179 for a remote
+    ship, b3->ship+0x180) IN THE BLOCK, AFTER the interp lead and BEFORE the 0x20 vel
+    (source bit order: 0x10,0x40,0x2,0x4,0x8,0x20). Setting 0x178/9 makes the remote ship's
+    weapon tick draw its muzzle/tracer. pass aim=(x,y,z) to send the real crosshair world
+    point as the 0x100 field (-> ship+0x16c, the gun convergence point) so tracers point
+    correctly; default aim=pos keeps the historical behaviour (aim-at-self, harmless)."""
     dirty = 0x10 | 0x20 | 0x40 | 0x100
+    if fire is not None:
+        dirty |= 0x02
     p = vle(1) + vle(net_id) + vle(dirty)
     p += struct.pack("<3f", *pos)            # 0x10  vecC field (-> 0x294 dead-reckon buffer)
     p += struct.pack("<4f", *orient)         # 0x40  orientation
     p += struct.pack("<f", interp)           # 0x7e block leading interp float (sample timestamp)
+    if fire is not None:                     # 0x2  primary-firing bools (in-block, pre-vel)
+        b0, b1 = (tuple(fire) + (0, 0))[:2]
+        b3 = fire[2] if len(fire) > 2 else 0
+        p += bytes([1 if b0 else 0, 1 if b1 else 0, 1 if b3 else 0])
     p += struct.pack("<3f", *vel)            # 0x20  velocity (computed dpos/dt)
-    p += struct.pack("<3f", *pos)            # 0x100 ship+0x16c render position
+    p += struct.pack("<3f", *(aim if aim is not None else pos))  # 0x100 ship+0x16c aim point
     return p
 
 def repl_create_shot(net_id, spec_idx, owner_nid, shooter_nid, target_nid,
@@ -464,10 +479,12 @@ def parse_ship_state(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
       off3  f32 A          off7  bool       off8  f32 B
       off12 quat? 4f (block A, set via FUN_00536580)   off28 f32=1.0
       off32 vec3 C (FUN_00536d90)   off44 vec3 D (FUN_00536d60, ~velocity)
-      off56 quat E 4f (FUN_00536d30, orientation)   off72 2 bools
-      off74 vec3 @ship+0x16c  (direct position field)
-    vec C and the off74 vec are both large (position-like); off74 = ship+0x16c is the
-    likely authoritative position. Returns None if too short."""
+      off56 quat E 4f (FUN_00536d30, orientation)   off72/73 2 firing bools
+      off74 vec3 @ship+0x16c  (AIM point, not hull pos)
+    vecC (off32) is the stable hull world position. off74 = ship+0x16c is the AIM /
+    crosshair world point (where the guns converge) — it diverges far from vecC because
+    it tracks the camera/aim, not the hull. off72/73 = the two primary-firing bools
+    (ship+0x178/0x179) the remote weapon tick consumes (s44). Returns None if too short."""
     if len(data) < 86 or data[:3] != bytes([0x02, ship_nid, 0x00]):
         return None
     f = lambda off: struct.unpack_from("<f", data, off)[0]
@@ -477,7 +494,8 @@ def parse_ship_state(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
         "vecC": vec(32),                       # large; pos candidate / state pos
         "vecD": vec(44),                       # medium; ~velocity
         "quat": (f(56), f(60), f(64), f(68)),  # unit orientation quat
-        "pos":  vec(74),                       # ship+0x16c, primary position
+        "pos":  vec(74),                       # ship+0x16c, AIM point (NOT hull pos)
+        "fire": (data[72], data[73]),          # ship+0x178/0x179 primary-firing bools (s44)
     }
 
 def _read_vle(data, off):
@@ -761,28 +779,12 @@ COMBAT_PRIMARY_SCALE = 0.5    # primary dmg per fire-MESSAGE = spec_dmg * weapon
                               # trigger is held on-target; 0.5 approximates per-bullet
                               # rates until we decode the burst counter. Tune on hardware.
 
-# ── Track A: weapon cosmetics (s41) — make incoming PRIMARY (gun) fire VISIBLE ─────
-# Secondary (torpedo) already spawns a visible NetPersistentShot. Primary is a hitscan
-# burst the game does NOT replicate, so other players never see your gun fire. We
-# synthesize machine-gun tracer shots (poolID 0 gov / 1 pirate, standard_cannon) for the
-# OTHER clients along each bullet direction. They auto-despawn via the shot's 1.2s
-# lifetime; net_ids recycle in a per-client ring (reused only long after the shot expired,
-# so no "net_id already exists" clash and no destroy wire needed).
-TRACER_PRIMARY     = True   # s42: ON for the rocket stand-in test. (s41b crash cause: poolID 0
-                            # machine gun is a "Simulated" shot -> server-spawning it asserts
-                            # shot.cpp:565 on the recipient. Only "networked" shots replicate;
-                            # the ROCKET 20/21 is networked, like the torpedoes we spawn safely.
-                            # Looks like a fast bolt, not a true gun streak.) Tracers now get a
-                            # destroy [3][nid] after TRACER_TTL so ring reuse can't re-CREATE
-                            # onto a live nid (server-spawned shots never self-despawn).
-PRIMARY_POOL_GOV   = 20     # ROCKET shot-pool idx (networked, SAFE); gov=20 / pirate=21
-PRIMARY_SHOT_SPEED = 750.0  # fast streak (rocket spec speed is 400; we override via vel)
-TRACER_NID_BASE    = 600    # net_id ring base (clear of rocks 200 / dummies 300 / shots 1000+)
-TRACER_RING        = 64     # net_ids per client, recycled cyclically
-TRACER_MAX_PER_MSG = 2      # cap tracers spawned per primary-fire message
-TRACER_MIN_DT      = 0.08   # min seconds between tracers per shooter (rate cap ~12/s)
-TRACER_TTL         = 4.0    # destroy each tracer this long after spawn (rocket flight is
-                            # 3.5s; ring reuse starts at ~64*0.08=5.1s > this -> safe)
+# ── Track A: incoming PRIMARY (gun) fire VISIBILITY ──────────────────────────────
+# SOLVED in s44 by replicating the firing STATE (ship+0x178/9 bools) on the remote ship
+# so its own weapon tick draws the muzzle/tracer — see the "Hitscan / primary-fire visual
+# relay (s44)" block below + MP_FIRE_RELAY. The earlier s41-s43 approach (spawn a networked
+# ROCKET as a fake "tracer" toward the victim) was abandoned: a rocket isn't a gun visual,
+# and the real Simulated gun pools crash the recipient (shot.cpp:565 isServer assert).
 SHOT_VEL_MODE   = "shipvel"  # "shipvel" = ship's travel dir (vecD) * speed [robust];
                              # "quat" = quat_forward(orientation) * speed [convention guess];
                              # "zero" = no velocity (test if the shot self-propels)
@@ -950,6 +952,26 @@ INTERP_DELAY = 0.15
 # through bursts. Trades a little latency for smoothness. 0 = old (no buffer / jittery).
 MP_INTERP_BUFFER = 0.12
 
+# ── Hitscan / primary-fire visual relay (s44) ────────────────────────────────────
+# The non-missile weapons (machine gun, cannon, beam) spawn NO networked object — they
+# are client-local FX driven by the ship's per-frame tick FUN_00531590. That tick fires
+# the muzzle/tracer/beam whenever ship+0x178[i] (the two "primary firing" bools) are set
+# AND ship+0xf8==1 (alive) — and CRUCIALLY that fire block is NOT gated on is_local
+# (FUN_00536560), so setting those bools on a REMOTE ship makes its guns fire visibly on
+# the other player's screen. The bools replicate through Ship::Deserialize (FUN_00533380)
+# dirty bit 0x2: [bool->0x178][bool->0x179][bool->0x180] (the !local gate writes 0x178/9).
+# We already receive the client's firing bools in its [2][5][00] state stream (off72/73)
+# and its aim point in off74 (ship+0x16c, the crosshair world point the guns converge on —
+# NOT the hull position, which is why off74 "diverges" from vecC). So: carry the firing
+# bools (bit 0x2) + the real aim (bit 0x100 -> ship+0x16c) on the relayed transform update
+# and the remote ship's own weapon code draws the fire. No server-spawned shot (those crash
+# clients via the Simulated-shot isServer assert).
+MP_FIRE_RELAY = True   # relay primary (hitscan) firing state so others SEE the gun fire
+MP_FIRE_AIM   = True   # also relay the real aim point (off74 -> 0x16c) so tracers point
+                       # the right way. If a firing ship visibly TELEPORTS to its crosshair,
+                       # 0x16c turned out to drive render too -> set this False (muzzle FX
+                       # only, aim degenerate) and report.
+
 _clients = []                      # list[ClientState] currently connected
 _clients_lock = threading.Lock()
 _used_slots = set()                # slots currently in use; reused on disconnect so two
@@ -1008,8 +1030,9 @@ class ClientState:
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
         self.last_pos = None
-        self.tracer_i = 0          # s41: recycled tracer net_id counter (gun-fire cosmetic)
-        self.last_tracer_t = 0.0   # s41: tracer rate-limit timestamp
+        self.last_render_pos = None  # s43: accurate rendered world pos (vecC) for tracers/visuals
+        self.fire = (0, 0)           # s44: latest primary-firing bools (ship+0x178/0x179)
+        self.aim_point = None        # s44: latest aim/crosshair world point (off74 -> ship+0x16c)
         self.last_diag_t = 0.0     # s41c: COMBAT_DIAG primary-fire log rate-limit
         self.prev_vecC = None         # last relayed world pos (for velocity calc)
         self.clk_seeded = False       # s38: first emitted transform seeds the receiver's
@@ -1179,32 +1202,6 @@ def _combat_hit_enemies(shooter, rays, dmg):
                 break
     return victims
 
-def _spawn_tracers(cl, dirs):
-    """COSMETIC (s41): spawn visible machine-gun tracers (NetPersistentShot) for the OTHER
-    clients along the shooter's primary-fire bullet directions, from its muzzle (~last_pos), so
-    the TARGET can SEE incoming gun fire (primary isn't normally replicated). Each tracer
-    auto-despawns via the machine-gun shot lifetime (1.2s); net_ids recycle in a per-client ring
-    (reused only long after expiry -> no 'net_id exists' clash, no destroy wire needed). Rate-
-    limited so held fire doesn't flood the net."""
-    if not (TRACER_PRIMARY and MULTIPLAYER and cl.last_pos is not None):
-        return
-    now = time.monotonic()
-    if now - cl.last_tracer_t < TRACER_MIN_DT:
-        return
-    cl.last_tracer_t = now
-    pool = PRIMARY_POOL_GOV + (cl.carrier_idx & 1)      # gov=0 / pirate=1 machine gun
-    for d in dirs[:TRACER_MAX_PER_MSG]:
-        mag = math.sqrt(sum(c * c for c in d)) or 1.0
-        vel = tuple(c / mag * PRIMARY_SHOT_SPEED for c in d)
-        nid = TRACER_NID_BASE + cl.slot * TRACER_RING + (cl.tracer_i % TRACER_RING)
-        cl.tracer_i += 1
-        msg = repl_create_shot(nid, pool, owner_nid=cl.rplayer, shooter_nid=cl.rship,
-                               target_nid=-1, pos=cl.last_pos,
-                               quat=(0.0, 0.0, 0.0, 1.0), vel=vel, scalar=1.0)
-        _broadcast_others(cl, msg)
-        # s42: server-spawned shots never self-despawn -> destroy before ring reuse.
-        threading.Timer(TRACER_TTL, lambda n=nid: _broadcast_others(cl, repl_destroy(n))).start()
-
 def _nlerp(q0, q1, a):
     """Normalized linear quaternion interp. nlerp (not slerp) is cheap, can't produce a
     garbage/non-unit quat, and is visually ~identical to slerp for the small angles between
@@ -1263,8 +1260,15 @@ def _interp_emitter():
                     if not cl.clk_seeded:
                         cl.clk_seeded = True
                         sample_t -= MP_INTERP_BUFFER
+                    # s44: replicate the firing bools + aim so the remote ship's weapon
+                    # tick draws the gun fire on the other player's screen.
+                    # Always send the bools (not just when set) so the STOP-firing
+                    # transition (true->false) propagates; omitting bit 0x2 would leave the
+                    # remote's 0x178/0x179 stuck true -> it fires forever.
+                    fire = cl.fire if MP_FIRE_RELAY else None
+                    aim  = cl.aim_point if (MP_FIRE_RELAY and MP_FIRE_AIM) else None
                     upd = repl_update_ship_transform(cl.rship, pos, quat, (0.0, 0.0, 0.0),
-                                                     interp=sample_t)
+                                                     interp=sample_t, fire=fire, aim=aim)
                     _broadcast_others(cl, upd)
                     if MP_TELEMETRY:   # is the EMITTED orientation actually changing?
                         e = etel.get(cl.slot)
@@ -1591,6 +1595,17 @@ def handle(conn, addr):
                     if MP_SHIPS:
                         now = time.monotonic()
                         cur = st["pos"] if MP_POS_FIELD == "official" else st["vecC"]
+                        # The accurate position OTHER clients render this ship at (vecC),
+                        # as opposed to last_pos=off74 which diverges. Tracers/visuals must
+                        # originate here or they spawn hundreds of units off the ship (the
+                        # s42 "rockets didn't render" bug).
+                        cl.last_render_pos = cur
+                        # s44: stash this client's primary-firing bools + aim point so the
+                        # 60Hz emitter can replicate them onto its remote ship (the other
+                        # player then SEES the gun fire). off74 = aim/crosshair world point.
+                        if MP_FIRE_RELAY:
+                            cl.fire = st.get("fire", (0, 0))
+                            cl.aim_point = st["pos"]
                         # Anchor the sample-time scale to the sender's first off3 (s35
                         # known-good). The "crawl fix" (ts0=INTERP_LAG, start at 0) was tested
                         # cleanly and did NOT change the frozen-rotation symptom -> reverted.
@@ -1615,8 +1630,10 @@ def handle(conn, addr):
                                 sample_t = cl.ts0 + (now - cl.relay_t0) - INTERP_LAG
                             else:
                                 sample_t = st["interp"]   # relay sender off3 verbatim
+                            fire = cl.fire if MP_FIRE_RELAY else None
+                            aim  = cl.aim_point if (MP_FIRE_RELAY and MP_FIRE_AIM) else None
                             upd = repl_update_ship_transform(cl.rship, cur, st["quat"], vel,
-                                                             interp=sample_t)
+                                                             interp=sample_t, fire=fire, aim=aim)
                             _broadcast_others(cl, upd)
 
                         # TELEMETRY: accumulate relay cadence stats and log a summary every
@@ -1752,7 +1769,7 @@ def handle(conn, addr):
             # adjudicates it server-side (Track A combat): the burst carries per-bullet firing
             # DIRECTIONS, so ray-cast each from the shooter's tracked position and damage any
             # enemy in the line of fire. (Not relayed as visible tracers — the victim gets the
-            # op3 hit FX from apply_damage; tracer cosmetics are a separate, deferred item.)
+            # op3 hit FX from apply_damage; the visible gun fire is the s44 firing-state relay.)
             # PRIMARY FIRE: [2][victimShipNid][01][burst]. ★s41d: the client already did the
             # hitscan — the NID is the ENEMY SHIP IT HIT (that victim's rship as this shooter
             # sees it, e.g. 11/13). So we don't ray-cast; we map the nid -> victim and apply
@@ -1760,16 +1777,13 @@ def handle(conn, addr):
             # hitscan model). nid = our own ship(5) / player(1) / unknown -> not a tracked enemy
             # -> fall through so Player messages ([2][1][..]) still route correctly.
             if COMBAT_ENABLED and len(data) >= 3 and data[0] == 0x02 and data[2] == 0x01:
-                # Cosmetic incoming-fire tracers for the OTHER clients — on every
-                # primary burst (hit or miss), before the victim check below.
-                if TRACER_PRIMARY:
-                    b = parse_primary_burst(data, data[1])
-                    if b:
-                        _spawn_tracers(cl, [bl[0] for bl in b])
                 with _clients_lock:
                     victim = next((c for c in _clients if c.rship == data[1] and c is not cl
                                    and c.alive and c.deployed), None)
                 if victim is not None:
+                    # (s44: the gun fire the victim SEES is now driven by the firing-state
+                    # relay in the transform emitter — MP_FIRE_RELAY — not a synthesized shot.
+                    # This block is purely the server-side damage adjudication.)
                     # s42b: the burst's f32 dmg arrives as 1.0 (client leaves it for the
                     # server) — real per-bullet damage = POOL_DMG[widx] (weapon spec by
                     # the burst's own weaponSpecIdx), scaled for the high msg rate
