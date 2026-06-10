@@ -1,0 +1,166 @@
+# Architecture & Protocol Reference
+
+Canonical technical reference for the Moon Breakers LAN revival. Distilled from the
+dated session notes in `docs/sessions/` — read this first; go to the session files
+only when you need the blow-by-blow of how something was discovered.
+
+Binary addresses refer to `mb_debug.exe` (== patched `mb_server.exe`), image base
+0x400000, Ghidra project `Moonbreakers` (`~/Ghidra/Moonbreakers.gpr`).
+
+---
+
+## 1. The stack
+
+```
+┌────────────────────────────┐         ┌───────────────────────────────┐
+│  Game client (per player)  │  HTTP   │  ubernet_stub.py              │
+│  mb_server.exe /           │ ───────▶│  :8080 HTTP  — auth, matchmake,│
+│  mb_lan.exe                │  WS     │     profile, economy           │
+│  (patched mb_debug.exe,    │ ───────▶│  :9091 WebSocket               │
+│   runs under Proton)       │         └───────────────────────────────┘
+│                            │  TCP    ┌───────────────────────────────┐
+│                            │ ───────▶│  gs_stub.py                   │
+└────────────────────────────┘         │  :9090 — authoritative game   │
+                                       │  server (replicator protocol) │
+                                       └───────────────────────────────┘
+```
+
+- **UberNet** was the original online backend. `ubernet_stub.py` impersonates it:
+  auth (`/GC/Authenticate_v2` → `Registered:true` skips the browser flow that dies
+  under Wine), regions, matchmake (hands out `ServerHostname:ServerPort` =
+  `MB_SERVER_IP`:9090), profile/currency persistence (`ubernet_profile.json`).
+  Accounts are assigned by login order (1st → Player1/UberId 1, ...).
+- **gs_stub.py** is the in-match game server. The engine's client/server split is
+  real: clients never simulate authority. gs_stub replicates the whole world
+  (MCO, skybox, carriers, asteroids, players, ships, shots) and adjudicates
+  combat. All tuning flags are constants near the top of the file (search the
+  `# ──` section banners).
+- **Both stubs bind 0.0.0.0.** LAN play = open ports 8080/9090/9091 to the subnet.
+
+## 2. Why the client is patched
+
+The UberNet base URL is a **hardcoded `.data` string literal** ("standalone-build",
+reused as URL) passed to ctor `FUN_007712c0` by `FUN_0051ff10` — NOT an argv. The
+`standalone-build` argv only selects the client mode. So every client exe must have
+the server's address baked in.
+
+`wdbg/patch_url_permanent.py` rebuilds from `mb_debug.exe.orig`:
+| # | Patch | Detail |
+|---|-------|--------|
+| 1 | UberNet URL | detour + end-of-`.text` cave → `http://<ip>:8080/` (default localhost) |
+| 2 | is_local normalize | owner `+0x4a` init (s38 proved engine already zeroes it — redundant, harmless) |
+| 3 | "Launching in 0…" overlay suppressed | cosmetic; cleaner fix TBD (ROADMAP Track D) |
+| 4 | `MB_SEND_HZ` env (default 30) | client state-send period `.rdata` @0x91cd7c (stock 15 Hz) |
+
+VA→file offsets: `.text` = VA − 0x400c00; `.rdata` = VA − 0x401400.
+Outputs: `mb_server.exe` (localhost, server box) and via `build_lan_client.sh <ip>`
+→ `mb_lan.exe` (server LAN IP baked in) + portable `mb_lan.bat`.
+**Do not revert** the Wine-compat NOP at 0x47e705 (`_CrtSetCheckCount` skip).
+
+## 3. Replicator wire protocol (TCP :9090)
+
+Client dispatcher `FUN_00734400`. Messages are `[type varint]...`:
+
+| Type | Meaning | Wire |
+|------|---------|------|
+| 1 | CREATE | `[1][nid][objtype][deserialize-payload]` |
+| 1 | UPDATE (nid already known) | `[1][nid][deserialize-payload]` — **NO objtype byte** |
+| 2 | SUBMSG | `[2][nid][opcode][payload]` → object's processMessage |
+| 9 | heartbeat/timing | |
+
+Routing of submsgs: on a pure client, `[2][nid][op]` goes to the object's
+**clientProcessMessage** (Ship vtable slot 6 @0x533ab0). gs_stub *receives* the
+client's serverProcessMessage traffic (slot 7 @0x5339f0) on the same channel.
+
+**Net-id allocation (gs_stub):** MCO 0, local Player 1, Skybox 2, Carriers 3/4,
+local Ship 5; remote players 10/12 (2000+slot scheme in places — check
+`gs_stub.py`), remote ships 11/13; shots 100+, rocks 200+, tracer ring 600+.
+Own ship is always nid 5 *from that client's perspective*; each client sees the
+other's ship as an `rship` nid.
+
+### Ship submsg opcodes
+Client → server (serverProcessMessage): `0` state update, `1` primary fire
+(`[2][enemy_rship_nid][01]` — nid is the **target**), `2` shot event (secondary).
+Player submsg `[2][1][07]` op7 = secondary fire (server-authoritative).
+
+Server → client (clientProcessMessage):
+- Ship op **3** = damage (DamageInfo wire below) — FX + HUD only, health is
+  server-owned (client never decrements; verified by watchpoint).
+- Ship op **1** = death/explosion (no payload).
+- Player op **3** = close hangar → spectator/lost-ship UI.
+- Player op **0** = team-assign → opens ship-select (used for respawn).
+
+### DamageInfo wire (Ship op3, parse `FUN_0042f330`)
+`uvarint weaponSpecIdx` · `f32×3 impact pos` · `svle instigator player nid` ·
+`svle idx2 (−1 safe)` · `f32 damage`. Implemented as `repl_damage()` in gs_stub.
+
+### Ship create / launch state
+Create payload: `[dirty][speclen][spec][owner+1][40B config floats][pos][vel]...`
+Spec key = ship JSON `config.ID` (e.g. `LT_FTR_1_GOV`), registry @ShipSpec+0x80,
+lookup `FUN_004f0d10`. `ship+0xf8` launch-state enum: 0 inert, 2 SPAWN(tube),
+3 LAUNCHING, 1 FLYING (controls live, asserts CS_Freefly). Replicated via dirty
+bit 0x1. **Create movement-block interp scalar must be −1.0** (not 0.0) so the
+remote playback clock seeds from the first real transform update (s38 clock-domain
+fix); 0.0 seeds the wrong domain → the infamous frozen-rotation bug.
+
+## 4. Remote-ship motion sync (solved, s35–s38)
+
+Client sends state @~15 Hz (raised via `MB_SEND_HZ=30`); between samples the
+client dead-reckons **forward only along a frozen facing** (`FUN_00531350`) and
+snaps orientation when its interp ring consumes a sample. Client-side
+interpolation does not exist — so the server must feed it a sample every frame:
+
+- gs_stub buffers each client's samples (deque) and a **60 Hz emitter thread**
+  broadcasts interpolated transforms (pos lerp + quat nlerp) at
+  `now − INTERP_DELAY` (0.15). `MP_INTERP_UPSAMPLE` is **required**, not optional.
+- `MP_INTERP_BUFFER=0.12` first-emit offset absorbs TCP burst jitter.
+- Position source = `vecC` (off32). off74 is NOT world pos. Velocity field unused.
+- Known-good flag set lives in `gs_stub.py` (s35/s36 section banners).
+
+## 5. Combat (Track A, v1 working)
+
+Server-authoritative; gs_stub owns HP in Python (`SHIP_HP` from the 36 ship spec
+JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
+- Primary: client reports target — `[2][rship_nid][01]` → `apply_damage(victim)`.
+- Secondary: op7/shot-event → spawn torpedo (`NetPersistentShot`) + ray-sphere test.
+- Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
+  Player op0 after `RESPAWN_DELAY` (re-open ship-select).
+- **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one
+  **asserts/crashes the client**, e.g. machine-gun poolID 0) vs `networked`
+  (rocket 20/21, torpedoes — safe). Tracers disabled for this reason.
+- Open: per-ship weapon mapping, RepObj destroy wire (corpses/spent shots linger),
+  damage balance. See ROADMAP Track A.
+
+## 6. Key binary anchors (most-reused)
+
+| Address / offset | What |
+|---|---|
+| `FUN_00734400` | replicator client dispatcher (msg-type switch) |
+| `FUN_00533380` | Ship::Deserialize (remote-only) |
+| `0x533ab0` / `0x5339f0` | Ship clientProcessMessage / serverProcessMessage (vtable 0x91e13c slots 6/7) |
+| `FUN_0052f840` | Ship bind/init (ECX=ship; builds cockpit, binds player+0x60) |
+| `FUN_00531590` → `FUN_00531350` | per-ship tick → forward dead-reckon integrator |
+| `ship+0xf8` | launch-state enum (see §3) |
+| `ship+0x110` | is_local flag (= owner `+0x4a`) |
+| `ship+0x294` | remote playback clock (seed gate @0x533845/0x533868) |
+| `ship+0x428` | spec max speed (dead-reckon speed) |
+| `world+0xf8` | team/spawn array (carrier_idx indexes it) |
+| `FUN_004ef740` / `FUN_004c4a20` | ship-spec master preloader / content gate |
+| `0x91cd7c` (.rdata) | client state-send period (MB_SEND_HZ patch target) |
+| `FUN_0042f330` | DamageInfo wire parse |
+| `FUN_00494ad0` | replication object factory (case1=Player) |
+
+## 7. Debugging workflow
+
+- **winedbg in the SLR container**: `./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt` — feeds a
+  command script on stdin; this is the only way that works (plain wine doesn't).
+  Probe scripts live in `wdbg/cmds_*.txt` (named by what they probe).
+- **winedbg gotcha:** `x/1x` prints a dword MSB-first — decode floats as
+  big-endian (`struct '>f'`); little-endian gives garbage.
+- **Ghidra CLI** (`ghidra` ...): project `Moonbreakers`; switch binaries with
+  `program open --program mb_debug.exe` (not set-current).
+- Two local clients: `mb_clientb.exe` = byte-copy of `mb_server.exe` (dodges the
+  launcher's `pkill -f $GAME_EXE` self-match).
+- Game runs without Steam thanks to `steam_appid.txt` (208030) in the game dir.
+- Shell gotchas: no foreground `sleep` in batches; bracket-trick pkill
+  (`pkill -f '[u]bernet_stub'`) to avoid self-match.

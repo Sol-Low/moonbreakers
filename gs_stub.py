@@ -593,7 +593,7 @@ PLAYER_NAME = "Player1"
 # => crash 0x52f8dc. With this correct, ship+cockpit+HUD render in the hangar.
 SHIP_SPEC = "LT_FTR_1_GOV"
 # ── LAUNCH FLOW (2026-06-02): drive the NATURAL ship-select instead of forcing ──
-# Client launch chain (wdbg/LAUNCH_2026-06-02.md): op0 -> localPlayerTeamAssigned ->
+# Client launch chain (docs/sessions/LAUNCH_2026-06-02.md): op0 -> localPlayerTeamAssigned ->
 # ship-select hangar UI -> user picks -> HumanUI::localPlayerSelectShip() registers a
 # launch callback @HumanUI+0x20c AND sends client->server ship-request [2][1][0] ->
 # server spawns the ship -> the launch callback fires -> close hangar -> FLY.
@@ -630,7 +630,7 @@ SHOT_SPEED      = 150.0  # forward speed applied to the missile
 SHOT_NID_BASE   = 100    # net_id of the first spawned shot; increments per shot
 SHOT_POS_FIELD  = "pos"  # which parsed field to spawn from: "pos"(off74) or "vecC"(off32)
 
-# ── Track A: combat hit/damage (s39, wdbg/COMBAT_2026-06-08.md) ─────────────────
+# ── Track A: combat hit/damage (s39, docs/sessions/COMBAT_2026-06-08.md) ─────────────────
 # gs_stub adjudicates shot->ship hits server-side and replicates op3 (damage FX +
 # numbers) / op1 (death/explosion). The op3 client handler is FX-ONLY, so gs_stub
 # owns HP (per-ship maxHealth in SHIP_HP).

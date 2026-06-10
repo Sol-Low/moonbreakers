@@ -23,17 +23,24 @@ Status legend: ✅ done · 🔜 next / quick win · ⬜ todo · 🟡 partial/app
 ---
 
 # Track A — In-match gameplay (combat)
-Turns the tech demo into an actual fight. Right now nothing deals damage.
+Turns the tech demo into an actual fight. **v1 works** (s39–s41, 2026-06-08/09,
+LAN-verified): damage, death and respawn function, but weapons are rough.
+RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
 
-- ⬜ **Server-side hit/damage adjudication.** *The big one.* `gs_stub` already tracks
-  every ship's position (from the state relay) and every shot — add collision detection,
-  a ship health field, and an authoritative damage submsg. Start at the damageable path
-  (op3 / `FUN_0042fcd0`).
-- ⬜ **Death + respawn.** Ship destroyed → killcam / return to hangar → relaunch.
-  Needs the destroy/death wire (also unblocks disconnect cleanup, Track C).
-- 🟡 **Primary fire not replicated.** `[2][5][01]` is client-predicted hitscan — no projectile
-  object — so the other player doesn't see your gun fire. Could synthesize fast tracer shots
-  (cosmetic; low value w/o damage). *(Issue: "primary fire is not replicated".)*
+- ✅ **Server-side hit/damage adjudication (v1).** gs_stub owns HP (from ship spec
+  JSONs); damage wire = Ship op3 (DamageInfo), death = Ship op1. Primary fire is
+  nid-based (client reports target `[2][rship][01]`); secondary = ray-sphere test
+  on the spawned torpedo path. Balance is rough (`COMBAT_*` flags).
+- 🟡 **Death + respawn.** Works for the dead player: op1 explosion → Player op3
+  (close hangar → spectator) → Player op0 after 4 s (ship-select reopens). BUT the
+  corpse lingers for the *other* player — RepObj destroy wire still unsolved
+  (shared blocker with projectile despawn + Track C disconnect cleanup).
+- 🟡 **Primary fire not replicated.** `[2][nid][01]` is client-predicted hitscan — no
+  projectile object — so the other player doesn't see incoming gun fire. ⚠ Tracer
+  attempt CRASHED clients: machine-gun pool 0 is a `Simulated` (client-only) shot type;
+  server-spawning it trips `shot.cpp:565 isServer` assert. Only `networked` specs
+  (rocket 20/21, torpedoes) are server-spawnable; rocket stand-in staged but untested
+  (`TRACER_PRIMARY=False`).
 - ⬜ **Secondary weapon types — all ships fire the same nuclear torpedo.** gs_stub spawns one
   fixed shot (`SHOT_SPEC_IDX=5`) for every secondary. Ships have distinct secondaries per their
   `weaponSpec` (dumbfire rockets, advanced torpedoes, lock-on missiles…). Map each ship's
@@ -78,7 +85,7 @@ Make a session survive normal play.
   gs_stub buffers the client's ~14Hz state and a 60Hz emitter broadcasts an interpolated
   transform (pos lerp + quat nlerp) rendered `INTERP_DELAY` in the past. Fixes the
   fling/jitter from the client extrapolating forward at spec speed between sparse samples.
-  Hardware-verified accurate. Details: `wdbg/SYNC_2026-06-06.md`.
+  Hardware-verified accurate. Details: `docs/sessions/SYNC_2026-06-06.md`.
 - ✅ **Remote-ship freeze SOLVED (s38, winedbg-on-client, LAN-verified).** The recurring
   intermittent "rotation frozen / extremely delayed / drift+snap" (open since s33) was a
   CLOCK-DOMAIN bug: the create packet's movement-block interp scalar `0.0` seeded the remote
@@ -97,7 +104,7 @@ Make a session survive normal play.
   REQUIRED (client dead-reckons forward along a frozen facing between ring consumes, so it needs
   a sample every frame). NEXT, one change at a time: `MB_SEND_HZ=60` (denser/more-even source →
   less stutter), then `INTERP_DELAY` 0.15→0.10 for latency. Known-good baseline + disproven
-  theories (TCP-bloat, timestamp-crawl, "upsampler optional" — all WRONG): `wdbg/SYNC_2026-06-06.md`
+  theories (TCP-bloat, timestamp-crawl, "upsampler optional" — all WRONG): `docs/sessions/SYNC_2026-06-06.md`
   (s36 hardware results).
 - 🔜 **Launch-snap fix.** Warm the interp ring with a couple of transform samples at
   remote-ship create time so it doesn't snap right after the launch sequence.
