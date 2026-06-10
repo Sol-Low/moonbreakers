@@ -214,6 +214,68 @@ def _load_ship_hp(specs_dir=SPECS_DIR):
     return table
 SHIP_HP = _load_ship_hp()
 
+# ── Per-ship WEAPONS (s42). Source: ship json "weapons" array — entry[0] = primary
+# cannon, entry[1] = secondary (rocket/torpedo/tracking missile/beam). Each weaponSpec
+# json carries shot.poolID (the runtime shot-pool index — explicit, no guessing),
+# shot.shotType ("networked" = safe to server-spawn; "Simulated"/"simulated" =
+# CLIENT-ONLY, server-spawning asserts shot.cpp:565), shot.damage, shot.desiredSpeed
+# and shotLifetime. This kills the "every ship fires the same nuclear torpedo" bug:
+# pool/speed/lifetime/damage now follow the picked ship.
+def _load_ship_weapons(specs_dir=SPECS_DIR):
+    """{config.ID: {"primary": w, "secondary": w}} where w = {pool, networked, dmg,
+    speed, life, count}. count = weaponCount * shots (volley size, for damage)."""
+    media_root = os.path.dirname(os.path.dirname(os.path.dirname(specs_dir)))  # .../media
+    table = {}
+    for sf in glob.glob(os.path.join(specs_dir, "*_government.json")) \
+            + glob.glob(os.path.join(specs_dir, "*_pirates.json")):
+        try:
+            with open(sf) as f:
+                d = json.load(f)
+            sid = d.get("config", {}).get("ID")
+            weps = d.get("weapons")
+            if not sid or not weps:
+                continue
+            slots = []
+            for w in weps:
+                with open(media_root + w["weaponSpec"]) as f:
+                    wd = json.load(f)
+                shot = wd.get("shot", {})
+                slots.append({
+                    "name": os.path.basename(w["weaponSpec"]).replace(".json", ""),
+                    "pool": int(shot.get("poolID", -1)),
+                    "networked": shot.get("shotType", "").lower() == "networked",
+                    "dmg": float(shot.get("damage", 0.0)),
+                    "speed": float(shot.get("desiredSpeed", 150.0)),
+                    "life": float(wd.get("shotLifetime", 8.0)),
+                    "count": int(w.get("weaponCount", 1)) * int(w.get("shots", 1)),
+                })
+            table[sid] = {"primary": slots[0],
+                          "secondary": slots[1] if len(slots) > 1 else None}
+        except Exception as e:
+            print(f"[cfg] weapons skip {os.path.basename(sf)}: {e}")
+    print(f"[cfg] loaded weapons for {len(table)} ships")
+    return table
+SHIP_WEAPONS = _load_ship_weapons()
+
+def _load_pool_dmg(specs_dir=SPECS_DIR):
+    """{poolID: damage} from every weapon spec json. s42b: the primary-fire burst's
+    per-bullet f32 'damage' arrives as 1.0 (the client doesn't fill it; the engine's
+    server derives damage from weaponSpecIdx) — so adjudicate per bullet via this
+    table keyed by the burst's widx."""
+    media_root = os.path.dirname(os.path.dirname(os.path.dirname(specs_dir)))
+    table = {}
+    for wf in glob.glob(os.path.join(media_root, "roids", "specs", "weapons", "*.json")):
+        try:
+            with open(wf) as f:
+                shot = json.load(f).get("shot", {})
+            if "poolID" in shot:
+                table[int(shot["poolID"])] = float(shot.get("damage", 0.0))
+        except Exception:
+            pass
+    print(f"[cfg] loaded dmg for {len(table)} shot pools")
+    return table
+POOL_DMG = _load_pool_dmg()
+
 def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
                      pos=None, orient=None):
     """Ship create (obj_type=4) — spawn the local player's flyable ship.
@@ -384,6 +446,17 @@ def repl_death(ship_nid):
     Reads no wire fields -> bare opcode."""
     return repl_submsg(ship_nid, bytes([0x01]))
 
+def repl_destroy(net_id):
+    """Replicator DESTROY-OBJECT (server->client), msg type 3 = [3][net_id].
+    Client dispatcher FUN_00734400 case 3 (client-only branch): reads ONE uvarint
+    (the net_id), bounds-checks it against the object table, looks the slot up
+    (FUN_00737b20) and removes/teardowns it (FUN_00744750 + map-erase). s42:
+    untested hypothesis from static decomp — the only wire candidate for removing
+    a replicated object (corpses, spent shots, leavers). Re-CREATE of the same
+    nid after a destroy is the clean respawn path (a create on a LIVE nid would
+    mis-parse: update payloads carry no objtype byte)."""
+    return vle(3) + vle(net_id)
+
 def parse_ship_state(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
     """Parse a client->server ship-state stream msg [2][NID_SHIP=5][00][...] (86 bytes),
     reversed from Ship state reader FUN_00533c10. Returns a dict of the fields we need
@@ -442,9 +515,10 @@ def parse_primary_burst(data, ship_nid):
     From Ship::serverProcessMessage subtype 1 = FUN_0042fbb0: reads a uvarint count, then
     `count` per-bullet DamageInfos (FUN_0042f330). Each DamageInfo:
       [uvarint weaponSpecIdx][3f DIRECTION (unit, world)][svle instigator][svle idx2][f32 dmg]
-    The vec3 is the firing DIRECTION (a ~unit vector), NOT a hit position — so the SERVER must
-    ray-cast it from the shooter to find what was hit. Returns a list of unit direction vec3
-    (one per bullet), or None if not a primary-fire message."""
+    The vec3 is the firing DIRECTION (a ~unit vector), NOT a hit position. s42: also
+    returns each bullet's f32 DAMAGE — the client computes the real per-bullet number
+    (weapon spec incl. its upgrades), so summing the burst gives the exact damage for
+    this message, no rate guessing. Returns [(dir_vec3, dmg_f32), ...] or None."""
     if len(data) < 4 or data[:3] != bytes([0x02, ship_nid, 0x01]):
         return None
     try:
@@ -452,15 +526,15 @@ def parse_primary_burst(data, ship_nid):
         count, off = _read_vle(data, off)
         if count > 64:                       # sanity guard against a misparse
             return None
-        dirs = []
+        bullets = []
         for _ in range(count):
-            _widx, off = _read_vle(data, off)               # weaponSpecIdx
+            widx, off = _read_vle(data, off)                # weaponSpecIdx (shot-pool id)
             d = struct.unpack_from("<3f", data, off); off += 12   # firing direction
             _inst, off = _read_zz(data, off)                # instigator nid
             _idx2, off = _read_zz(data, off)                # team
-            off += 4                                        # f32 damage (we use COMBAT_PRIMARY_DMG)
-            dirs.append(d)
-        return dirs
+            dmg = struct.unpack_from("<f", data, off)[0]; off += 4
+            bullets.append((d, widx, dmg))
+        return bullets
     except Exception:
         return None
 
@@ -660,6 +734,33 @@ DEATH_RESPAWN      = True   # s41c: after op3 (lose ship -> spectator/killcam), 
                            # to bring the dead player back to the ship-SELECT to relaunch (respawn).
 RESPAWN_DELAY      = 4.0    # seconds after death before op0 (let the killcam play)
 
+# ── Track A: replicator DESTROY wire [3][nid] (s42, dispatcher case-3 — UNTESTED) ──
+# One wire, three uses: despawn spent projectiles, remove corpses for the OTHER
+# player, drop a leaver's objects. Also makes respawn re-CREATEs clean (create on a
+# live nid mis-parses, see repl_destroy). Each use individually flagged for testing.
+DESTROY_SHOTS_TTL  = 8.0    # seconds until a spawned secondary projectile is destroyed
+                            # on ALL clients (0 = never). Torpedo flight is a few seconds;
+                            # 8s is past detonation but well before the next nid-ring reuse.
+DESTROY_CORPSE     = True   # on death, destroy the victim's REMOTE ship (rship) on the
+                            # other clients so the corpse stops lingering/flying there.
+DESTROY_OWN_SHIP   = True   # also destroy the victim's OWN ship (nid 5) on their client
+                            # after close-hangar, so the respawn re-CREATE parses clean.
+DESTROY_DELAY      = 1.5    # seconds after the op1 explosion before the destroys (let
+                            # the death FX play on a still-existing object).
+DESTROY_ON_DISCONNECT = True  # on client disconnect, destroy its rship+rplayer on others.
+
+# ── Track A: PER-SHIP WEAPONS (s42) — each ship fires ITS OWN secondary ─────────────
+PER_SHIP_WEAPONS = True       # use SHIP_WEAPONS (pool/speed/lifetime/damage from the ship
+                              # + weapon spec jsons). False = old behavior (one fixed
+                              # SHOT_SPEC_IDX torpedo + flat COMBAT_*_DMG for everyone).
+COMBAT_SECONDARY_DMG_CAP = 2500.0  # clamp spec damage (torpedo = 2,000,000 raw "nuke" —
+                              # cap still one-shots every fighter, which is its role, but
+                              # keeps the number sane for logs/balance tweaks).
+COMBAT_PRIMARY_SCALE = 0.5    # primary dmg per fire-MESSAGE = spec_dmg * weaponCount *
+                              # this. The client streams several hit msgs/sec while the
+                              # trigger is held on-target; 0.5 approximates per-bullet
+                              # rates until we decode the burst counter. Tune on hardware.
+
 # ── Track A: weapon cosmetics (s41) — make incoming PRIMARY (gun) fire VISIBLE ─────
 # Secondary (torpedo) already spawns a visible NetPersistentShot. Primary is a hitscan
 # burst the game does NOT replicate, so other players never see your gun fire. We
@@ -667,18 +768,21 @@ RESPAWN_DELAY      = 4.0    # seconds after death before op0 (let the killcam pl
 # OTHER clients along each bullet direction. They auto-despawn via the shot's 1.2s
 # lifetime; net_ids recycle in a per-client ring (reused only long after the shot expired,
 # so no "net_id already exists" clash and no destroy wire needed).
-TRACER_PRIMARY     = False  # s41b: OFF after the crash. poolID 0 (machine gun) is a "Simulated"
-                            # shot -> server-spawning it crashes the recipient (shot.cpp:565 assert
-                            # replicator()->isServer()). Only "networked" shots are safe to replicate.
-                            # Flipped PRIMARY_POOL to the ROCKET (networked, like the torpedo we
-                            # already spawn safely) so it CAN be re-enabled -> a fast rocket stands in
-                            # as the gun-fire tracer (looks like a bolt/rocket, not a true gun streak).
+TRACER_PRIMARY     = True   # s42: ON for the rocket stand-in test. (s41b crash cause: poolID 0
+                            # machine gun is a "Simulated" shot -> server-spawning it asserts
+                            # shot.cpp:565 on the recipient. Only "networked" shots replicate;
+                            # the ROCKET 20/21 is networked, like the torpedoes we spawn safely.
+                            # Looks like a fast bolt, not a true gun streak.) Tracers now get a
+                            # destroy [3][nid] after TRACER_TTL so ring reuse can't re-CREATE
+                            # onto a live nid (server-spawned shots never self-despawn).
 PRIMARY_POOL_GOV   = 20     # ROCKET shot-pool idx (networked, SAFE); gov=20 / pirate=21
 PRIMARY_SHOT_SPEED = 750.0  # fast streak (rocket spec speed is 400; we override via vel)
 TRACER_NID_BASE    = 600    # net_id ring base (clear of rocks 200 / dummies 300 / shots 1000+)
 TRACER_RING        = 64     # net_ids per client, recycled cyclically
 TRACER_MAX_PER_MSG = 2      # cap tracers spawned per primary-fire message
 TRACER_MIN_DT      = 0.08   # min seconds between tracers per shooter (rate cap ~12/s)
+TRACER_TTL         = 4.0    # destroy each tracer this long after spawn (rocket flight is
+                            # 3.5s; ring reuse starts at ~64*0.08=5.1s > this -> safe)
 SHOT_VEL_MODE   = "shipvel"  # "shipvel" = ship's travel dir (vecD) * speed [robust];
                              # "quat" = quat_forward(orientation) * speed [convention guess];
                              # "zero" = no velocity (test if the shot self-propels)
@@ -1028,16 +1132,33 @@ def apply_damage(victim, dmg, impact, attacker=None):
             except Exception as e:
                 log(f"  [combat] op3 -> victim failed: {e}")
         victim.deployed = False           # dead: stop adjudicating hits until they re-deploy
+        if DESTROY_CORPSE or DESTROY_OWN_SHIP:
+            def _cleanup(v):
+                # s42: remove the dead ship objects AFTER the explosion FX played.
+                if DESTROY_CORPSE:
+                    _broadcast_others(v, repl_destroy(v.rship))
+                    log(f"  [combat] destroy corpse rnid={v.rship} on others")
+                if DESTROY_OWN_SHIP:
+                    try:
+                        send_msg(v.conn, repl_destroy(v.ship_nid))
+                        log(f"  [combat] destroy own ship nid={v.ship_nid} ({v.name})")
+                    except Exception as e:
+                        log(f"  [combat] destroy own ship -> {v.name} failed: {e}")
+            threading.Timer(DESTROY_DELAY, _cleanup, args=(victim,)).start()
         if COMBAT_RESPAWN_HP:
             victim.hp = victim.max_hp     # HP reset for the respawn (re-deploy also resets it)
         if DEATH_RESPAWN:
             def _respawn(v):
                 try:
-                    # op0 (Player team-assign) re-opens the ship-SELECT UI -> user relaunches.
+                    # s42c: op0 alone leaves the dead player in spectator (hardware-
+                    # verified). Replay the match-start pair: op0 (team-assign) THEN
+                    # op1 (localPlayerSelectShip -> createHangar) = ship-SELECT UI.
                     send_msg(v.conn, repl_submsg(v.player_nid, bytes([0x00])))
-                    log(f"  [combat] {v.name} -> op0 respawn (ship-select)")
+                    time.sleep(0.3)
+                    send_msg(v.conn, repl_submsg(v.player_nid, bytes([0x01])))
+                    log(f"  [combat] {v.name} -> op0+op1 respawn (ship-select)")
                 except Exception as e:
-                    log(f"  [combat] op0 respawn -> {v.name} failed: {e}")
+                    log(f"  [combat] respawn -> {v.name} failed: {e}")
             threading.Timer(RESPAWN_DELAY, _respawn, args=(victim,)).start()
 
 def _combat_hit_enemies(shooter, rays, dmg):
@@ -1081,6 +1202,8 @@ def _spawn_tracers(cl, dirs):
                                target_nid=-1, pos=cl.last_pos,
                                quat=(0.0, 0.0, 0.0, 1.0), vel=vel, scalar=1.0)
         _broadcast_others(cl, msg)
+        # s42: server-spawned shots never self-despawn -> destroy before ring reuse.
+        threading.Timer(TRACER_TTL, lambda n=nid: _broadcast_others(cl, repl_destroy(n))).start()
 
 def _nlerp(q0, q1, a):
     """Normalized linear quaternion interp. nlerp (not slerp) is cheap, can't produce a
@@ -1557,49 +1680,71 @@ def handle(conn, addr):
                     log(f"  [server][SEC] shot-event parse failed: {data.hex()}")
                     continue
                 pos, quat = ev["pos"], ev["quat"]
+                # s42: the picked ship's OWN secondary (pool/speed/lifetime/damage),
+                # not the one-torpedo-for-everyone default.
+                sec = SHIP_WEAPONS.get(cl.spec, {}).get("secondary") if PER_SHIP_WEAPONS else None
+                spawnable = sec is None or sec["networked"]   # Simulated (cobra beam) = no spawn
+                pool   = sec["pool"]  if sec and spawnable else SHOT_SPEC_IDX
+                speed  = sec["speed"] if sec else SHOT_SPEED
+                ttl    = (sec["life"] + 1.0) if sec else DESTROY_SHOTS_TTL
+                secdmg = min(sec["dmg"], COMBAT_SECONDARY_DMG_CAP) if sec else COMBAT_SECONDARY_DMG
                 shipvel = ship_state["vecD"] if ship_state else (0.0, 0.0, 0.0)
                 if SHOT_VEL_MODE == "zero":
                     vel = (0.0, 0.0, 0.0)
                 elif SHOT_VEL_MODE == "shipvel":
                     mag = (shipvel[0]**2 + shipvel[1]**2 + shipvel[2]**2) ** 0.5
                     if mag > 1.0:
-                        vel = tuple(c / mag * SHOT_SPEED for c in shipvel)
+                        vel = tuple(c / mag * speed for c in shipvel)
                     else:                       # ~stationary -> fall back to orientation
-                        vel = tuple(c * SHOT_SPEED for c in quat_forward(quat))
+                        vel = tuple(c * speed for c in quat_forward(quat))
                 else:                           # "quat"
-                    vel = tuple(c * SHOT_SPEED for c in quat_forward(quat))
-                shot = repl_create_shot(shot_nid, SHOT_SPEC_IDX, owner_nid=cl.player_nid,
+                    vel = tuple(c * speed for c in quat_forward(quat))
+                shot = repl_create_shot(shot_nid, pool, owner_nid=cl.player_nid,
                                         shooter_nid=cl.ship_nid, target_nid=-1,
                                         pos=pos, quat=quat, vel=vel, scalar=1.0)
                 log(f"  [server][SEC] shot-event widx={ev['widx']} tgt={ev['target']} "
-                    f"-> spawn nid={shot_nid} idx={SHOT_SPEC_IDX} mode={SHOT_VEL_MODE} "
-                    f"pos={tuple(round(c,1) for c in pos)} vel={tuple(round(c,1) for c in vel)} "
-                    f"shipvel={tuple(round(c,1) for c in shipvel)} "
-                    f"fwd={tuple(round(c,2) for c in quat_forward(quat))}: {shot.hex()}")
-                send_msg(conn, shot)
+                    f"-> spawn nid={shot_nid} pool={pool} "
+                    f"({sec['name'] if sec else 'default'}) dmg={secdmg:.0f} "
+                    f"pos={tuple(round(c,1) for c in pos)} vel={tuple(round(c,1) for c in vel)}")
+                if spawnable:
+                    send_msg(conn, shot)
                 # MP: replicate the shot to the OTHER clients so they SEE the projectile.
                 # Translate the firer's local ids to its REMOTE ids (owner -> rplayer,
                 # shooter -> rship; both objects exist on the other clients). shot_nid is
                 # already globally unique (per-client 1000+slot*100 range), so reuse it as
                 # the shot's net_id everywhere. target=-1 (no lock translation; arena
                 # damage is server-authoritative and not simulated here anyway).
-                if MP_SHIPS:
-                    relay = repl_create_shot(shot_nid, SHOT_SPEC_IDX, owner_nid=cl.rplayer,
+                if MP_SHIPS and spawnable:
+                    relay = repl_create_shot(shot_nid, pool, owner_nid=cl.rplayer,
                                              shooter_nid=cl.rship, target_nid=-1,
                                              pos=pos, quat=quat, vel=vel, scalar=1.0)
                     _broadcast_others(cl, relay)
                     log(f"  [mp] relay shot nid={shot_nid} owner={cl.rplayer} "
                         f"shooter={cl.rship} to others")
+                if spawnable and DESTROY_SHOTS_TTL > 0:
+                    # s42: clean up the projectile on every client after its flight time
+                    # (spent torpedoes lingered forever; suspected cause of the arming-
+                    # sound spazz on follow-up shots).
+                    def _expire(nid, firer):
+                        msg = repl_destroy(nid)
+                        try:
+                            if firer.alive:
+                                send_msg(firer.conn, msg)
+                        except Exception:
+                            pass
+                        _broadcast_others(firer, msg)
+                        log(f"  [combat] shot nid={nid} expired -> destroyed on all")
+                    threading.Timer(ttl, _expire, args=(shot_nid, cl)).start()
                 shot_nid += 1
 
-                # ── Track A: adjudicate the SECONDARY (torpedo) hit server-side (s39) ──
+                # ── Track A: adjudicate the SECONDARY hit server-side (s39/s42) ──
                 if COMBAT_ENABLED:
                     if COMBAT_SELF_TEST:
                         apply_damage(cl, COMBAT_TEST_DMG, pos, attacker=cl)
                     else:
-                        v = _combat_hit_enemies(cl, [(pos, vel)], COMBAT_SECONDARY_DMG)
+                        v = _combat_hit_enemies(cl, [(pos, vel)], secdmg)
                         if v:
-                            log(f"  [combat] {cl.name} torpedo hit "
+                            log(f"  [combat] {cl.name} secondary hit "
                                 f"{', '.join(t.name for t in v)}")
                 continue
 
@@ -1615,11 +1760,29 @@ def handle(conn, addr):
             # hitscan model). nid = our own ship(5) / player(1) / unknown -> not a tracked enemy
             # -> fall through so Player messages ([2][1][..]) still route correctly.
             if COMBAT_ENABLED and len(data) >= 3 and data[0] == 0x02 and data[2] == 0x01:
+                # Cosmetic incoming-fire tracers for the OTHER clients — on every
+                # primary burst (hit or miss), before the victim check below.
+                if TRACER_PRIMARY:
+                    b = parse_primary_burst(data, data[1])
+                    if b:
+                        _spawn_tracers(cl, [bl[0] for bl in b])
                 with _clients_lock:
                     victim = next((c for c in _clients if c.rship == data[1] and c is not cl
                                    and c.alive and c.deployed), None)
                 if victim is not None:
-                    apply_damage(victim, COMBAT_PRIMARY_DMG, victim.last_pos or (0.0, 0.0, 0.0),
+                    # s42b: the burst's f32 dmg arrives as 1.0 (client leaves it for the
+                    # server) — real per-bullet damage = POOL_DMG[widx] (weapon spec by
+                    # the burst's own weaponSpecIdx), scaled for the high msg rate
+                    # (~20 hit-msgs/s sustained on-target, measured s42).
+                    burst = parse_primary_burst(data, data[1])
+                    bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
+                           * COMBAT_PRIMARY_SCALE if burst else 0.0
+                    if not (0.0 < bdmg <= 2000.0):     # misparse/unknown-pool fallback
+                        prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
+                               if PER_SHIP_WEAPONS else None
+                        bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
+                               if prim else COMBAT_PRIMARY_DMG
+                    apply_damage(victim, bdmg, victim.last_pos or (0.0, 0.0, 0.0),
                                  attacker=cl)
                     if COMBAT_DIAG and (time.monotonic() - cl.last_diag_t) > 1.0:
                         cl.last_diag_t = time.monotonic()
@@ -1752,9 +1915,13 @@ def handle(conn, addr):
             if cl in _clients:
                 _clients.remove(cl)
             _used_slots.discard(cl.slot)   # free the slot for reuse
-        # TODO: broadcast a destroy for cl.player_nid/cl.ship_nid so the others drop
-        # the disconnected player (destroy wire format not yet decoded; for now their
-        # ship just goes inert until those clients reconnect).
+        if DESTROY_ON_DISCONNECT:
+            # s42: drop the leaver's objects on the remaining clients (ship first,
+            # then player — the ship references its owner).
+            if cl.deployed:
+                _broadcast_others(cl, repl_destroy(cl.rship))
+            _broadcast_others(cl, repl_destroy(cl.rplayer))
+            log(f"  [mp] leaver cleanup: destroyed rship={cl.rship} rplayer={cl.rplayer} on others")
         log(f"[mp] client slot={cl.slot} disconnected (remaining={len(_clients)})")
         conn.close()
         log(f"[CONN] {addr} done")
