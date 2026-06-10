@@ -31,24 +31,32 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   JSONs); damage wire = Ship op3 (DamageInfo), death = Ship op1. Primary fire is
   nid-based (client reports target `[2][rship][01]`); secondary = ray-sphere test
   on the spawned torpedo path. Balance is rough (`COMBAT_*` flags).
-- 🟡 **Death + respawn.** Works for the dead player: op1 explosion → Player op3
-  (close hangar → spectator) → Player op0 after 4 s (ship-select reopens). BUT the
-  corpse lingers for the *other* player — RepObj destroy wire still unsolved
-  (shared blocker with projectile despawn + Track C disconnect cleanup).
+- ✅ **Death + respawn (s42, hardware-validated).** op1 explosion → Player op3
+  (close hangar) → destroy corpse on others + own ship (`[3][nid]`) → op0+op1 after
+  4 s reopens ship-select → re-deploy. Full kill/respawn/re-engage loop works.
+- ✅ **Replicator DESTROY wire decoded + validated (s42): `[3][net_id]`** (dispatcher
+  `FUN_00734400` case 3). Used for spent shots (TTL), corpses, and leaver cleanup
+  (disconnect removes rship+rplayer on others — Track C item done too).
 - 🟡 **Primary fire not replicated.** `[2][nid][01]` is client-predicted hitscan — no
-  projectile object — so the other player doesn't see incoming gun fire. ⚠ Tracer
-  attempt CRASHED clients: machine-gun pool 0 is a `Simulated` (client-only) shot type;
-  server-spawning it trips `shot.cpp:565 isServer` assert. Only `networked` specs
-  (rocket 20/21, torpedoes) are server-spawnable; rocket stand-in staged but untested
-  (`TRACER_PRIMARY=False`).
-- ⬜ **Secondary weapon types — all ships fire the same nuclear torpedo.** gs_stub spawns one
-  fixed shot (`SHOT_SPEC_IDX=5`) for every secondary. Ships have distinct secondaries per their
-  `weaponSpec` (dumbfire rockets, advanced torpedoes, lock-on missiles…). Map each ship's
-  hardpoint/weaponSpec → correct projectile spec + behavior (homing vs dumbfire).
-- ⬜ **Projectiles don't despawn on hit/detonate.** Spawned `NetPersistentShot`s are never
-  destroyed (no destroy message sent), so torpedoes persist after detonating. Likely also the
-  cause of the **torpedo arming sound spazzing out on a 2nd shot** (stale shots never cleaned
-  up). Needs the RepObj destroy/teardown wire — shared with Track C disconnect cleanup + death.
+  projectile object — so the other player doesn't see incoming gun fire. ⚠ Machine-gun
+  pool 0 is `Simulated` (server-spawning it asserts shot.cpp:565); rocket 20/21 stand-in
+  tracers enabled (`TRACER_PRIMARY=True`) but **did not render** in the s42 test —
+  `_spawn_tracers` has no diag log; first step is logging whether it even fires
+  (needs `cl.last_pos`; fire msgs may only arrive on hits).
+- ⬜ **Victim's own health BAR doesn't move** (damage numbers/FX do). The bar reads the
+  client's local mHealth, which nothing writes client-side (op3 is FX-only, verified by
+  watchpoint s39). Needs a binary patch (client-side decrement) or an undiscovered wire.
+- 🟡 **Primary damage tuning.** Real per-bullet dmg = `POOL_DMG[widx]` from the burst's
+  weaponSpecIdx × `COMBAT_PRIMARY_SCALE=0.5` (wire's own f32 dmg is always 1.0). TTK
+  mamba ≈ 2 s sustained — hot; tune the scale.
+- ✅ **Per-ship secondary weapons (s42).** Weapon spec jsons carry explicit `shot.poolID`;
+  `SHIP_WEAPONS` maps each ship → its real secondary (pool/speed/lifetime/damage). Mamba
+  fires rockets, bombers nukes, heavies tracking missiles. 🟡 remaining: no homing behavior
+  (lock-on missiles fly dumbfire), cobra beam secondary is `Simulated` → damage-only,
+  and hits are still adjudicated hitscan-at-fire-time rather than simulating the projectile.
+- 🟡 **Projectile despawn (s42).** Spent shots now destroyed via `[3][nid]` after the
+  weapon's `shotLifetime` — rockets clean. BUT the nuke torpedo lingers ~15 s after its
+  visual detonation (lifetime is 20 s): cap the TTL or destroy-on-detonate.
 - ⬜ **Win/score conditions.** MCO state carries `winner` + match-state enum; track score → end.
 
 # Track B — Accounts, progression & economy (meta-game, mostly UberNet side)
