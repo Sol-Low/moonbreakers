@@ -153,6 +153,18 @@ SENDRATE_OLD = bytes.fromhex("8988883d")             # 0.06667s (~15 Hz), stock 
 sendrate_new = struct.pack("<f", 1.0 / SEND_HZ)
 assert len(sendrate_new) == len(SENDRATE_OLD)
 
+# ---- Patch 5 (HEALTH BAR) — REVERTED, WIP. See docs/sessions/HEALTHBAR_2026-06-10.md.
+# Attempt: overwrite the op3 local-ship damage-INDICATOR call in FUN_00534ca0 with
+# `mHealth -= dmg` so the HUD dashboard-damage image (12 "hud_dashboard_damage_%0%.png"
+# levels) tracks server HP. PULLED because the offsets here are treacherous and the attempt
+# hit the WRONG field: FUN_00534ca0's `this` is the Damageable subobject (ship+0x18), so
+# `this+0x3c0` = ship+0x3d8 = AFTERBURNER FUEL (cmds_fuel.txt), not health. A prior winedbg
+# session found the damage-responsive health at ship+0x74 (cmds_healthwatch3.txt, =500). Also
+# FUN_00534ca0 is the shared damage-FX vtable slot (called for client-LOCAL collision damage
+# too, which the server never adjudicates), so any subtract there desyncs the bar from the
+# authoritative HP. Re-do needs a winedbg watchpoint to pin the exact field the dashboard
+# reads + its scale, then drive it server-authoritatively (network-op3 path only).
+
 PATCHES = [
     (f(SITE_VA),       bytes.fromhex("8b4dec83c11051"), detour,       "detour @0x4d456f -> cave"),
     (f(CAVE_VA),       b"\x00" * len(cave),             cave,         f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),

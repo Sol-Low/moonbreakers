@@ -247,6 +247,9 @@ def _load_ship_weapons(specs_dir=SPECS_DIR):
                     "dmg": float(shot.get("damage", 0.0)),
                     "speed": float(shot.get("desiredSpeed", 150.0)),
                     "life": float(wd.get("shotLifetime", 8.0)),
+                    "arming": float(shot.get("armingTime", 0.0)),  # s45b: seconds before the
+                    #   shot arms; an impact before this phases through (no detonation/damage)
+                    "explrad": float(shot.get("explosionRadius", 0.0)),
                     "count": int(w.get("weaponCount", 1)) * int(w.get("shots", 1)),
                 })
             table[sid] = {"primary": slots[0],
@@ -756,9 +759,12 @@ RESPAWN_DELAY      = 4.0    # seconds after death before op0 (let the killcam pl
 # One wire, three uses: despawn spent projectiles, remove corpses for the OTHER
 # player, drop a leaver's objects. Also makes respawn re-CREATEs clean (create on a
 # live nid mis-parses, see repl_destroy). Each use individually flagged for testing.
-DESTROY_SHOTS_TTL  = 8.0    # seconds until a spawned secondary projectile is destroyed
-                            # on ALL clients (0 = never). Torpedo flight is a few seconds;
-                            # 8s is past detonation but well before the next nid-ring reuse.
+DESTROY_SHOTS_TTL  = 8.0    # s45: FALLBACK lifetime (seconds) for a spawned secondary
+                            # projectile, in case the client never reports its detonation
+                            # (e.g. it flew into empty space). 0 = never. The PRIMARY despawn
+                            # path is the client's own [4][shotNid] collision report -> the
+                            # shot vanishes at the real impact (see _destroy_shot + the [4]
+                            # handler). Per-ship shots cap this at spec shotLifetime + 1s.
 DESTROY_CORPSE     = True   # on death, destroy the victim's REMOTE ship (rship) on the
                             # other clients so the corpse stops lingering/flying there.
 DESTROY_OWN_SHIP   = True   # also destroy the victim's OWN ship (nid 5) on their client
@@ -974,6 +980,39 @@ MP_FIRE_AIM   = True   # also relay the real aim point (off74 -> 0x16c) so trace
 
 _clients = []                      # list[ClientState] currently connected
 _clients_lock = threading.Lock()
+
+# ── s45 client-driven shot despawn ───────────────────────────────────────────────
+# A server-spawned NetPersistentShot (torpedo/rocket) doesn't simulate its own flight on
+# our stub, and the client never self-removes a replicated object — it waits for the
+# server's [3][nid] destroy. The real server knew when the shot collided because IT ran
+# the physics; we don't. BUT the firing client runs its OWN collision detection (that's
+# what plays the detonation FX) and, on detonation, sends a replicator type-4 message
+# [4][shotNid] (decoded s45 from live capture: arrives exactly one flight-time after the
+# spawn, references our shot nids 1000+, sent by each client that saw the hit). So we mirror
+# that: on [4][shotNid] destroy the shot on ALL clients — it despawns at the REAL client
+# collision (asteroid / carrier / ship / armed / unarmed, all handled by the client). A
+# long lifetime timer is kept only as a fallback for a shot that never reports (flew into
+# the void). _live_shots gates this to shot nids so a [4][shipNid] never deletes a ship.
+_live_shots = {}                   # shot net_id -> firer ClientState (live server-spawned shots)
+_shot_spawn_t = {}                 # shot net_id -> monotonic spawn time (diag: [4] arrival delta)
+_live_shots_lock = threading.Lock()
+
+def _destroy_shot(nid):
+    """Destroy a live server-spawned shot on every client (idempotent — only the first call
+    for a given nid does anything). Returns True if it was a live shot."""
+    with _live_shots_lock:
+        firer = _live_shots.pop(nid, None)
+        _shot_spawn_t.pop(nid, None)
+    if firer is None:
+        return False
+    msg = repl_destroy(nid)
+    try:
+        if firer.alive:
+            send_msg(firer.conn, msg)
+    except Exception:
+        pass
+    _broadcast_others(firer, msg)
+    return True
 _used_slots = set()                # slots currently in use; reused on disconnect so two
                                    # players always get slot0+slot1 -> gov+pirate (the slot
                                    # %2 team rule broke when a monotonic counter climbed
@@ -1187,7 +1226,8 @@ def apply_damage(victim, dmg, impact, attacker=None):
 def _combat_hit_enemies(shooter, rays, dmg):
     """Server-side hit adjudication: `rays` = list of (origin, direction). Apply `dmg` ONCE to
     each ENEMY ship (opposite team) hit by ANY ray. Returns the list of victims hit. Used by
-    both primary (per-bullet directions) and secondary (the projectile's path)."""
+    primary (per-bullet directions); the secondary torpedo uses _combat_nearest_hit so it can
+    tell an armed detonation from an unarmed phase-collision (see the secondary block)."""
     with _clients_lock:
         enemies = [c for c in _clients
                    if c is not shooter and c.alive and c.deployed
@@ -1201,6 +1241,28 @@ def _combat_hit_enemies(shooter, rays, dmg):
                 victims.append(tgt)
                 break
     return victims
+
+def _combat_nearest_hit(shooter, origin, direction):
+    """Nearest ENEMY ship the ray (origin, direction) collides with, as
+    (target, along_ray_distance), or (None, None). Arming-agnostic — the caller compares the
+    distance against the arming range to tell an armed detonation (damage + nuke FX) from an
+    unarmed phase-collision (despawn at the hit, no damage). Used to time the torpedo despawn."""
+    with _clients_lock:
+        enemies = [c for c in _clients
+                   if c is not shooter and c.alive and c.deployed
+                   and c.last_pos is not None and c.carrier_idx != shooter.carrier_idx]
+    dlen = math.sqrt(sum(c * c for c in direction)) or 1.0
+    d = tuple(c / dlen for c in direction)
+    best_tgt, best_t = None, None
+    for tgt in enemies:
+        dx = tuple(tgt.last_pos[i] - origin[i] for i in range(3))
+        t = sum(dx[i] * d[i] for i in range(3))          # along-ray distance to closest approach
+        if t < 0.0 or t > COMBAT_MAX_RANGE:
+            continue
+        closest = tuple(origin[i] + t * d[i] for i in range(3))
+        if math.dist(closest, tgt.last_pos) <= COMBAT_HIT_RADIUS and (best_t is None or t < best_t):
+            best_tgt, best_t = tgt, t
+    return best_tgt, best_t
 
 def _nlerp(q0, q1, a):
     """Normalized linear quaternion interp. nlerp (not slerp) is cheap, can't produce a
@@ -1563,6 +1625,28 @@ def handle(conn, addr):
             if not (is_heartbeat or is_shipstate):
                 log(f"  ← msg {len(data)}b: {data.hex()} {data!r}")
 
+            # s45: client SHOT-DETONATION report. The firing client runs its own collision
+            # detection (it plays the explosion FX) and, when the shot ends, sends replicator
+            # type-4 [4][shotNid]. We mirror it: destroy that shot on ALL clients so it
+            # despawns at the REAL client collision (asteroid/carrier/ship, armed or unarmed).
+            # Gated to live SHOT nids so a [4][shipNid] (ships also send type-4) never deletes
+            # a ship. repl_destroy is idempotent, so the duplicate report from the 2nd client
+            # is a harmless no-op.
+            if len(data) >= 2 and data[0] == 0x04:
+                try:
+                    snid, _ = _read_vle(data, 1)
+                except Exception:
+                    snid = None
+                if snid is not None and snid >= 1000:   # shot-nid range (ships are < 1000)
+                    with _live_shots_lock:
+                        age = _shot_spawn_t.get(snid)
+                    dt = f"{time.monotonic()-age:.2f}s after spawn" if age else "untracked"
+                    if _destroy_shot(snid):
+                        log(f"  [combat] [4] end-of-shot nid={snid} ({dt}) -> destroyed on all")
+                    else:
+                        log(f"  [combat] [4] nid={snid} ({dt}) but NOT live (fallback beat it)")
+                    continue
+
             # RAW CAPTURE (MP_DIAG): dump len + full hex + the off56 quat bytes of the
             # first few ship-state packets so we can see whether the orientation field is
             # actually changing on the wire (rot_deg=0 telemetry suggests a frozen quat).
@@ -1738,31 +1822,37 @@ def handle(conn, addr):
                     _broadcast_others(cl, relay)
                     log(f"  [mp] relay shot nid={shot_nid} owner={cl.rplayer} "
                         f"shooter={cl.rship} to others")
-                if spawnable and DESTROY_SHOTS_TTL > 0:
-                    # s42: clean up the projectile on every client after its flight time
-                    # (spent torpedoes lingered forever; suspected cause of the arming-
-                    # sound spazz on follow-up shots).
-                    def _expire(nid, firer):
-                        msg = repl_destroy(nid)
-                        try:
-                            if firer.alive:
-                                send_msg(firer.conn, msg)
-                        except Exception:
-                            pass
-                        _broadcast_others(firer, msg)
-                        log(f"  [combat] shot nid={nid} expired -> destroyed on all")
-                    threading.Timer(ttl, _expire, args=(shot_nid, cl)).start()
-                shot_nid += 1
 
-                # ── Track A: adjudicate the SECONDARY hit server-side (s39/s42) ──
-                if COMBAT_ENABLED:
+                # ── Track A: SECONDARY damage adjudication (s39/s42) ──
+                # Server-authoritative DAMAGE only (a fire-time hitscan ray vs enemy ships);
+                # the DESPAWN is driven separately by the client's own collision report (the
+                # [4][shotNid] handler), so we no longer guess impact timing here. Arming gate:
+                # a torpedo that reaches the target inside armingTime*speed hasn't armed -> it
+                # phases through, so no damage (matches the engine; s45b).
+                arm_range = (sec["arming"] * speed) if sec else 0.0
+                if COMBAT_ENABLED and spawnable:
                     if COMBAT_SELF_TEST:
                         apply_damage(cl, COMBAT_TEST_DMG, pos, attacker=cl)
                     else:
-                        v = _combat_hit_enemies(cl, [(pos, vel)], secdmg)
-                        if v:
-                            log(f"  [combat] {cl.name} secondary hit "
-                                f"{', '.join(t.name for t in v)}")
+                        tgt, hitdist = _combat_nearest_hit(cl, pos, vel)
+                        if tgt is not None and hitdist >= arm_range:
+                            apply_damage(tgt, secdmg, tgt.last_pos, attacker=cl)
+                            log(f"  [combat] {cl.name} secondary ARMED hit {tgt.name} "
+                                f"@ {hitdist:.0f}u")
+                        elif tgt is not None:
+                            log(f"  [combat] {cl.name} secondary UNARMED (no dmg) {tgt.name} "
+                                f"@ {hitdist:.0f}u (< {arm_range:.0f})")
+
+                if spawnable:
+                    # s45: track the live shot so the client's [4][shotNid] detonation report
+                    # can destroy it at the REAL collision. The lifetime timer is only a
+                    # fallback for a shot that never reports (flew into empty space).
+                    with _live_shots_lock:
+                        _live_shots[shot_nid] = cl
+                        _shot_spawn_t[shot_nid] = time.monotonic()
+                    if DESTROY_SHOTS_TTL > 0:
+                        threading.Timer(ttl, _destroy_shot, args=(shot_nid,)).start()
+                shot_nid += 1
                 continue
 
             # PRIMARY FIRE: hitscan burst [2][shipNid][01] (client-predicted gun). gs_stub
