@@ -19,7 +19,9 @@ Replicator wire format (server → client):
 """
 import socket, threading, struct, time, sys, os, json, glob, random, math, collections
 
-LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gs_stub.log")
+_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
+LOG = os.path.join(_DATA_DIR, "gs_stub.log")
 
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -127,6 +129,43 @@ def repl_create_carrier(net_id, team_idx=0, pos=(0.0, 0.0, 0.0),
         payload += struct.pack("<f", f)
     return vle(1) + vle(net_id) + vle(OBJ_CARRIER) + payload
 
+def repl_create_turret(net_id, type_idx=0, faction=0, pos=(0.0, 0.0, 0.0),
+                       orient=(0.0, 0.0, 0.0, 1.0)):
+    """Carrier defensive turret create (obj_type=6). Turret::Deserialize
+    (vtable[5] = FUN_0056a970) wire format, decoded 2026-06-15 via GhydraMCP:
+
+      [1B dirty][4B orient ×4][1B type][1B faction]   <- the CREATE block, read
+                                                         unconditionally while the
+                                                         RepObj is fresh (this+0xf0
+                                                         == -1, init'd by the base
+                                                         ctor FUN_00568fb0)
+      (dirty&0x01) [4B f32]      -> this+0xf8  (spec-derived scalar override)
+      (dirty&0x02) [4B px,py,pz] -> this+0x158 (WORLD position)
+      (dirty&0x04) [4B orient×4] -> this+0x10c (orientation override)
+      (dirty&0x08) [1B]          -> this+0x170
+      (dirty&0x10) [varint nid]  -> this+0x14c (current target RepObj)
+
+    The CREATE block calls the turret ctor FUN_0056a070(type, mTeam, pos=(0,0,0),
+    orient) — so the *position* is NOT in the create block; it MUST come via the
+    dirty&0x02 field (hence dirty=0x02 below). mTeam = world+0x10c[faction]
+    (FUN_00412320); the ctor then asserts
+      type < speclib->turrets[mTeam->faction->id].size()
+    so `faction` must index a populated team (0 = team0/gov, 1 = team1/pir, to
+    match the carriers) and `type` must be a loaded turret spec (heavy_/hangar_,
+    loaded by FUN_004ef740). type 0 is the safe first spec.
+
+    NOTE the field readers (verified): byte=FUN_00411390, f32=FUN_00411510,
+    varint=FUN_00411450 — type/faction are PLAIN bytes (not zigzag)."""
+    dirty = 0x02                          # position supplied (required to place it)
+    payload = bytes([dirty])
+    for f in orient:                      # 4×f32 — create-block orient (-> ctor)
+        payload += struct.pack("<f", f)
+    payload += bytes([type_idx & 0xFF])   # turret spec index (plain byte)
+    payload += bytes([faction & 0xFF])    # team index into world+0x10c (plain byte)
+    for f in pos:                         # dirty&0x02 world position
+        payload += struct.pack("<f", f)
+    return vle(1) + vle(net_id) + vle(OBJ_TURRET) + payload
+
 def repl_create_rock(net_id, spec_sel=1, pos=(0.0, 0.0, 0.0),
                      quat=(0.0, 0.0, 0.0, 1.0), scale=(1.0, 1.0, 1.0)):
     """Asteroid/rock create (obj_type=2). Rock::Deserialize (vtable[5]=0x48aaf0,
@@ -152,10 +191,15 @@ def repl_create_rock(net_id, spec_sel=1, pos=(0.0, 0.0, 0.0),
 # differ per ship and matter for feel: maxSpeed (0x424 throttle cap + launch fling),
 # afterBurnerTankSize (0x42c AB fuel), afterBurnerRechargeRate (0x43c refill). The
 # rest are safe constants (launch scalars + no-upgrade weapon mults = 1.0).
-#   cfg = [maxSpeed, 1.0, abTank, 1.0, 1.0, 1.0, abRecharge, 1.0, 1.0, 1.0]
+#   cfg = [maxSpeed, abMult, abTank, 1.0, 1.0, 1.0, abRecharge, 1.0, 1.0, 1.0]
+# Slot 2 (0x428) is the afterburner SPEED multiplier (AB top speed = maxSpeed*0x428)
+# AND the launch-fling scalar — see the field-map note in the create builder below.
 # DEFAULT_CFG = Mamba (fallback for unknown specs). SHIP_CFG keyed by json config.ID.
-DEFAULT_CFG = [108.0, 1.0, 30.0, 1.0, 1.0, 1.0, 1.3, 1.0, 1.0, 1.0]
-SPECS_DIR = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers/media/roids/specs/ships"
+DEFAULT_CFG = [108.0, 2.5, 30.0, 30.0, 1.3, 1.0, 1.3, 1.0, 1.0, 1.0]
+SPECS_DIR = os.environ.get(
+    "MB_SPECS_DIR",
+    "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers/media/roids/specs/ships",
+)
 
 def _load_ship_cfg(specs_dir=SPECS_DIR):
     """Scan *_government.json for config.ID + config.controlSpec, read each control
@@ -178,10 +222,17 @@ def _load_ship_cfg(specs_dir=SPECS_DIR):
             ctrl_path = os.path.join(specs_dir, os.path.basename(ctrl_ref))
             with open(ctrl_path) as f:
                 c = json.load(f)
+            ab_tank = float(c.get("afterBurnerTankSize", 30))
+            ab_rech = float(c.get("afterBurnerRechargeRate", 1.3))
             cfg = [
-                float(c.get("maxSpeed", 108)), 1.0,
-                float(c.get("afterBurnerTankSize", 30)), 1.0, 1.0, 1.0,
-                float(c.get("afterBurnerRechargeRate", 1.3)), 1.0, 1.0, 1.0,
+                float(c.get("maxSpeed", 108)),
+                float(c.get("afterBurnerMultiplier", 2.5)),
+                ab_tank,        # 0x42c authoritative AB fuel (HUD, FUN_00531590)
+                ab_tank,        # 0x430 PREDICTED-fuel tank — gates local AB in FUN_00531350
+                ab_rech,        # 0x434 predicted-fuel recharge
+                1.0,            # 0x438 gun mount mult
+                ab_rech,        # 0x43c authoritative AB recharge
+                1.0, 1.0, 1.0,  # 0x440/0x444/0x448 weapon mults
             ]
             table[ship_id] = cfg
         except Exception as e:
@@ -314,11 +365,19 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
     #         clamp FUN_00531240 does ship+0x184=clamp(target,minSpeed,smoothed(0x424)),
     #         so 0x424 is the top speed the throttle can command. Was 1.0 -> throttle
     #         pinned at ~minSpeed (the "~10%" cap); afterburner bypasses it -> full.
-    #   0x428 launch velocity scalar                     -> 1.0  (fling vel = 0x424*0x428;
-    #         with 0x424=108 keep this 1.0 so fling stays ~108, not 108*108=runaway)
+    #   0x428 afterburner speed multiplier AND launch-fling scalar (DUAL-USE) -> real
+    #         afterBurnerMultiplier (1.5-2.75, Mamba 2.5). In FLYING (FUN_00531350 state 1,
+    #         afterburner-on branch) AB target speed = maxSpeed(0x424)*0x428, so 1.0 = NO
+    #         boost (the "afterburner doesn't go faster" bug, s48 2026-06-15). Same field
+    #         scales the tube fling (state 3 = 0x424*0x428) + launch time (550/(0x424*0x428*K)),
+    #         so >1 also makes launches faster/flingier — that's wanted (stock launches were
+    #         slow at 1.0). NOT maxSpeed*maxSpeed: fling = 108*2.5 ~= 270 for a couple frames.
     #   0x42c afterBurnerTankSize -> current AB fuel 0x3d8 at bind -> 30  (was 0 = no AB)
-    #   0x430 launch-progress clamp max                  -> 1.0
-    #   0x434 launch-progress rate                       -> 1.0
+    #   0x430 PREDICTED-fuel tank/clamp max -> abTank. NOT launch-progress (old guess):
+    #         it's the local dead-reckon AB fuel cap in FUN_00531350 (param_2[0x45] =
+    #         clamp(fuel+dt*0x434, 0, 0x430)). Was 1.0 -> local AB drained in ~0.2s and
+    #         cut out (s48). Mirror to abTank so predicted fuel == authoritative (0x42c).
+    #   0x434 predicted-fuel recharge rate               -> abRecharge (mirror of 0x43c)
     #   0x438 gun mount multiplier (FUN_0056ffe0 +0x18)  -> 1.0
     #   0x43c afterBurnerRechargeRate                     -> 1.3  (AB fuel recharge: tick
     #         FUN_00531590 does fuel(0x3d8)+=dt*0x43c after cfg+0x94=5s delay. Was 0 = no
@@ -464,6 +523,25 @@ def repl_death(ship_nid):
     Reads no wire fields -> bare opcode."""
     return repl_submsg(ship_nid, bytes([0x01]))
 
+def repl_turret_damage(turret_nid, dmg, impact=(0.0, 0.0, 0.0),
+                       instigator_nid=-1, weapon_idx=-1, idx2=-1):
+    """Turret DAMAGE FX (server->client). Turret::clientProcessMessage (FUN_0056ac50)
+    op0 -> FUN_0042f330 parses a DamageInfo (SAME wire as ship op3 / repl_damage) and
+    applies hit FX; turret HP is server-owned (gs_stub). weapon_idx must be >=0 or the
+    client treats it as 'none' and skips the FX."""
+    p  = bytes([0x00])                          # Turret clientProcessMessage op0 = damage
+    p += vle(weapon_idx & 0xFFFFFFFF)
+    p += struct.pack("<3f", *impact)
+    p += zigzag(instigator_nid)
+    p += zigzag(idx2)
+    p += struct.pack("<f", float(dmg))
+    return repl_submsg(turret_nid, p)           # -> [2][turret_nid][00]...
+
+def repl_turret_death(turret_nid):
+    """Turret DEATH/explosion (server->client). Turret::clientProcessMessage op1 ->
+    FUN_0056b2d0 (explosion FX + teardown). No payload."""
+    return repl_submsg(turret_nid, bytes([0x01]))
+
 def repl_destroy(net_id):
     """Replicator DESTROY-OBJECT (server->client), msg type 3 = [3][net_id].
     Client dispatcher FUN_00734400 case 3 (client-only branch): reads ONE uvarint
@@ -531,19 +609,26 @@ def parse_shot_event(data, ship_nid=5):   # default 5 = NID_SHIP (defined below)
     quat = struct.unpack_from("<4f", data, off)
     return {"widx": widx, "target": tgt, "pos": pos, "quat": quat}
 
-def parse_primary_burst(data, ship_nid):
-    """Parse a PRIMARY hitscan-fire burst [2][shipNid][01][...] (client->server).
-    From Ship::serverProcessMessage subtype 1 = FUN_0042fbb0: reads a uvarint count, then
+def parse_primary_burst(data, ship_nid, op=0x01):
+    """Parse a PRIMARY hitscan-fire burst [2][nid][op][...] (client->server). op=0x01 for
+    ships (Ship::serverProcessMessage sub1), op=0x02 for turrets (Turret::serverProcessMessage
+    accepts only op2 -> the SAME FUN_0042fbb0 handler, identical payload).
+    From FUN_0042fbb0: reads a uvarint count, then
     `count` per-bullet DamageInfos (FUN_0042f330). Each DamageInfo:
       [uvarint weaponSpecIdx][3f DIRECTION (unit, world)][svle instigator][svle idx2][f32 dmg]
     The vec3 is the firing DIRECTION (a ~unit vector), NOT a hit position. s42: also
     returns each bullet's f32 DAMAGE — the client computes the real per-bullet number
     (weapon spec incl. its upgrades), so summing the burst gives the exact damage for
-    this message, no rate guessing. Returns [(dir_vec3, dmg_f32), ...] or None."""
-    if len(data) < 4 or data[:3] != bytes([0x02, ship_nid, 0x01]):
+    this message, no rate guessing. Returns [(dir_vec3, dmg_f32), ...] or None.
+    s47: the nid is a VARINT — turret nids (700+) are multi-byte, so decode it (don't
+    assume the single byte data[1])."""
+    if len(data) < 4 or data[0] != 0x02:
         return None
     try:
-        off = 3
+        nid, off = _read_vle(data, 1)
+        if nid != ship_nid or data[off] != op:
+            return None
+        off += 1
         count, off = _read_vle(data, off)
         if count > 64:                       # sanity guard against a misparse
             return None
@@ -744,10 +829,21 @@ COMBAT_HIT_RADIUS = 400.0  # enemy hit-sphere radius (world units) for the ray t
 COMBAT_DIAG       = True   # s41c: log primary-fire adjudication (received? parsed? nearest enemy
                            # ray distance?) to diagnose misses. Rate-limited ~1/s per shooter.
 COMBAT_MAX_RANGE  = 9000.0 # max shot reach for the ray hit test (covers the wider arena)
+TURRET_HIT_RADIUS = 350.0  # s47: hit-sphere radius for server-side turret ray adjudication.
+                           # Forgiving (carrier turrets are small + the burst dir vs visual aim
+                           # isn't pixel-exact); damage concentrates on the most-aimed-at turret.
 COMBAT_WEAPON_FX_IDX = -1  # weaponSpecIdx for op3 hit FX (-1 = none/safe; 0..21 = pool idx)
 COMBAT_ATTRIBUTION = False # send attacker Player net_id as op3 instigator (kill credit);
                            # -1 (none) first for max safety, enable once the wire is proven
 COMBAT_RESPAWN_HP = True   # reset HP to max after death (instant; full respawn flow TBD)
+HEALTHBAR_TEST = os.environ.get("MB_HB_TEST", "0") != "0"  # DIAGNOSTIC for the Patch 6 health
+                           # bar: on any hit, fire a burst of op3 damage at the VICTIM's OWN ship
+                           # without touching server HP or killing them (briefly invincible). The
+                           # client-side patch subtracts each op3's damage from ship+0x74, so the
+                           # burst drives +0x74 far down in one instant, beating any client regen.
+                           # If the dashboard damage bar craters -> +0x74 IS the bound field (real
+                           # combat just isn't moving it fast enough); if nothing -> +0x74 is wrong.
+HEALTHBAR_TEST_BURST = (40, 30.0)  # (count, dmg each): 40*30 = 1200 >> any maxHealth -> empty bar
 DEATH_CLOSE_HANGAR = True  # s41c: on death also send the dead player Player op3 (close-hangar) so
                            # they actually LOSE the ship -> lost-ship/killcam UI + respawn timer
                            # (FUN_00478160) instead of flying on after the op1 explosion VFX.
@@ -865,6 +961,102 @@ DUMMY_OFFSETS = [
     ( 0.0,  0.0, -1.0),
 ]
 
+# ── Carrier turrets (s47, 2026-06-15) ───────────────────────────────────────────
+# Replicate Turret RepObjs (obj_type 6) at each carrier so the carriers get their
+# defensive turrets. Wire format decoded from Turret::Deserialize (FUN_0056a970)
+# — see repl_create_turret(). Two known crash gates (both should be satisfied in
+# the working gs_stub flow, but this is the FIRST live test, hence the flag):
+#   1. world+0x10c[faction] must be a real team (carriers already populate teams).
+#   2. speclib->turrets[faction] must be non-empty & type < size (specs load when
+#      ships do; type 0 = first turret spec = safest).
+# Positions are CARRIER-RELATIVE offsets (turret bones not yet extracted from the
+# .papa — TODO via winedbg like CARRIER_TUBES s17). Start with a few obvious hull
+# points just to confirm they render; refine to real bone offsets once visible.
+SPAWN_TURRETS    = True
+NID_TURRET_BASE  = 700            # well clear of rocks(200..~400)/dummies(300)/tracers(600)
+TURRET_TYPE      = 0              # speclib->turrets[faction] index (0 = first / safest)
+# REAL turret bone offsets (carrier-LOCAL, same space as CARRIER_TUBES), extracted
+# 2026-06-16 via winedbg (wdbg/cmds_turrets.txt, bp 0x4e814e in FUN_004e7ca0, read
+# the vec3 from FUN_004269f0; decoded big-endian). 20 turret bones per carrier. Both
+# carriers share 16; gov & pirate differ only on the 4 hangar turrets' X. World pos =
+# carrier world pos + local (carriers spawned at identity orientation). Z is "up".
+CARRIER_TURRETS_GOV = [
+    (248.30, -339.42, -30.04), (-248.30, -339.42, -29.86),
+    (-0.12, -698.71, -155.84), (-0.12, -702.36, 154.28),
+    (-0.12, 635.89, 172.60),   (-0.12, 707.61, -119.86),
+    (360.46, -711.82, 168.95), (370.38, 784.36, 194.20),
+    (-365.70, -711.82, 167.42),(-368.32, 784.36, 194.23),
+    (360.74, -707.72, -167.61),(370.12, 786.98, -191.57),
+    (-368.13, 786.97, -191.67),(-365.71, -723.98, -167.75),
+    (-451.22, 401.06, 1.37),   (-438.62, -369.61, 0.93),
+    (432.84, -369.88, 0.59),   (453.40, 398.16, 0.90),
+    (-248.30, 293.01, -29.86), (248.30, 293.01, -30.04),
+]
+CARRIER_TURRETS_PIR = [
+    (-0.12, -698.71, -155.84), (-0.12, -702.36, 154.28),
+    (-0.12, 635.89, 172.60),   (-0.12, 707.61, -119.86),
+    (360.46, -711.82, 168.95), (370.38, 784.36, 194.20),
+    (-365.70, -711.82, 167.42),(-368.32, 784.36, 194.23),
+    (360.74, -707.72, -167.61),(370.12, 786.98, -191.57),
+    (-368.13, 786.97, -191.67),(-365.71, -723.98, -167.75),
+    (-451.22, 401.06, 1.37),   (-438.62, -369.61, 0.93),
+    (432.84, -369.88, 0.59),   (453.40, 398.16, 0.90),
+    (263.85, -339.42, -30.04), (-232.75, -339.42, -29.86),
+    (-232.75, 293.01, -29.86), (263.85, 293.01, -30.04),
+]
+# Per-turret mount QUATERNIONS (x,y,z,w), bone+0x2c, same winedbg capture/order as the
+# positions above (1:1). Without these the side/door & underside turrets clip (default
+# identity = upright). All unit-norm. Decoded big-endian 2026-06-16.
+CARRIER_TURRET_ORIENTS_GOV = [
+    (0.00046, -0.00046, -0.70778, 0.70643), (0.00053, -0.00043, 0.70716, 0.70706),
+    (0.0, 0.99539, -0.09586, 0.0),          (0.10603, 0.0, 0.0, 0.99436),
+    (0.0, 0.0, 1.0, 0.0),                   (1.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0),                   (0.0, 0.0, 1.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0),                   (0.0, 0.0, 1.0, 0.0),
+    (0.0, 1.0, 0.0, 0.0),                   (1.0, 0.0, 0.0, 0.0),
+    (1.0, 0.0, 0.0, 0.0),                   (0.0, 1.0, 0.0, 0.0),
+    (0.0, -0.70711, 0.0, 0.70711),          (0.0, -0.70711, 0.0, 0.70711),
+    (0.0, 0.70757, 0.0, 0.70664),           (0.0, 0.70757, 0.0, 0.70664),
+    (0.00053, -0.00043, 0.70716, 0.70706),  (0.00046, -0.00046, -0.70778, 0.70643),
+]
+CARRIER_TURRET_ORIENTS_PIR = [
+    (0.0, 0.99539, -0.09586, 0.0),          (0.10603, 0.0, 0.0, 0.99436),
+    (0.0, 0.0, 1.0, 0.0),                   (1.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0),                   (0.0, 0.0, 1.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0),                   (0.0, 0.0, 1.0, 0.0),
+    (0.0, 1.0, 0.0, 0.0),                   (1.0, 0.0, 0.0, 0.0),
+    (1.0, 0.0, 0.0, 0.0),                   (0.0, 1.0, 0.0, 0.0),
+    (0.0, -0.70711, 0.0, 0.70711),          (0.0, -0.70711, 0.0, 0.70711),
+    (0.0, 0.70757, 0.0, 0.70664),           (0.0, 0.70757, 0.0, 0.70664),
+    (0.00046, -0.00046, -0.70778, 0.70643), (0.00053, -0.00043, 0.70716, 0.70706),
+    (0.00053, -0.00043, 0.70716, 0.70706),  (0.00046, -0.00046, -0.70778, 0.70643),
+]
+# Combat: server-authoritative turret HP (gs_stub owns it, like SHIP_HP). Turrets are
+# Damageable; a client reports a hit as [2][turret_nid][02] (Turret::serverProcessMessage
+# op2 = FUN_0042fbb0 primary). gs_stub subtracts HP and broadcasts op0 (DamageInfo FX) +
+# op1 (death) to ALL clients (turret nids are shared/identical across clients).
+TURRET_HP = 40.0     # s47: near one-shot for now so a kill is UNMISTAKABLE on-screen (HP bars
+                     # don't render for turrets + logs aren't live-visible). Raise once the
+                     # destroy/explosion is confirmed working.
+TURRET_DESTROY_WIRE = True  # on death also send repl_destroy([3][nid]) so the turret model is
+                            # physically REMOVED (in case op1 is FX-only and leaves it standing).
+
+def _build_turret_registry():
+    """Deterministic turret table nid -> {pos(world), faction, orient}. Single source of
+    truth shared by the spawn loop and combat. Mirrors CARRIER_TURRETS_*/ORIENTS_*."""
+    reg = {}
+    nid = NID_TURRET_BASE
+    groups = [(GOV_CARRIER_POS, 0, CARRIER_TURRETS_GOV, CARRIER_TURRET_ORIENTS_GOV)]
+    if PIRATE_CARRIER:
+        groups.append((PIRATE_CARRIER_POS, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
+    for (cx, cy, cz), faction, offs, oris in groups:
+        for (ox, oy, oz), q in zip(offs, oris):
+            reg[nid] = {"pos": (cx + ox, cy + oy, cz + oz), "faction": faction, "orient": q}
+            nid += 1
+    return reg
+
+TURRETS = _build_turret_registry()
+
 # ── Multiplayer: shared client registry + relay (s22) ───────────────────────────
 # Each connection = one player in ONE shared match. The static world (MCO, skybox,
 # carriers, rocks, dummies) is deterministic and recreated identically per connection
@@ -980,6 +1172,10 @@ MP_FIRE_AIM   = True   # also relay the real aim point (off74 -> 0x16c) so trace
 
 _clients = []                      # list[ClientState] currently connected
 _clients_lock = threading.Lock()
+
+# Shared, server-authoritative turret HP (turret nids are identical across clients).
+_turret_hp = {nid: TURRET_HP for nid in TURRETS}
+_turret_lock = threading.Lock()
 
 # ── s45 client-driven shot despawn ───────────────────────────────────────────────
 # A server-spawned NetPersistentShot (torpedo/rocket) doesn't simulate its own flight on
@@ -1125,6 +1321,62 @@ def _broadcast_others(cl, msg):
         except Exception as e:
             log(f"  [mp] broadcast -> slot{c.slot} failed: {e}")
 
+def _broadcast_all(msg):
+    """Send a framed message to EVERY connected client (shared world objects: turrets)."""
+    with _clients_lock:
+        cs = [c for c in _clients if c.alive]
+    for c in cs:
+        try:
+            send_msg(c.conn, msg)
+        except Exception as e:
+            log(f"  [turret] broadcast -> slot{c.slot} failed: {e}")
+
+def _hit_turret(tnid, attacker, dmg):
+    """Apply `dmg` to turret `tnid` (server-authoritative shared HP). Broadcast op0
+    (DamageInfo FX) to all clients, and op1 (explosion) when destroyed."""
+    with _turret_lock:
+        hp = _turret_hp.get(tnid, 0.0)
+        if hp <= 0.0:                                    # already destroyed
+            return
+        hp -= dmg
+        _turret_hp[tnid] = hp
+        dead = hp <= 0.0
+    impact = TURRETS[tnid]["pos"]
+    inst = attacker.rplayer if COMBAT_ATTRIBUTION else -1
+    _broadcast_all(repl_turret_damage(tnid, dmg, impact, instigator_nid=inst,
+                                      weapon_idx=COMBAT_WEAPON_FX_IDX))
+    if dead:
+        _broadcast_all(repl_turret_death(tnid))          # op1 = explosion FX
+        if TURRET_DESTROY_WIRE:
+            _broadcast_all(repl_destroy(tnid))           # [3][nid] = remove the model
+    if COMBAT_DIAG:
+        log(f"  [turret] {attacker.name} hit turret {tnid} -{dmg:.0f} "
+            f"-> hp={max(hp,0.0):.0f}/{TURRET_HP:.0f}{' DESTROYED' if dead else ''}")
+
+def _combat_hit_turrets(shooter, total_dmg):
+    """Server-side turret hit adjudication. The client does NOT report turret hits, but its
+    ship-state stream carries off74 = ship+0x16c = the AIM POINT (where the guns converge /
+    the crosshair lands in the world). So just damage the turret NEAREST that aim point —
+    robust, no ray origin/direction guesswork (which was ~983u off, off74 vs hull vecC)."""
+    aim = shooter.last_pos                      # = off74 aim point (see parse_ship_state)
+    if aim is None or total_dmg <= 0.0:
+        return
+    best = None
+    best_d = None
+    for tnid, t in TURRETS.items():
+        with _turret_lock:
+            if _turret_hp.get(tnid, 0.0) <= 0.0:
+                continue
+        d = math.dist(aim, t["pos"])
+        if best_d is None or d < best_d:
+            best_d, best = d, tnid
+    if best is not None and best_d <= TURRET_HIT_RADIUS:
+        _hit_turret(best, shooter, total_dmg)
+    elif COMBAT_DIAG and best is not None and (time.monotonic() - shooter.last_diag_t) > 1.0:
+        shooter.last_diag_t = time.monotonic()
+        log(f"  [turret] {shooter.name} aim MISS (nearest turret {best} dist={best_d:.0f} "
+            f"> {TURRET_HIT_RADIUS:.0f}; aim={tuple(round(v) for v in aim)})")
+
 def _ray_sphere_hit(origin, direction, center, radius, max_range):
     """True if the ray from `origin` along `direction` passes within `radius` of `center`
     within `max_range`. Cheap projection test (NOT a full per-tick projectile sim) — good
@@ -1157,6 +1409,20 @@ def apply_damage(victim, dmg, impact, attacker=None):
     op1 (explosion/killcam) to all and reset HP (instant respawn). The op3 client handler is
     FX-only (ship.cpp:0x5f8), so HP lives here only. Decoded wires: s39/s39b."""
     if not victim.alive or not victim.deployed:
+        return
+    if HEALTHBAR_TEST:
+        # Diagnostic: blast the victim's OWN-ship +0x74 down hard via the real op3->patch path,
+        # no HP change / no death, so we can see whether the dashboard bar reads +0x74 at all.
+        n, d = HEALTHBAR_TEST_BURST
+        for _ in range(n):
+            try:
+                send_msg(victim.conn, repl_damage(victim.ship_nid, d, impact,
+                                                  weapon_idx=COMBAT_WEAPON_FX_IDX))
+            except Exception as e:
+                log(f"  [hbtest] op3 burst -> {victim.name} failed: {e}")
+                break
+        log(f"  [hbtest] {victim.name} hit -> sent {n}x op3 dmg={d:.0f} to own ship "
+            f"(no HP change; watch the dashboard bar). server hp stays {victim.hp:.0f}")
         return
     victim.hp -= dmg
     dead = victim.hp <= 0.0
@@ -1434,6 +1700,22 @@ def handle(conn, addr):
             log(f"  [repl] creating PIRATE Carrier net_id={NID_CARRIER2} "
                 f"team=1 pos={PIRATE_CARRIER_POS}: {pcar.hex()}")
             send_msg(conn, pcar)
+            time.sleep(0.3)
+
+        # Step 4b2: carrier turrets (obj_type=6). Spawn TURRET_OFFSETS turrets per
+        # carrier, positioned relative to that carrier's world pos. faction must
+        # match the carrier so speclib->turrets[faction] resolves: gov carrier
+        # (team_idx 0) -> faction 0, pirate carrier (team_idx 1) -> faction 1.
+        # net_ids run NID_TURRET_BASE.. deterministically (gov block, then pirate).
+        if SPAWN_TURRETS:
+            for tnid in sorted(TURRETS):
+                t = TURRETS[tnid]
+                tmsg = repl_create_turret(tnid, type_idx=TURRET_TYPE,
+                                          faction=t["faction"], pos=t["pos"],
+                                          orient=t["orient"])
+                send_msg(conn, tmsg)
+            log(f"  [repl] turrets: {len(TURRETS)} spawned "
+                f"(nid {min(TURRETS)}..{max(TURRETS)})")
             time.sleep(0.3)
 
         # Step 4c: build a rock-field-style environment (obj_type=2 Rock), mirroring
@@ -1866,26 +2148,48 @@ def handle(conn, addr):
             # damage directly (client detects the hit, server adjudicates the damage = standard
             # hitscan model). nid = our own ship(5) / player(1) / unknown -> not a tracked enemy
             # -> fall through so Player messages ([2][1][..]) still route correctly.
+            # s47: the client reports the hit on the TURRET's nid ([2][turret_nid][02],
+            # Turret::serverProcessMessage op2 = FUN_0042fbb0) — names the exact turret the
+            # player is shooting. The nid is a VARINT (turret nids 700+ are multi-byte, e.g.
+            # 731 = 0xdb 0x05), so decode it; data[1] alone is just the first varint byte.
+            _tnid = _tturop = None
+            if COMBAT_ENABLED and SPAWN_TURRETS and len(data) >= 4 and data[0] == 0x02:
+                try:
+                    _tnid, _toff = _read_vle(data, 1)
+                    _tturop = data[_toff]
+                except Exception:
+                    _tnid = None
+            if _tnid in TURRETS and _tturop == 0x02:
+                tnid = _tnid
+                burst = parse_primary_burst(data, tnid, op=0x02)
+                bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
+                       * COMBAT_PRIMARY_SCALE if burst else 0.0
+                if not (0.0 < bdmg <= 2000.0):
+                    prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
+                           if PER_SHIP_WEAPONS else None
+                    bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
+                           if prim else COMBAT_PRIMARY_DMG
+                _hit_turret(tnid, cl, bdmg)
+                continue
+
             if COMBAT_ENABLED and len(data) >= 3 and data[0] == 0x02 and data[2] == 0x01:
+                # s42b: the burst's f32 dmg arrives as 1.0 (client leaves it for the server) —
+                # real per-bullet damage = POOL_DMG[widx] (weapon spec by the burst's own
+                # weaponSpecIdx), scaled for the high msg rate (~20 hit-msgs/s on-target).
+                burst = parse_primary_burst(data, data[1])
+                bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
+                       * COMBAT_PRIMARY_SCALE if burst else 0.0
+                if not (0.0 < bdmg <= 2000.0):         # misparse/unknown-pool fallback
+                    prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
+                           if PER_SHIP_WEAPONS else None
+                    bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
+                           if prim else COMBAT_PRIMARY_DMG
                 with _clients_lock:
                     victim = next((c for c in _clients if c.rship == data[1] and c is not cl
                                    and c.alive and c.deployed), None)
                 if victim is not None:
-                    # (s44: the gun fire the victim SEES is now driven by the firing-state
-                    # relay in the transform emitter — MP_FIRE_RELAY — not a synthesized shot.
-                    # This block is purely the server-side damage adjudication.)
-                    # s42b: the burst's f32 dmg arrives as 1.0 (client leaves it for the
-                    # server) — real per-bullet damage = POOL_DMG[widx] (weapon spec by
-                    # the burst's own weaponSpecIdx), scaled for the high msg rate
-                    # (~20 hit-msgs/s sustained on-target, measured s42).
-                    burst = parse_primary_burst(data, data[1])
-                    bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
-                           * COMBAT_PRIMARY_SCALE if burst else 0.0
-                    if not (0.0 < bdmg <= 2000.0):     # misparse/unknown-pool fallback
-                        prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
-                               if PER_SHIP_WEAPONS else None
-                        bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
-                               if prim else COMBAT_PRIMARY_DMG
+                    # (s44: the gun fire the victim SEES is driven by the firing-state relay
+                    # in the transform emitter — MP_FIRE_RELAY; this is purely damage adjud.)
                     apply_damage(victim, bdmg, victim.last_pos or (0.0, 0.0, 0.0),
                                  attacker=cl)
                     if COMBAT_DIAG and (time.monotonic() - cl.last_diag_t) > 1.0:
@@ -1893,12 +2197,6 @@ def handle(conn, addr):
                         log(f"  [combat] {cl.name} primary hit {victim.name} "
                             f"(nid {data[1]}, hp {victim.hp:.0f}/{victim.max_hp:.0f})")
                     continue
-                elif COMBAT_DIAG and (time.monotonic() - cl.last_diag_t) > 1.0:
-                    cl.last_diag_t = time.monotonic()
-                    with _clients_lock:
-                        rs = sorted(c.rship for c in _clients if c is not cl)
-                    log(f"  [diag] {cl.name} primary nid {data[1]} -> no tracked enemy "
-                        f"(enemy rships={rs})")
 
             # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
             if data[:3] == bytes([0x02, cl.player_nid, 0x04]) and not match_started:
@@ -2036,9 +2334,9 @@ def main():
 
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("0.0.0.0", 9090))
+    s.bind(("0.0.0.0", GAMESERVER_PORT))
     s.listen(5)
-    log("[*] Game server stub listening on :9090")
+    log(f"[*] Game server stub listening on :{GAMESERVER_PORT}")
 
     if MP_INTERP_UPSAMPLE:
         threading.Thread(target=_interp_emitter, daemon=True).start()

@@ -1,0 +1,428 @@
+# cmds_dashtest.txt — CONFIRM the cockpit dashboard damage bar reads ship+0x74.
+# Diagnostic for the Patch 6 health bar (wdbg/patch_url_permanent.py). Advances to the
+# free-flight ship (same preamble as cmds_healthwatch3), then PINS health (ship+0x74)
+# to 100.0 every tick for ~90 frames, overpowering client regen. If the dashboard
+# damage bar visibly drops to ~1/5 and stays there while pinned, the bar reads +0x74
+# and Patch 6 (op3 -=dmg into +0x74) will drive it. If it stays full, the bar reads a
+# different field/fraction -> do NOT rely on Patch 6; re-pin the real field first.
+# 100.0=0x42c80000  500.0=0x43fa0000   DEPLOY a ship before running.
+break *0x00531590
+echo ### tick bp set. DEPLOY now; advancing ~220 frames to free-flight... ###
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+echo == FREE-FLIGHT TICK == ship ptr ($ecx):
+print $ecx
+echo health region +0x70..+0x80 (expect 43fa0000=500 near +0x74):
+x/4x $ecx+0x70
+echo ### PINNING ship+0x74 = 100.0 for ~90 frames. WATCH THE DASHBOARD DAMAGE BAR. ###
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+set *(int*)($ecx+0x74) = 0x42c80000
+c
+echo == done pinning; releasing (regen/server will restore). ==
+x/4x $ecx+0x70
+echo ### If the bar dropped to ~1/5 while pinned, +0x74 IS the dashboard field. ###
+quit

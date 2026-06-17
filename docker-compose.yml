@@ -1,0 +1,37 @@
+# Bridge + port mapping (Docker Desktop, cloud VMs, Linux without host overlay).
+# On Linux, prefer the host-network overlay to avoid port-forward glitches:
+#   docker compose -f docker-compose.yml -f docker-compose.linux.yml up -d --build
+# After `up`, verify the host sees the stubs: curl -s http://127.0.0.1:8080/ping
+services:
+  moonbreakers:
+    build: .
+    image: moonbreakers-server:latest
+    container_name: moonbreakers-server
+    restart: unless-stopped
+    ports:
+      - "${UBERNET_PORT:-8080}:${UBERNET_PORT:-8080}"
+      - "${GAMESERVER_PORT:-9090}:${GAMESERVER_PORT:-9090}"
+      - "${WEBSOCKET_PORT:-9091}:${WEBSOCKET_PORT:-9091}"
+    environment:
+      MB_SERVER_IP: ${MB_SERVER_IP:-127.0.0.1}
+      MB_SPECS_DIR: /data/media/roids/specs/ships
+      MB_DATA_DIR: /data/state
+      UBERNET_PORT: ${UBERNET_PORT:-8080}
+      GAMESERVER_PORT: ${GAMESERVER_PORT:-9090}
+      WEBSOCKET_PORT: ${WEBSOCKET_PORT:-9091}
+    volumes:
+      - ${MB_MEDIA_DIR:?Set MB_MEDIA_DIR in .env to your game media/ directory}:/data/media:ro
+      - moonbreakers-state:/data/state
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('UBERNET_PORT','8080')+'/ping', timeout=3)\"",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  moonbreakers-state:

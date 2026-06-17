@@ -1,0 +1,12 @@
+.git
+.env
+*.log
+__pycache__
+*.pyc
+moonbreakers.conf
+ubernet_profile.json
+legacy/
+wdbg/
+docs/
+mb_*.exe
+*.orig

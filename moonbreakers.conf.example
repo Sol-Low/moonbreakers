@@ -31,9 +31,9 @@ MB_SERVER_IP=""
 # Full URL override (wins over MB_SERVER_IP) if your backend isn't at http://IP:8080/.
 # MB_SERVER_URL="http://10.0.0.5:8080/"
 
-# ── Backend stubs (run_server.sh) ───────────────────────────────────────────
-# Ports the stub servers listen on (currently fixed in the stub sources; listed
-# here so the launchers can report status and warn if they're not up).
+# ── Backend stubs (run_server.sh or docker compose) ───────────────────────────
+# Ports the stub servers listen on. Also used by docker-compose.yml / .env when
+# deploying with Docker (see .env.example).
 UBERNET_PORT="8080"     # UberNet HTTP: auth, matchmake, profile/persistence
 GAMESERVER_PORT="9090"  # game server TCP: in-match protocol
 WEBSOCKET_PORT="9091"   # UberNet WebSocket channel

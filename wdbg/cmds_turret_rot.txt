@@ -1,0 +1,185 @@
+# Turret POS+QUAT extractor (read-only). FUN_004e7ca0 turret bone node layout (found
+# 2026-06-16): bone+0x20 = local pos vec3 (pushed to spec+0x84), bone+0x2c = rotation
+# QUATERNION 4f (pushed to spec+0x98 via FUN_004f84f0). bp at 0x4e813b where EAX=bone+0x20
+# (after ADD EAX,0x20); dump 7 dwords = pos(3) + quat(4). First 3 must match the earlier
+# position capture (self-check alignment). spec ptr: gov 0x04115a70 / pir 0x04115bb0.
+# winedbg dwords MSB-first -> decode big-endian '>f'.
+break *0x004e813b
+cont
+echo ===== T 1 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 2 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 3 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 4 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 5 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 6 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 7 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 8 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 9 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 10 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 11 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 12 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 13 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 14 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 15 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 16 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 17 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 18 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 19 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 20 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 21 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 22 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 23 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 24 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 25 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 26 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 27 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 28 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 29 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 30 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 31 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 32 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 33 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 34 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 35 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 36 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 37 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 38 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 39 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 40 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 41 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 42 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 43 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+cont
+echo ===== T 44 (EAX=bone+0x20: pos3+quat4, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/7x $eax
+delete 1
+cont

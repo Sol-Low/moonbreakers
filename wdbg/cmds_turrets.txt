@@ -1,0 +1,189 @@
+# Turret-bone extractor v2 (read-only). FIXED breakpoint: v1 broke at 0x4e81a5 which
+# is the Flag_Platform branch of FUN_004e7ca0 (only 1 hit/carrier). The real turret
+# path is the name~"turret" branch: pos computed by FUN_004269f0 (CALL @0x4e8149) and
+# appended to the carrier turret list spec+0x84 via FUN_004f47f0. Break right after
+# FUN_004269f0 returns:
+#   0x004e814e : PUSH EAX   <- EAX = ptr to turret LOCAL vec3 (same space as CARRIER_TUBES)
+#   [EBP-0x14] = carrier spec ptr (groups gov vs pirate; gov & pirate are mirror models)
+# Carrier specs load at BOOT, no connection needed. ALL ~20 turret bones/carrier hit
+# this (turret01..16, turret_50_*_front|back, turret_*_hangar[_rear]). winedbg x/Nx
+# prints dwords MSB-first -> decode floats big-endian ('>f'). 44 hits = gov+pirate+margin.
+break *0x004e814e
+cont
+echo ===== TURRET 1 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 2 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 3 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 4 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 5 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 6 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 7 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 8 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 9 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 10 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 11 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 12 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 13 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 14 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 15 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 16 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 17 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 18 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 19 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 20 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 21 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 22 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 23 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 24 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 25 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 26 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 27 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 28 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 29 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 30 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 31 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 32 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 33 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 34 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 35 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 36 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 37 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 38 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 39 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 40 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 41 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 42 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 43 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+cont
+echo ===== TURRET 44 (EAX=vec3, spec@ebp-0x14) =====
+x/1x $ebp-0x14
+x/4x $eax
+delete 1
+cont

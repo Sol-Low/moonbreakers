@@ -129,9 +129,28 @@ Make a session survive normal play.
   IP into `mb_lan.exe` + `mb_lan.bat` (URL is a hardcoded literal, not argv). Stubs bind
   `0.0.0.0`; all client DLLs incl. debug CRT ship in the depot. **Must open ufw ports
   8080 (login) AND 9090/9091 (match) for the LAN subnet.** See README "LAN play".
-- ⬜ **Carrier turrets missing.** Carriers should have defensive turrets. The carrier spec has
-  `turret` bones (and Beacon/hangar bones), s17. Spawn turret objects on each carrier (and later
-  wire them into combat). *(Issue: "missing turrets on the carriers".)*
+- 🔬 **Carrier turrets missing.** Carriers should have defensive turrets. The carrier spec has
+  `turret` bones (and Beacon/hangar bones), s17. *(Issue: "missing turrets on the carriers".)*
+  - s47 (2026-06-15, GhydraMCP): **Turret replication wire fully decoded.** obj_type **6**,
+    factory case 6 = `FUN_00568fb0` (base RepObj ctor), `roids::Turret::vftable` @0x925f6c,
+    Deserialize = vtable[5] = `FUN_0056a970`, which calls turret ctor `FUN_0056a070`. Wire:
+    `[dirty][orient 4×f32][type 1B][faction 1B]` (create block) then dirty-gated
+    `&1 f32→+0xf8 · &2 pos 3×f32→+0x158 · &4 orient 4×f32→+0x10c · &8 1B→+0x170 ·
+    &0x10 varint target→+0x14c`. **Position is NOT in the create block** (ctor gets (0,0,0));
+    must arrive via dirty&0x02. Implemented as `repl_create_turret()` + `SPAWN_TURRETS`
+    (gs_stub, 3 turrets/carrier at carrier-relative offsets). **Needs live test** (first
+    spawn of obj_type 6: crash gates = `world+0x10c[faction]` populated &
+    `speclib->turrets[faction]` non-empty / `type < size`).
+  - s47b (2026-06-16): **turrets RENDER** (dirty&0x02 +0x158 applied on create; first test
+    floated 2/carrier above the hulls). **Real bone offsets EXTRACTED** via winedbg
+    (`wdbg/cmds_turrets.txt`, bp 0x4e814e in `FUN_004e7ca0`: name~"turret" → pos from
+    `FUN_004269f0` → turret list `spec+0x84`). 20 mounts/carrier, carrier-local (X ±453,
+    Y ±787, Z ±192); gov/pir share 16, differ on 4 hangar turrets' X. Baked into gs_stub
+    as `CARRIER_TURRETS_GOV/_PIR` (net-ids 700..739). Awaiting visual confirm on the hull.
+  - Open: per-bone turret TYPE (all spawn TURRET_TYPE=0 now; real types via `FUN_004613c0`
+    in spawner `FUN_00460290`); per-bone barrel ORIENTATION (names encode dn/up/front/back);
+    wire turrets into combat (server-side damage apply `FUN_0056ade0` + op0/op1 death + a
+    serverProcessMessage for firing already exist).
 - ⬜ **Target dummies** for solo combat testing (paused — needs mouse, not RDP).
 - ⬜ **Maps / game modes.** Currently fixed. Real maps are procedural server recipes
   (`FUN_0045ccf0`: broken-moon / rock-field / broadsides); reproduce in the stub.

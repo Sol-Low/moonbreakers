@@ -160,7 +160,18 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 | `FUN_004ef740` / `FUN_004c4a20` | ship-spec master preloader / content gate |
 | `0x91cd7c` (.rdata) | client state-send period (MB_SEND_HZ patch target) |
 | `FUN_0042f330` | DamageInfo wire parse |
-| `FUN_00494ad0` | replication object factory (case1=Player) |
+| `FUN_00494ad0` | replication object factory (switch on objtype: 0 MCO·1 Player·2 Rock·3 Carrier·4 Ship·5 Shot·6 Turret·7 Flag·8 Skybox) |
+| `0x925f6c` | `roids::Turret::vftable`; Deserialize = slot5 `FUN_0056a970`, ctor `FUN_0056a070`, server damage apply `FUN_0056ade0` |
+| wire readers | `FUN_00411390` byte · `FUN_00411510` f32(LE) · `FUN_00411450` unsigned LEB128 varint |
+
+### Turret create wire (obj_type 6, parse `FUN_0056a970`) — s47
+`[1B dirty][f32×4 orient][1B type][1B faction]` (create block; read while fresh,
+i.e. `turret+0xf0 == -1`) then dirty-gated: `&1` f32→+0xf8 · `&2` pos f32×3→+0x158
+· `&4` orient f32×4→+0x10c · `&8` 1B→+0x170 · `&0x10` varint targetNid→+0x14c.
+**Position is not in the create block** (ctor receives (0,0,0)) — it must come via
+`dirty&0x02`. `type` indexes `speclib->turrets[faction]`; `faction` indexes the
+team array `world+0x10c` (distinct from the carrier's `world+0xf8`). Implemented
+as `repl_create_turret()` in gs_stub.
 
 ## 7. Debugging workflow
 

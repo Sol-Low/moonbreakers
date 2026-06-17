@@ -109,7 +109,10 @@ if [[ ! -f "$GAMEDIR/$GAME_EXE" ]]; then
 fi
 
 # ── clean any stuck wine state from a previous crashed run ──────────────────────
-pkill -f "$GAME_EXE" 2>/dev/null
+# Match the GAME process by "exe + mode" (its full cmdline ends "...<exe> <mode>"),
+# NOT just "$GAME_EXE": for a 2nd client `./run_game.sh --exe mb_clientb.exe`, the bare
+# exe name is also in THIS launcher's own argv, so `pkill -f "$GAME_EXE"` SIGTERMs itself.
+pkill -f "$GAME_EXE $GAME_MODE" 2>/dev/null
 sleep 1
 
 export PROTON_VERSION DISPLAY="${DISPLAY:-:0}" WINEDEBUG="-all"

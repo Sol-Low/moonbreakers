@@ -18,10 +18,14 @@ import json, time, hashlib, base64, threading, socket as _socket, sys, os, struc
 # server (SSH -L or socat). For DIRECT LAN connect (remote client dials this box),
 # set MB_SERVER_IP=<this machine's LAN IP> so clients don't dial themselves.
 SERVER_HOST = os.environ.get("MB_SERVER_IP", "127.0.0.1")
+UBERNET_PORT = int(os.environ.get("UBERNET_PORT", "8080"))
+WEBSOCKET_PORT = int(os.environ.get("WEBSOCKET_PORT", "9091"))
+GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
+_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 
-LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ubernet_stub.log")
+LOG_FILE = os.path.join(_DATA_DIR, "ubernet_stub.log")
 _log_lock = threading.Lock()
 _req_counter = 0
 
@@ -80,9 +84,9 @@ _OPCODES = {0:"continuation", 1:"text", 2:"binary", 8:"close", 9:"ping", 10:"pon
 def _ws_server():
     s = _socket.socket()
     s.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
-    s.bind(("0.0.0.0", 9091))
+    s.bind(("0.0.0.0", WEBSOCKET_PORT))
     s.listen(5)
-    _log(f"[WS] Listening on :9091")
+    _log(f"[WS] Listening on :{WEBSOCKET_PORT}")
     while True:
         conn, addr = s.accept()
         _log(f"[WS] Connection from {addr}")
@@ -212,7 +216,7 @@ def _grant_currency(uber_id: str, code: str, delta: int) -> int:
 # It WRITES them via POST /GC/Profile/Update and READS them via GET /GC/Profile. We
 # persist to a JSON file so progress survives restarts (keyed by UberId for future
 # multi-account support; currently a single account "1" = Player1).
-PROFILE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ubernet_profile.json")
+PROFILE_FILE = os.path.join(_DATA_DIR, "ubernet_profile.json")
 _profile_lock = threading.Lock()
 
 # Fresh-profile defaults: mark every known first-time/help prompt as already seen so a
@@ -396,7 +400,7 @@ class UberNetStub(BaseHTTPRequestHandler):
                 "result": "Success",
                 "Regions": [{
                     "Name": "local", "Available": True,
-                    "PingUrl": f"http://{SERVER_HOST}:8080/ping",
+                    "PingUrl": f"http://{SERVER_HOST}:{UBERNET_PORT}/ping",
                     "GameCount": 1, "GamePlayersCount": 1,
                 }],
             }, seq)
@@ -406,8 +410,8 @@ class UberNetStub(BaseHTTPRequestHandler):
             self.send_json(200, {
                 "Ticket":         "gameticket123",
                 "ServerHostname": SERVER_HOST,
-                "ServerPort":     9090,
-                "WebSocketPort":  9091,
+                "ServerPort":     GAMESERVER_PORT,
+                "WebSocketPort":  WEBSOCKET_PORT,
             }, seq)
             return
 
@@ -482,7 +486,7 @@ class UberNetStub(BaseHTTPRequestHandler):
                 "result": "Success",
                 "Regions": [{
                     "Name": "local", "Available": True,
-                    "PingUrl": f"http://{SERVER_HOST}:8080/ping",
+                    "PingUrl": f"http://{SERVER_HOST}:{UBERNET_PORT}/ping",
                     "GameCount": 1, "GamePlayersCount": 1,
                 }],
             }, seq)
@@ -572,10 +576,10 @@ if __name__ == "__main__":
     # Truncate log file on fresh start
     with open(LOG_FILE, "w") as f:
         f.write(f"# ubernet_stub v6 started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-    _log(f"UberNet stub v6  —  HTTP :8080  WS :9091")
+    _log(f"UberNet stub v6  —  HTTP :{UBERNET_PORT}  WS :{WEBSOCKET_PORT}")
     _log(f"Logging to: {LOG_FILE}")
-    _log(f"Launch game: mb.exe http://localhost:8080\n")
-    s = ThreadingHTTPServer(("0.0.0.0", 8080), UberNetStub)
+    _log(f"Launch game: mb.exe http://localhost:{UBERNET_PORT}\n")
+    s = ThreadingHTTPServer(("0.0.0.0", UBERNET_PORT), UberNetStub)
     try:
         s.serve_forever()
     except KeyboardInterrupt:

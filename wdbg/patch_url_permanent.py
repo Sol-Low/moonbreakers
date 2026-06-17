@@ -18,6 +18,9 @@ Patch 4 (SEND RATE): raise the local-ship state-send frequency (_DAT_0091cd7c, t
                 is the root latency/smoothness lever for remote-ship sync: a denser
                 source stream lets the gs_stub upsampler interpolate over smaller gaps
                 so INTERP_DELAY can drop. Pair a higher rate with a lower INTERP_DELAY.
+Patch 6 (HEALTH): drive the cockpit dashboard damage bar (+ enemy HealthBar) from server HP
+                by detouring the network-only op3 path to do ship->health(+0x74) -= dmg.
+                Toggle with MB_HEALTH=0. See docs/sessions/HEALTHBAR_2026-06-10.md §s47.
 
 --- Patch 1 (URL) details ---
 
@@ -153,17 +156,63 @@ SENDRATE_OLD = bytes.fromhex("8988883d")             # 0.06667s (~15 Hz), stock 
 sendrate_new = struct.pack("<f", 1.0 / SEND_HZ)
 assert len(sendrate_new) == len(SENDRATE_OLD)
 
-# ---- Patch 5 (HEALTH BAR) — REVERTED, WIP. See docs/sessions/HEALTHBAR_2026-06-10.md.
-# Attempt: overwrite the op3 local-ship damage-INDICATOR call in FUN_00534ca0 with
-# `mHealth -= dmg` so the HUD dashboard-damage image (12 "hud_dashboard_damage_%0%.png"
-# levels) tracks server HP. PULLED because the offsets here are treacherous and the attempt
-# hit the WRONG field: FUN_00534ca0's `this` is the Damageable subobject (ship+0x18), so
-# `this+0x3c0` = ship+0x3d8 = AFTERBURNER FUEL (cmds_fuel.txt), not health. A prior winedbg
-# session found the damage-responsive health at ship+0x74 (cmds_healthwatch3.txt, =500). Also
-# FUN_00534ca0 is the shared damage-FX vtable slot (called for client-LOCAL collision damage
-# too, which the server never adjudicates), so any subtract there desyncs the bar from the
-# authoritative HP. Re-do needs a winedbg watchpoint to pin the exact field the dashboard
-# reads + its scale, then drive it server-authoritatively (network-op3 path only).
+# ---- Patch 7 (LAUNCH THROW) — shorten the hangar-launch fling distance/time ----
+# The per-ship tick FUN_00531590 sets the launch-end time at 0x5316b6:
+#   ship+0xfc = 550.0 / (setSpeed(0x424) * mult(0x428) * 0.5) + gametime
+# During the LAUNCHING state the ship moves at tube velocity = setSpeed*0x428 (FUN_00531350
+# state 3), so launch DURATION = 1100/(setSpeed*0x428) and DISTANCE = velocity*duration =
+# 1100 units — i.e. 2x this 550.0 constant, INDEPENDENT of speed or multiplier. Raising the
+# afterburner multiplier (0x428 1.0->2.5, the afterburner fix) made the launch cover that same
+# 1100 units in 1/2.5 the time -> a hard, far fling ("thrown WAY too far"). Scaling 550 down
+# shortens both the throw distance and the launch time proportionally.
+# The 0x0091e164 float has a SINGLE code xref (the FLD at 0x5316b6) -> safe to retune in place.
+# Default scale 0.5 (throw 1100->550 units); set MB_LAUNCH_SCALE to taste (lower = shorter).
+# VA<->file (.rdata): file = VA - 0x401400 (fr()).
+LAUNCH_VA    = 0x91e164
+LAUNCH_OLD   = struct.pack("<f", 550.0)
+LAUNCH_SCALE = float(os.environ.get("MB_LAUNCH_SCALE", "0.5"))
+launch_new   = struct.pack("<f", 550.0 * LAUNCH_SCALE)
+assert len(launch_new) == len(LAUNCH_OLD)
+
+# ---- Patch 6 (HEALTH BAR) — drive the dashboard damage bar from server HP ----
+# The 12-image dashboard damage bar ("hud_dashboard_damage_%0%.png", loaded in the cockpit
+# init FUN_004ec060) is a DATA-BOUND element whose %0% index comes from the ship's health
+# field. ship+0x74 is the damage-responsive health (=maxHealth at spawn, observed 500 changing
+# under fire; cmds_healthwatch3.txt). On a pure client nothing writes it after spawn — the op3
+# damage handler FUN_00534ca0 is FX-ONLY (hit sparks + floating damage numbers, ship.cpp:0x5f8)
+# — so the bar is frozen full. We detour the NETWORK-ONLY op3 path in Ship::clientProcessMessage
+# (FUN_00533ab0, message type 3): right after FUN_0042f330 parses the DamageInfo into [EBP-0x3c]
+# (damage f32 at +0) and with `this` (Ship) at [EBP-0x10], do  ship->health(+0x74) -= dmg.
+# Network-only is deliberate — the FX vtable slot also fires for client-LOCAL collisions the
+# server never adjudicates; routing the subtract through clientProcessMessage means only
+# gs_stub's op3 moves the bar. BONUS: gs_stub also broadcasts op3 on the victim's REMOTE ship
+# to every other client, so the same detour decrements that ship's +0x74 on their screens ->
+# the enemy-ship health indicator (ClientUI::roids::HealthBar) follows for free.
+#
+# Detour mechanics: overwrite the 7-byte `MOV [EBP-4],0` @0x533b6c with `CALL health_cave`
+# (5B) + 2 NOP. The cave does the FLD/FSUB/FSTP, re-runs the displaced MOV [EBP-4],0, then
+# RET -> 0x533b71 (the two NOPs slide to 0x533b73). FPU stack is balanced (FLD pushes, FSTP
+# pops) and no live x87 value crosses the parse-call boundary; the CALL's pushed return addr
+# is popped by RET so ESP stays balanced. Cave is the 20B tail of the .text padding, right
+# after the URL cave (URL code 42B + 32B slot = 74B; .text padding is 95B -> 21B free).
+#
+# Caveat (v1, subtract not absolute-set): client-side health regen also writes +0x74, so
+# between hits the bar drifts back up (gs_stub doesn't model regen). If regen masks the drop,
+# switch to absolute-set (gs_stub sends remaining HP in a spare DamageInfo field). Confirm the
+# dashboard actually reads +0x74 with wdbg/cmds_dashtest.txt first. Disable: MB_HEALTH=0.
+HEALTH_PATCH   = os.environ.get("MB_HEALTH", "1") != "0"
+HEALTH_DET_VA  = 0x533b6c
+HEALTH_DET_OLD = bytes.fromhex("c745fc00000000")          # MOV [EBP-4],0  (7B, displaced)
+HEALTH_CAVE_VA = CAVE_VA + len(cave)                      # 20B tail, right after URL code+slot
+health_cave = (b"\x8b\x45\xf0"                # MOV EAX,[EBP-0x10]     ; this (Ship)
+               b"\xd9\x40\x74"                # FLD  dword [EAX+0x74]  ; mHealth
+               b"\xd8\x6d\xc4"                # FSUB dword [EBP-0x3c]  ; - DamageInfo.damage
+               b"\xd9\x58\x74"                # FSTP dword [EAX+0x74]  ; store back
+               b"\xc7\x45\xfc\x00\x00\x00\x00"  # MOV [EBP-4],0        ; displaced original
+               b"\xc3")                       # RET -> 0x533b71 (NOP NOP -> 0x533b73)
+health_detour = b"\xe8" + struct.pack("<i", HEALTH_CAVE_VA - (HEALTH_DET_VA + 5)) + b"\x90\x90"
+assert len(health_detour) == len(HEALTH_DET_OLD), len(health_detour)
+assert HEALTH_CAVE_VA + len(health_cave) <= 0x8f2800, "health cave overflows .text padding"
 
 PATCHES = [
     (f(SITE_VA),       bytes.fromhex("8b4dec83c11051"), detour,       "detour @0x4d456f -> cave"),
@@ -171,7 +220,15 @@ PATCHES = [
     (f(ISLOCAL_VA),    ISLOCAL_OLD,                     islocal_new,  "is_local_player @0x411b00 -> (==1)"),
     (f(OVERLAY_VA),    OVERLAY_OLD,                     overlay_new,  "suppress 'Launching in 0' overlay @0x44f732"),
     (fr(SENDRATE_VA),  SENDRATE_OLD,                    sendrate_new, f"state-send period @0x91cd7c -> {SEND_HZ:g} Hz"),
+    (fr(LAUNCH_VA),    LAUNCH_OLD,                      launch_new,   f"launch throw const @0x91e164 550 -> {550.0*LAUNCH_SCALE:g} (scale {LAUNCH_SCALE:g})"),
 ]
+if HEALTH_PATCH:
+    PATCHES += [
+        (f(HEALTH_CAVE_VA), b"\x00" * len(health_cave), health_cave,
+         f"health cave @0x{HEALTH_CAVE_VA:x} ({len(health_cave)}B)"),
+        (f(HEALTH_DET_VA),  HEALTH_DET_OLD,             health_detour,
+         "health: op3 -=dmg into ship+0x74 (dashboard + enemy bar)"),
+    ]
 
 def main():
     assert len(cave) <= 94, f"cave {len(cave)}B exceeds the ~94B end-of-.text pad"

@@ -1,0 +1,7 @@
+# Linux overlay: bind stubs directly on the host network namespace.
+# Avoids Docker port-forward issues (connection refused on 127.0.0.1:8080).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.linux.yml up -d --build
+services:
+  moonbreakers:
+    network_mode: host

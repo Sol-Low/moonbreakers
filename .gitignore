@@ -8,3 +8,5 @@ __pycache__/
 ubernet_profile.json
 # Local launch config (machine-specific paths) — copy from moonbreakers.conf.example
 moonbreakers.conf
+# Docker Compose local overrides (machine-specific paths)
+.env

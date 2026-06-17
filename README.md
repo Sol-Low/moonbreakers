@@ -39,13 +39,37 @@ Technical deep-dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start — one machine
 
+### Backend (Docker — recommended)
+
+```sh
+cp .env.example .env    # set MB_MEDIA_DIR to your Steam install's media/ folder
+# Linux (recommended — stubs bind on the host, no port-forward surprises):
+docker compose -f docker-compose.yml -f docker-compose.linux.yml up -d --build
+# Docker Desktop / cloud VM (bridge + published ports):
+# docker compose up -d --build
+curl -s http://127.0.0.1:8080/ping   # must return {"result":"Success"}
+docker compose logs -f
+```
+
+Rebuild after stub changes: `docker compose up -d --build`. Stop: `docker compose down`.
+
+For **LAN play**, set `MB_SERVER_IP` in `.env` to this machine's LAN address before
+`docker compose up` (remote clients must dial the host, not `127.0.0.1`).
+
+### Client
+
 ```sh
 # one-time: build the patched client into your game dir
 #   (keeps mb_debug.exe.orig as pristine source; output = mb_server.exe)
 python3 wdbg/patch_url_permanent.py
 
-./run_server.sh        # backend stubs on :8080 / :9090 / :9091  (--bg, --kill, --status)
 ./run_game.sh          # the client, via protontricks
+```
+
+### Backend (shell scripts — local dev)
+
+```sh
+./run_server.sh        # backend stubs on :8080 / :9090 / :9091  (--bg, --kill, --status)
 ```
 
 First run creates `moonbreakers.conf` from the example — edit `GAMEDIR` /
@@ -67,6 +91,9 @@ client bundle on the server box:
 **On the server box:**
 ```sh
 sudo ufw allow from <subnet>/24 to any port 8080,9090,9091 proto tcp   # once
+# Docker: set MB_SERVER_IP=<lan-ip> in .env, then:
+docker compose up -d --build
+# Or without Docker:
 ./run_server.sh --lan          # advertises this box's LAN IP (override: MB_SERVER_IP=<ip>)
 ./run_game.sh                  # local client (localhost is fine here)
 ./build_lan_client.sh          # → mb_lan.exe + mb_lan.bat + mb_setip.ps1 (IP prefilled)
@@ -86,7 +113,8 @@ server box's client first, then the second machine; both Play → Matchmake.
 ```
 gs_stub.py            game server (tuning flags documented inline at the top)
 ubernet_stub.py       UberNet backend stub
-run_server.sh         start/stop/status for both stubs (--lan for LAN play)
+docker-compose.yml    backend stubs (UberNet + game server) — primary deployment
+run_server.sh         start/stop/status without Docker (--lan for LAN play)
 run_game.sh           client launcher (protontricks)
 build_lan_client.sh   bake a server IP into mb_lan.exe for a second machine
 wdbg/                 live-debugging toolkit: run_wdbg.sh (winedbg in the Proton
@@ -100,8 +128,12 @@ CLAUDE.md             orientation for AI-assisted sessions
 
 ## Troubleshooting
 
-- **"Could not resolve host" / stuck at login** — client not patched, or stubs
-  not running (`./run_server.sh --status`).
+- **Auth fails / "Could not resolve host" / stuck at login** — client not patched,
+  or stubs not reachable on the host. With Docker: `curl -s http://127.0.0.1:8080/ping`
+  must succeed; if connection refused, `docker compose down && docker compose up -d --build`
+  (on Linux add `-f docker-compose.linux.yml`). Check `docker inspect moonbreakers-server
+  --format '{{json .NetworkSettings.Networks}}'` is non-empty. Without Docker:
+  `./run_server.sh --status`.
 - **Second machine logs in but never joins a match** — firewall: 9090/9091 must
   be open, and the server must run with `--lan` (else clients get `127.0.0.1`).
 - **Port already in use** — `./run_server.sh --kill` then restart.
