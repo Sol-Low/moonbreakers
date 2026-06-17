@@ -711,9 +711,9 @@ PIRATE_CARRIER     = True
 # ~400-500u wide via the ±200 tube span, so ±500 = no model overlap) -> can see each
 # other right after launch instead of flying across the map every test. Bump back up
 # (e.g. 8000) for "real match" spacing.
-CARRIER_SEPARATION = 1000.0   # back together (s40b) for close-range combat confirmation
-                              # (6000 spread it too far to reliably engage). Revisit arena
-                              # size AFTER the hit->damage->death loop is confirmed end-to-end.
+CARRIER_SEPARATION = 5000.0   # s48: proper match spacing — far enough that enemy carrier
+                              # turrets (TURRET_RANGE ~2200) can't spawn-camp the other team's
+                              # launch point. Was 1000 for close-range combat confirmation.
 GOV_CARRIER_POS    = (-CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 0, left
 PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
 # Faction-slot mapping is INVERTED vs the MCO byte order (observed 2026-06-04 s17):
@@ -1035,11 +1035,30 @@ CARRIER_TURRET_ORIENTS_PIR = [
 # Damageable; a client reports a hit as [2][turret_nid][02] (Turret::serverProcessMessage
 # op2 = FUN_0042fbb0 primary). gs_stub subtracts HP and broadcasts op0 (DamageInfo FX) +
 # op1 (death) to ALL clients (turret nids are shared/identical across clients).
-TURRET_HP = 40.0     # s47: near one-shot for now so a kill is UNMISTAKABLE on-screen (HP bars
-                     # don't render for turrets + logs aren't live-visible). Raise once the
-                     # destroy/explosion is confirmed working.
+TURRET_HP = 1500.0   # s48: reasonable — turrets are tanky emplacements (sustained fire to kill,
+                     # not a one-shot). Confirmed destroy works (op1 explosion + [3][nid] remove).
 TURRET_DESTROY_WIRE = True  # on death also send repl_destroy([3][nid]) so the turret model is
-                            # physically REMOVED (in case op1 is FX-only and leaves it standing).
+                            # physically REMOVED (op1 is FX-only and leaves it standing otherwise).
+
+# ── Offensive turrets (s48): server-driven. The client never simulates turret firing
+# (client = no authority), so gs_stub IS the turret AI: pick nearest ENEMY-faction player
+# in range, deal server-authoritative damage, spawn a visible shot turret->target, and set
+# the turret's target field so the model aims. Faction F turret targets players whose
+# carrier_idx != F (gov turret faction 0 shoots pirate players carrier_idx 1, & vice versa).
+TURRET_OFFENSIVE     = True
+TURRET_RANGE         = 2200.0   # engage radius (world units); < CARRIER_SEPARATION so no spawn-camp
+TURRET_DMG           = 15.0     # damage per volley (many turrets can be in range at once)
+TURRET_FIRE_PERIOD   = 1.5      # seconds between volleys (per turret)
+TURRET_SPAWN_GRACE   = 3.0      # don't fire at a player within this many seconds of (re)deploy
+TURRET_VISIBLE_SHOT  = False    # spawn a NetPersistentShot projectile turret->target. OFF:
+                                # owner/shooter=-1 crashes the client (shot binds owner/shooter,
+                                # null deref writing +0xD8 @0x559484); ship shots always pass a
+                                # valid Player+ship. TODO: find a safe turret-owned shot. Damage
+                                # (op3 on the victim) is crash-free and already shows hit FX.
+TURRET_SHOT_POOL     = 20       # networked shot spec for the visible projectile (rocket = safe)
+TURRET_SHOT_SPEED    = 1200.0   # projectile speed (world units/s)
+TURRET_SHOT_TTL      = 3.0      # despawn the turret shot after this many seconds
+NID_TURRET_SHOT_BASE = 5000     # turret-shot net_ids 5000.. (clear of shots 1000.., turrets 700..)
 
 def _build_turret_registry():
     """Deterministic turret table nid -> {pos(world), faction, orient}. Single source of
@@ -1260,6 +1279,7 @@ class ClientState:
         self.spec = SHIP_SPEC
         self.deployed = False
         self.spawn_pos = None
+        self.deploy_t = 0.0           # last (re)deploy time — turret-AI respawn grace
         self.alive = True
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
@@ -1376,6 +1396,56 @@ def _combat_hit_turrets(shooter, total_dmg):
         shooter.last_diag_t = time.monotonic()
         log(f"  [turret] {shooter.name} aim MISS (nearest turret {best} dist={best_d:.0f} "
             f"> {TURRET_HIT_RADIUS:.0f}; aim={tuple(round(v) for v in aim)})")
+
+def _turret_ai_loop():
+    """Offensive turrets — server-driven (the client never simulates turret fire). Every
+    TURRET_FIRE_PERIOD each LIVE turret targets the nearest ENEMY-faction player in range:
+    deals server-authoritative damage + spawns a visible projectile turret->target for all
+    clients. Turret faction F shoots players whose carrier_idx != F (gov turret 0 -> pirate
+    players idx 1, & vice versa)."""
+    shot_seq = 0
+    while True:
+        time.sleep(TURRET_FIRE_PERIOD)
+        if not (COMBAT_ENABLED and SPAWN_TURRETS and TURRET_OFFENSIVE):
+            continue
+        now = time.monotonic()
+        with _clients_lock:
+            players = [c for c in _clients if c.alive and c.deployed
+                       and (c.last_render_pos or c.last_pos)
+                       and (now - c.deploy_t) >= TURRET_SPAWN_GRACE]   # respawn grace
+        if not players:
+            continue
+        for tnid, t in TURRETS.items():
+            with _turret_lock:
+                if _turret_hp.get(tnid, 0.0) <= 0.0:
+                    continue                       # destroyed turret doesn't fire
+            tpos, fac = t["pos"], t["faction"]
+            best = None
+            best_d = None
+            for c in players:
+                if c.carrier_idx == fac:           # same team -> friendly
+                    continue
+                ppos = c.last_render_pos or c.last_pos
+                d = math.dist(tpos, ppos)
+                if d <= TURRET_RANGE and (best_d is None or d < best_d):
+                    best_d, best, best_pos = d, c, ppos
+            if best is None:
+                continue
+            apply_damage(best, TURRET_DMG, best_pos, attacker=None)   # server-auth damage
+            if TURRET_VISIBLE_SHOT:
+                dx = tuple(best_pos[i] - tpos[i] for i in range(3))
+                dlen = math.sqrt(sum(v * v for v in dx)) or 1.0
+                vel = tuple(v / dlen * TURRET_SHOT_SPEED for v in dx)
+                snid = NID_TURRET_SHOT_BASE + (shot_seq % 1000)
+                shot_seq += 1
+                _broadcast_all(repl_create_shot(snid, TURRET_SHOT_POOL, owner_nid=-1,
+                                                shooter_nid=-1, target_nid=-1, pos=tpos,
+                                                quat=(0.0, 0.0, 0.0, 1.0), vel=vel))
+                threading.Timer(TURRET_SHOT_TTL,
+                                lambda n=snid: _broadcast_all(repl_destroy(n))).start()
+            if COMBAT_DIAG:
+                log(f"  [turret] {tnid} (fac{fac}) FIRE -> {best.name} d={best_d:.0f} "
+                    f"-{TURRET_DMG:.0f} (hp {best.hp:.0f})")
 
 def _ray_sphere_hit(origin, direction, center, radius, max_range):
     """True if the ray from `origin` along `direction` passes within `radius` of `center`
@@ -2274,6 +2344,12 @@ def handle(conn, addr):
                 # MP: announce the ship to the others NOW (before the ~10s launch
                 # sequence) so they see this player launching, not 10s later.
                 cl.deployed = True
+                # s48: reset cached world pos to the (safe) spawn so the turret AI doesn't keep
+                # hitting the STALE death-spot position (which was near the enemy carrier) and
+                # instakill the player before their first post-respawn state update arrives.
+                cl.last_render_pos = cl.spawn_pos
+                cl.last_pos = cl.spawn_pos
+                cl.deploy_t = time.monotonic()        # respawn grace window
                 if MP_SHIPS:
                     _broadcast_others(cl, _remote_ship_msg(cl))
                     log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
@@ -2341,6 +2417,11 @@ def main():
     if MP_INTERP_UPSAMPLE:
         threading.Thread(target=_interp_emitter, daemon=True).start()
         log(f"[*] interp upsampler @ {MP_UPSAMPLE_HZ}Hz, delay {int(INTERP_DELAY*1000)}ms")
+
+    if SPAWN_TURRETS and TURRET_OFFENSIVE:
+        threading.Thread(target=_turret_ai_loop, daemon=True).start()
+        log(f"[*] turret AI: {len(TURRETS)} turrets, range {TURRET_RANGE:.0f}, "
+            f"{TURRET_DMG:.0f} dmg/{TURRET_FIRE_PERIOD}s")
 
     while True:
         try:
