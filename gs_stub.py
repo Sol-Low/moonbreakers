@@ -542,6 +542,82 @@ def repl_turret_death(turret_nid):
     FUN_0056b2d0 (explosion FX + teardown). No payload."""
     return repl_submsg(turret_nid, bytes([0x01]))
 
+def repl_turret_target(turret_nid, target_nid):
+    """Turret AIM-target UPDATE (server->client) — makes the barrel visually track a ship.
+    An UPDATE [1][nid][dirty][...] re-runs Turret::Deserialize (FUN_0056a970); since the
+    turret already exists its this+0xf0 = type (0) != -1, so the CREATE block is skipped and
+    only the dirty fields apply (verified s48). dirty&0x10 reads a PLAIN-LEB128 nid
+    (FUN_00411450), looks it up in the net-object table (FUN_00735a90 — bounds-checked,
+    returns NULL out of range) and __RTDynamicCast's it to Targetable -> this+0x14c; a value
+    that reads as int<0 stores NULL (idle, FUN_004556e0). The target then flows into the
+    TurretShadowState render snapshot (FUN_0056a8b0 -> +0x2c via FUN_0055abc0), which drives
+    the barrel orientation, so the gun continuously tracks the LIVE target node between
+    updates (we only re-send when WHICH target changes, not per frame).
+
+    CRASH-SAFE: the table lookup is bounds-checked and the dynamic cast is null-safe, so an
+    unknown/stale nid simply idles — no exception (this retires the old RTDynamicCast fear).
+    NID IS PER-RECIPIENT: the targeted player sees its own ship as NID_SHIP(5); every other
+    client sees it as victim.rship. target_nid<0 (e.g. -1 -> 0xFFFFFFFF) => idle/no aim."""
+    return vle(1) + vle(turret_nid) + bytes([0x10]) + vle(target_nid & 0xFFFFFFFF)
+
+def repl_turret_orient(turret_nid, quat):
+    """Turret AIM ORIENTATION UPDATE (server->client) — actually swings the model. An UPDATE
+    re-runs Turret::Deserialize; dirty&0x04 reads 4 floats into this+0x10c (FUN_00410e60), the
+    same field the create block seeds with the mount quat. +0x10c is what the render snapshot
+    copies (slot4 FUN_0056a8b0 -> shadow+0x18 via the FUN_007a65c0 slerp) and draws, so this is
+    the lever that VISIBLY rotates the turret. World-space quat, order (x,y,z,w) — same as the
+    create-block orient. Broadcast to all (world-space => identical on every client). The client
+    slerps between updates, so even our ~per-volley cadence reads as a smooth swing."""
+    return vle(1) + vle(turret_nid) + bytes([0x04]) + struct.pack("<4f", *quat)
+
+def _cross(a, b):
+    return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+
+def _norm(v):
+    l = math.sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]) or 1.0
+    return (v[0]/l, v[1]/l, v[2]/l)
+
+def _mat_to_quat(r):
+    """3x3 rotation matrix (row-major tuple of 3 rows) -> quaternion (x,y,z,w)."""
+    (m00,m01,m02),(m10,m11,m12),(m20,m21,m22) = r
+    tr = m00 + m11 + m22
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        return ((m21-m12)/s, (m02-m20)/s, (m10-m01)/s, 0.25*s)
+    if m00 > m11 and m00 > m22:
+        s = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        return (0.25*s, (m01+m10)/s, (m02+m20)/s, (m21-m12)/s)
+    if m11 > m22:
+        s = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        return ((m01+m10)/s, 0.25*s, (m12+m21)/s, (m02-m20)/s)
+    s = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+    return ((m02+m20)/s, (m12+m21)/s, 0.25*s, (m10-m01)/s)
+
+def _aim_quat(src, dst, fwd=None, up=None, world_up=None):
+    """ROLL-CONSTRAINED look-at quaternion (x,y,z,w): rotates the turret so its local forward
+    axis (TURRET_FWD = barrel) points src->dst AND its local up axis (TURRET_UP) stays aligned
+    with world up — keeps the hinge upright instead of free-rolling (which clips the mount into
+    the body). Builds the world basis (f, u', s') from the aim dir + world up and maps the local
+    basis (fwd, up, fwd×up) onto it: R = f⊗fwd + u'⊗up + s'⊗(fwd×up). If src==dst, identity.
+    world_up is per-turret (side-wall turrets use their wall normal, not world +Z)."""
+    fwd = _norm(fwd if fwd is not None else TURRET_FWD)
+    up  = _norm(up  if up  is not None else TURRET_UP)
+    dx = (dst[0]-src[0], dst[1]-src[1], dst[2]-src[2])
+    if math.sqrt(dx[0]*dx[0]+dx[1]*dx[1]+dx[2]*dx[2]) < 1e-6:
+        return (0.0, 0.0, 0.0, 1.0)
+    f = _norm(dx)                                   # world barrel dir
+    wup = world_up if world_up is not None else TURRET_WORLD_UP
+    if abs(f[0]*wup[0]+f[1]*wup[1]+f[2]*wup[2]) > 0.999:   # barrel ~vertical: world up degenerate
+        wup = (0.0, 1.0, 0.0)                       # fall back to carrier long axis
+    uw = _norm((wup[0]-(wup[0]*f[0]+wup[1]*f[1]+wup[2]*f[2])*f[0],   # Gram-Schmidt world up
+                wup[1]-(wup[0]*f[0]+wup[1]*f[1]+wup[2]*f[2])*f[1],
+                wup[2]-(wup[0]*f[0]+wup[1]*f[1]+wup[2]*f[2])*f[2]))
+    sw = _cross(f, uw)                              # world side
+    sl = _cross(fwd, up)                            # local side
+    # R = f⊗fwd + uw⊗up + sw⊗sl ; R[i][j] = f[i]*fwd[j] + uw[i]*up[j] + sw[i]*sl[j]
+    R = tuple(tuple(f[i]*fwd[j] + uw[i]*up[j] + sw[i]*sl[j] for j in range(3)) for i in range(3))
+    return _mat_to_quat(R)
+
 def repl_destroy(net_id):
     """Replicator DESTROY-OBJECT (server->client), msg type 3 = [3][net_id].
     Client dispatcher FUN_00734400 case 3 (client-only branch): reads ONE uvarint
@@ -1046,6 +1122,29 @@ TURRET_DESTROY_WIRE = True  # on death also send repl_destroy([3][nid]) so the t
 # the turret's target field so the model aims. Faction F turret targets players whose
 # carrier_idx != F (gov turret faction 0 shoots pirate players carrier_idx 1, & vice versa).
 TURRET_OFFENSIVE     = True
+TURRET_AIM           = True     # stream a dirty&0x04 ORIENTATION update (repl_turret_orient) so the
+                                # turret model visibly swings to face its victim. +0x10c is the field
+                                # the render snapshot draws; the client slerps between our updates.
+TURRET_FWD           = (0.0, -1.0, 0.0)  # turret model's LOCAL forward axis (barrel direction at
+                                # identity orient). CONFIRMED s49: +0x10c is ABSOLUTE (not mount-
+                                # composed); identity points every barrel along the carrier's long
+                                # axis. +Y aimed 180° away, so the barrel forward is -Y.
+TURRET_UP            = (0.0, 0.0, 1.0)   # turret model's LOCAL up axis. _aim_quat keeps this aligned
+                                # with world up so the hinge stays upright (no free-roll => no mount
+                                # clipping into the body). If turrets aim right but look ROLLED/upside
+                                # down, this is the wrong local axis — try (1,0,0) or sign flips.
+TURRET_WORLD_UP      = (0.0, 0.0, 1.0)   # world "up" the turret up is kept aligned to (Z is up here).
+# s49 DIAGNOSTIC: stream a FIXED known orientation to ALL turrets (ignores targets, no damage)
+# so the user can report which way the barrels actually point for a known quat. This resolves
+# the absolute-vs-composed question that static RE can't: with identity, IF +0x10c is a pure
+# world orientation and f_local=+Z, ALL barrels point +Z (world up) identically; if barrels
+# point DIFFERENT ways per turret, +0x10c is composed with a per-turret base transform and the
+# aim quat must be sent relative to the mount. Set False for normal aiming.
+TURRET_AIM_DEBUG      = False
+TURRET_AIM_DEBUG_QUAT = (0.0, 0.0, 0.0, 1.0)   # identity first; barrels should all point +Z (up)
+TURRET_AIM_TARGET    = False    # also send the dirty&0x10 target REF (repl_turret_target). Off by
+                                # default — the ref is carried in the snapshot but doesn't drive the
+                                # client barrel (passive record); orientation streaming is the lever.
 TURRET_RANGE         = 2200.0   # engage radius (world units); < CARRIER_SEPARATION so no spawn-camp
 TURRET_DMG           = 15.0     # damage per volley (many turrets can be in range at once)
 TURRET_FIRE_PERIOD   = 1.5      # seconds between volleys (per turret)
@@ -1060,8 +1159,17 @@ TURRET_SHOT_SPEED    = 1200.0   # projectile speed (world units/s)
 TURRET_SHOT_TTL      = 3.0      # despawn the turret shot after this many seconds
 NID_TURRET_SHOT_BASE = 5000     # turret-shot net_ids 5000.. (clear of shots 1000.., turrets 700..)
 
+def _turret_world_up(ox, oz):
+    """Per-turret up reference for _aim_quat's roll constraint. The 4 side-mounted turrets sit on
+    the vertical side walls (|X|≈450, Z≈0); their base-plate up is the wall normal (±X), not world
+    up — keeping them world-upright lays them on their side / clips the mount. Everyone else
+    (top/bottom/hull-flat mounts) keeps world +Z."""
+    if abs(ox) > 400.0 and abs(oz) < 50.0:
+        return (1.0 if ox > 0.0 else -1.0, 0.0, 0.0)
+    return (0.0, 0.0, 1.0)
+
 def _build_turret_registry():
-    """Deterministic turret table nid -> {pos(world), faction, orient}. Single source of
+    """Deterministic turret table nid -> {pos(world), faction, orient, world_up}. Single source of
     truth shared by the spawn loop and combat. Mirrors CARRIER_TURRETS_*/ORIENTS_*."""
     reg = {}
     nid = NID_TURRET_BASE
@@ -1070,7 +1178,8 @@ def _build_turret_registry():
         groups.append((PIRATE_CARRIER_POS, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
     for (cx, cy, cz), faction, offs, oris in groups:
         for (ox, oy, oz), q in zip(offs, oris):
-            reg[nid] = {"pos": (cx + ox, cy + oy, cz + oz), "faction": faction, "orient": q}
+            reg[nid] = {"pos": (cx + ox, cy + oy, cz + oz), "faction": faction, "orient": q,
+                        "world_up": _turret_world_up(ox, oz)}
             nid += 1
     return reg
 
@@ -1195,6 +1304,9 @@ _clients_lock = threading.Lock()
 # Shared, server-authoritative turret HP (turret nids are identical across clients).
 _turret_hp = {nid: TURRET_HP for nid in TURRETS}
 _turret_lock = threading.Lock()
+# Current aim target per turret: nid -> victim.rship (or None=idle). Tracked so the AI loop
+# only re-sends a dirty&0x10 target UPDATE when the target actually changes (see TURRET_AIM).
+_turret_target = {}
 
 # ── s45 client-driven shot despawn ───────────────────────────────────────────────
 # A server-spawned NetPersistentShot (torpedo/rocket) doesn't simulate its own flight on
@@ -1408,6 +1520,14 @@ def _turret_ai_loop():
         time.sleep(TURRET_FIRE_PERIOD)
         if not (COMBAT_ENABLED and SPAWN_TURRETS and TURRET_OFFENSIVE):
             continue
+        if TURRET_AIM_DEBUG:
+            # Calibration: point EVERY live turret at a fixed known quat; no targeting, no damage.
+            for tnid in TURRETS:
+                with _turret_lock:
+                    if _turret_hp.get(tnid, 0.0) <= 0.0:
+                        continue
+                _broadcast_all(repl_turret_orient(tnid, TURRET_AIM_DEBUG_QUAT))
+            continue
         now = time.monotonic()
         with _clients_lock:
             players = [c for c in _clients if c.alive and c.deployed
@@ -1429,6 +1549,18 @@ def _turret_ai_loop():
                 d = math.dist(tpos, ppos)
                 if d <= TURRET_RANGE and (best_d is None or d < best_d):
                     best_d, best, best_pos = d, c, ppos
+            if TURRET_AIM and best is not None:
+                # Swing the model to face the victim by streaming its orientation (+0x10c).
+                # World-space => identical on every client, so broadcast. The client slerps
+                # between updates so the ~per-volley cadence still reads as a smooth track.
+                _broadcast_all(repl_turret_orient(
+                    tnid, _aim_quat(tpos, best_pos, world_up=t.get("world_up"))))
+                if TURRET_AIM_TARGET:   # optional: also set the target ref (per-recipient)
+                    cur_key = best.rship
+                    if _turret_target.get(tnid) != cur_key:
+                        _turret_target[tnid] = cur_key
+                        send_msg(best.conn, repl_turret_target(tnid, NID_SHIP))
+                        _broadcast_others(best, repl_turret_target(tnid, best.rship))
             if best is None:
                 continue
             apply_damage(best, TURRET_DMG, best_pos, attacker=None)   # server-auth damage
