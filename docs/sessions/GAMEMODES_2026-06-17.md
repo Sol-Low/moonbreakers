@@ -126,9 +126,29 @@ B @0x8fc1e0 (3 slots: 568de0,4384d0,438430). Per project layout vtable[5]
   (at-base/carried/dropped/returning/captured — exact values TBD)
 - `0x80` 1 float → this+0xac
 - `0x100` uint → this+0xb0
-Float read = `FUN_00411510` (ret ST0); varint = `FUN_00411410`; dirty-bits =
-`FUN_00411450`. To SPAWN a flag: replicator create (type 1) obj_type=7 + dirty
-bits + fields in bit order. Minimal: pos(0x01)+state(0x40)+base(0x20).
+**Encodings (CONFIRMED):** `FUN_00411510` = float (ST0); **`FUN_00411450` = plain
+unsigned LEB128 varint** (used for the dirty-flags word — use `vle()`); **`FUN_00411410`
+= ZIGZAG** (`u>>1 ^ -(u&1)`) — so the flag's team/ref/state/uint fields are zigzag
+(use `zigzag()`). Byte read = `FUN_00411390`.
+
+**Flag ctor `FUN_00438120`** (factory case 7): obj_type=7, base RepObj ctor
+`FUN_00735f00`, installs `roids::Flag::vftable`, registers into `world+0x1fc`
+(flag list); default `this+0xc4 = 30.0`. No extra create-block beyond the std
+header → Flag create wire = `vle(1)+vle(net_id)+vle(7)` + Deserialize payload:
+`[vle dirty][fields in ascending bit order]`.
+
+**Field re-reading (corrected):** bit `0x10` = **team/faction** (zigzag idx →
+`world+0x10c[idx]`, the SAME team table turrets use → picks the He3-payload model
+gov/pir) — likely REQUIRED to render; `0x20` = a RepObj ref (zigzag nid →
+`world+0xc[nid]` → this+0xa4, the carried-by ship/carrier); `0x40` = state enum
+(zigzag; AUFlagShadowState, values TBD).
+
+**NEXT (write `repl_create_flag`):** mirror `repl_create_turret`. Minimal renderable
+guess: `dirty=0x11` (0x01 pos + 0x10 team) → `vle(0x11) + 3×f32 pos + zigzag(team)`.
+Spawn one per carrier (gov team 0 @GOV_CARRIER_POS, pir team 1 @PIRATE_CARRIER_POS),
+net_id in a free range (e.g. 800+), GATED on `GAME_MODE==MODE_CAPTURE_THE_FLAG`.
+Watch for a turret-style silent-spawn (create gate); if nothing renders, try adding
+state(0x40)/ref(0x20). Then RE the flag state enum + pickup/capture submsg opcodes.
 
 ## ★ Mode-as-region: two game servers, picked via the region list (s48)
 The client has no in-client mode toggle we can drive, but it CAN pick a server
