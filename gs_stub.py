@@ -1050,7 +1050,15 @@ DUMMY_OFFSETS = [
 # points just to confirm they render; refine to real bone offsets once visible.
 SPAWN_TURRETS    = True
 NID_TURRET_BASE  = 700            # well clear of rocks(200..~400)/dummies(300)/tracers(600)
-TURRET_TYPE      = 0              # speclib->turrets[faction] index (0 = first / safest)
+TURRET_TYPE      = 0              # speclib->turrets[faction] index (0 = first / safest) [default]
+# Per-bone turret TYPE (s49). The carrier spec loads TWO turret specs per faction, in this
+# order (FUN_004ef740): index 0 = heavy_*.json ("0.3 Cal Machine Gun", destroyable), index 1
+# = hangar_*.json ("Hvy. Beam Cannon" = LASER, indestructible). On the real server the per-
+# bone type comes from the bone-name classifier (hangar bones -> 1). We classify by local Y:
+# the 4 hangar/interior bones are the ONLY mounts at Y~=-339.42 (front pt/sb) or ~=+293.01
+# (rear) — see _turret_is_hangar. Hangar turrets => laser + indestructible (anti-spawn-camp).
+TURRET_TYPE_HEAVY  = 0
+TURRET_TYPE_HANGAR = 1
 # REAL turret bone offsets (carrier-LOCAL, same space as CARRIER_TUBES), extracted
 # 2026-06-16 via winedbg (wdbg/cmds_turrets.txt, bp 0x4e814e in FUN_004e7ca0, read
 # the vec3 from FUN_004269f0; decoded big-endian). 20 turret bones per carrier. Both
@@ -1146,14 +1154,17 @@ TURRET_AIM_TARGET    = False    # also send the dirty&0x10 target REF (repl_turr
                                 # default — the ref is carried in the snapshot but doesn't drive the
                                 # client barrel (passive record); orientation streaming is the lever.
 TURRET_RANGE         = 2200.0   # engage radius (world units); < CARRIER_SEPARATION so no spawn-camp
-TURRET_DMG           = 15.0     # damage per volley (many turrets can be in range at once)
+TURRET_DMG           = 15.0     # MG (heavy) damage per volley (many turrets can be in range)
+TURRET_DMG_HANGAR    = 40.0     # LASER (hangar/interior) damage per volley — high, anti-spawn-camp
 TURRET_FIRE_PERIOD   = 1.5      # seconds between volleys (per turret)
 TURRET_SPAWN_GRACE   = 3.0      # don't fire at a player within this many seconds of (re)deploy
-TURRET_VISIBLE_SHOT  = False    # spawn a NetPersistentShot projectile turret->target. OFF:
-                                # owner/shooter=-1 crashes the client (shot binds owner/shooter,
-                                # null deref writing +0xD8 @0x559484); ship shots always pass a
-                                # valid Player+ship. TODO: find a safe turret-owned shot. Damage
-                                # (op3 on the victim) is crash-free and already shows hit FX.
+TURRET_VISIBLE_SHOT  = True     # spawn a NetPersistentShot projectile turret->target. s49 RE
+                                # RETRACTS the old "owner/shooter=-1 crashes" claim (the 0x559484
+                                # attribution was a mislabeled stub): NetPersistentShot::Deserialize
+                                # (FUN_00558480) + init (FUN_00555a60) only STORE owner/shooter via
+                                # null-guarded setters (FUN_0042d6f0/FUN_005407e0) and the casts are
+                                # null-safe — so owner=shooter=target=-1 with a valid pool is safe,
+                                # and all-(-1) also avoids per-client nid ambiguity on broadcast.
 TURRET_SHOT_POOL     = 20       # networked shot spec for the visible projectile (rocket = safe)
 TURRET_SHOT_SPEED    = 1200.0   # projectile speed (world units/s)
 TURRET_SHOT_TTL      = 3.0      # despawn the turret shot after this many seconds
@@ -1168,9 +1179,17 @@ def _turret_world_up(ox, oz):
         return (1.0 if ox > 0.0 else -1.0, 0.0, 0.0)
     return (0.0, 0.0, 1.0)
 
+def _turret_is_hangar(oy):
+    """Classify a turret bone as hangar/interior (laser, indestructible) by its carrier-LOCAL Y.
+    The 4 hangar mounts per carrier are the ONLY ones at Y~=-339.42 (front port/starboard hangar
+    pair) or Y~=+293.01 (rear hangar pair); every other mount's Y is well outside those bands
+    (next nearest |Y|~=369/398), so tight windows uniquely select them on BOTH carriers."""
+    return (-360.0 < oy < -320.0) or (270.0 < oy < 320.0)
+
 def _build_turret_registry():
-    """Deterministic turret table nid -> {pos(world), faction, orient, world_up}. Single source of
-    truth shared by the spawn loop and combat. Mirrors CARRIER_TURRETS_*/ORIENTS_*."""
+    """Deterministic turret table nid -> {pos(world), faction, orient, world_up, type,
+    indestructible, dmg}. Single source of truth shared by the spawn loop and combat.
+    Mirrors CARRIER_TURRETS_*/ORIENTS_*; per-bone type via _turret_is_hangar."""
     reg = {}
     nid = NID_TURRET_BASE
     groups = [(GOV_CARRIER_POS, 0, CARRIER_TURRETS_GOV, CARRIER_TURRET_ORIENTS_GOV)]
@@ -1178,8 +1197,12 @@ def _build_turret_registry():
         groups.append((PIRATE_CARRIER_POS, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
     for (cx, cy, cz), faction, offs, oris in groups:
         for (ox, oy, oz), q in zip(offs, oris):
+            hangar = _turret_is_hangar(oy)
             reg[nid] = {"pos": (cx + ox, cy + oy, cz + oz), "faction": faction, "orient": q,
-                        "world_up": _turret_world_up(ox, oz)}
+                        "world_up": _turret_world_up(ox, oz),
+                        "type": TURRET_TYPE_HANGAR if hangar else TURRET_TYPE_HEAVY,
+                        "indestructible": hangar,
+                        "dmg": TURRET_DMG_HANGAR if hangar else TURRET_DMG}
             nid += 1
     return reg
 
@@ -1466,13 +1489,15 @@ def _broadcast_all(msg):
 def _hit_turret(tnid, attacker, dmg):
     """Apply `dmg` to turret `tnid` (server-authoritative shared HP). Broadcast op0
     (DamageInfo FX) to all clients, and op1 (explosion) when destroyed."""
+    indestructible = TURRETS.get(tnid, {}).get("indestructible", False)
     with _turret_lock:
         hp = _turret_hp.get(tnid, 0.0)
         if hp <= 0.0:                                    # already destroyed
             return
-        hp -= dmg
-        _turret_hp[tnid] = hp
-        dead = hp <= 0.0
+        if not indestructible:                           # hangar/laser turrets never die (spec
+            hp -= dmg                                    # marks them indestructible) — show the
+            _turret_hp[tnid] = hp                        # hit FX but keep HP, so they keep firing
+        dead = hp <= 0.0 and not indestructible
     impact = TURRETS[tnid]["pos"]
     inst = attacker.rplayer if COMBAT_ATTRIBUTION else -1
     _broadcast_all(repl_turret_damage(tnid, dmg, impact, instigator_nid=inst,
@@ -1563,21 +1588,34 @@ def _turret_ai_loop():
                         _broadcast_others(best, repl_turret_target(tnid, best.rship))
             if best is None:
                 continue
-            apply_damage(best, TURRET_DMG, best_pos, attacker=None)   # server-auth damage
+            apply_damage(best, t["dmg"], best_pos, attacker=None)   # server-auth (per-type dmg)
             if TURRET_VISIBLE_SHOT:
                 dx = tuple(best_pos[i] - tpos[i] for i in range(3))
                 dlen = math.sqrt(sum(v * v for v in dx)) or 1.0
                 vel = tuple(v / dlen * TURRET_SHOT_SPEED for v in dx)
                 snid = NID_TURRET_SHOT_BASE + (shot_seq % 1000)
                 shot_seq += 1
-                _broadcast_all(repl_create_shot(snid, TURRET_SHOT_POOL, owner_nid=-1,
-                                                shooter_nid=-1, target_nid=-1, pos=tpos,
-                                                quat=(0.0, 0.0, 0.0, 1.0), vel=vel))
+                # NetPersistentShot requires a NON-NULL owner Player: the factory FUN_00557040
+                # UNCONDITIONALLY does owner->0xD8 = shot (FUN_00559470), so owner=-1 => null
+                # deref crash @0x559484 (the real cause, RE'd s49 — NOT the parse, which null-
+                # guards owner). Owner is cosmetic bookkeeping only here (the rocket renders from
+                # its own pos/vel and turret damage is server-auth + separate), so send PER-
+                # RECIPIENT with each client's OWN local player nid (=1) — always resolves on that
+                # client, no per-client rplayer mapping needed. shooter/target=-1 are null-safe.
+                with _clients_lock:
+                    recips = [c for c in _clients if c.alive]
+                for c in recips:
+                    try:
+                        send_msg(c.conn, repl_create_shot(
+                            snid, TURRET_SHOT_POOL, owner_nid=c.player_nid, shooter_nid=-1,
+                            target_nid=-1, pos=tpos, quat=(0.0, 0.0, 0.0, 1.0), vel=vel))
+                    except Exception as e:
+                        log(f"  [turret] shot -> slot{c.slot} failed: {e}")
                 threading.Timer(TURRET_SHOT_TTL,
                                 lambda n=snid: _broadcast_all(repl_destroy(n))).start()
             if COMBAT_DIAG:
-                log(f"  [turret] {tnid} (fac{fac}) FIRE -> {best.name} d={best_d:.0f} "
-                    f"-{TURRET_DMG:.0f} (hp {best.hp:.0f})")
+                log(f"  [turret] {tnid} (fac{fac},{'laser' if t['indestructible'] else 'mg'}) "
+                    f"FIRE -> {best.name} d={best_d:.0f} -{t['dmg']:.0f} (hp {best.hp:.0f})")
 
 def _ray_sphere_hit(origin, direction, center, radius, max_range):
     """True if the ray from `origin` along `direction` passes within `radius` of `center`
@@ -1912,7 +1950,7 @@ def handle(conn, addr):
         if SPAWN_TURRETS:
             for tnid in sorted(TURRETS):
                 t = TURRETS[tnid]
-                tmsg = repl_create_turret(tnid, type_idx=TURRET_TYPE,
+                tmsg = repl_create_turret(tnid, type_idx=t["type"],
                                           faction=t["faction"], pos=t["pos"],
                                           orient=t["orient"])
                 send_msg(conn, tmsg)
