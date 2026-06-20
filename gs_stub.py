@@ -560,6 +560,15 @@ def repl_turret_target(turret_nid, target_nid):
     client sees it as victim.rship. target_nid<0 (e.g. -1 -> 0xFFFFFFFF) => idle/no aim."""
     return vle(1) + vle(turret_nid) + bytes([0x10]) + vle(target_nid & 0xFFFFFFFF)
 
+def repl_turret_fireflag(turret_nid, on):
+    """Turret +0x170 byte UPDATE (dirty&0x08). s49 PROBE for the fire visual: +0x170 is the
+    turret's single streamable state byte (buildShadowState copies it to shadow+0x28); it's the
+    best candidate for a 'firing' flag (analog of the ship's +0x178 firing bools that make the
+    ship's weapon tick draw muzzle/tracer on remotes). Deserialize dirty&8 just stores the byte
+    (FUN_00411390), so setting it is safe; whether it triggers the turret's own weapon fire is
+    what we're testing. Held =1 while firing (ship-bool semantics)."""
+    return vle(1) + vle(turret_nid) + bytes([0x08]) + bytes([1 if on else 0])
+
 def repl_turret_orient(turret_nid, quat):
     """Turret AIM ORIENTATION UPDATE (server->client) — actually swings the model. An UPDATE
     re-runs Turret::Deserialize; dirty&0x04 reads 4 floats into this+0x10c (FUN_00410e60), the
@@ -1150,15 +1159,26 @@ TURRET_WORLD_UP      = (0.0, 0.0, 1.0)   # world "up" the turret up is kept alig
 # aim quat must be sent relative to the mount. Set False for normal aiming.
 TURRET_AIM_DEBUG      = False
 TURRET_AIM_DEBUG_QUAT = (0.0, 0.0, 0.0, 1.0)   # identity first; barrels should all point +Z (up)
-TURRET_AIM_TARGET    = False    # also send the dirty&0x10 target REF (repl_turret_target). Off by
-                                # default — the ref is carried in the snapshot but doesn't drive the
-                                # client barrel (passive record); orientation streaming is the lever.
+TURRET_FIRE_DEBUG     = False   # old isolated probe (fire flag only, no aim/target) — superseded.
+# s50: REAL turret fire via the client's OWN weapon tick (no server-spawned shot, no crash). RE
+# (FUN_005693c0 turret tick, runs on BOTH server & client since replicated turrets are added to
+# world+0x1e8 by the replicator factory FUN_00494ad0 case 6) shows the tick fires the turret's
+# real weapon LOCALLY via FUN_00570340 (weapon.cpp, NO isServer assert — same client-safe path
+# ships use) gated purely on turret+0x170. The SERVER sets +0x170=1 when aimed at a target; we
+# emulate that by streaming the FULL retail fire state per volley: aim (+0x10c) + target (+0x14c)
+# + fire flag (+0x170). The client then auto-fires the loaded weapon at its own cooldown (MG for
+# heavy turrets, beam for hangar) while +0x170=1. Edge-triggered: set 1 when a target is in range,
+# 0 when not, so turrets stop firing when the player leaves.
+TURRET_FIRE           = True
+TURRET_AIM_TARGET    = True     # send the dirty&0x10 target REF (repl_turret_target). Doesn't drive
+                                # the barrel (aim is +0x10c), but it's part of the full retail fire
+                                # state the client tick reads when firing (turret+0x14c). Per-recipient.
 TURRET_RANGE         = 2200.0   # engage radius (world units); < CARRIER_SEPARATION so no spawn-camp
 TURRET_DMG           = 15.0     # MG (heavy) damage per volley (many turrets can be in range)
 TURRET_DMG_HANGAR    = 40.0     # LASER (hangar/interior) damage per volley — high, anti-spawn-camp
 TURRET_FIRE_PERIOD   = 1.5      # seconds between volleys (per turret)
 TURRET_SPAWN_GRACE   = 3.0      # don't fire at a player within this many seconds of (re)deploy
-TURRET_VISIBLE_SHOT  = True     # spawn a NetPersistentShot projectile turret->target. s49 RE
+TURRET_VISIBLE_SHOT  = False    # spawn a NetPersistentShot projectile turret->target. s49 RE
                                 # RETRACTS the old "owner/shooter=-1 crashes" claim (the 0x559484
                                 # attribution was a mislabeled stub): NetPersistentShot::Deserialize
                                 # (FUN_00558480) + init (FUN_00555a60) only STORE owner/shooter via
@@ -1166,6 +1186,14 @@ TURRET_VISIBLE_SHOT  = True     # spawn a NetPersistentShot projectile turret->t
                                 # null-safe — so owner=shooter=target=-1 with a valid pool is safe,
                                 # and all-(-1) also avoids per-client nid ambiguity on broadcast.
 TURRET_SHOT_POOL     = 20       # networked shot spec for the visible projectile (rocket = safe)
+# s49: the turret's OWN weapon shot pools (from heavy_/hangar_*.json). Both are shotType
+# "Simulated". TESTED 2026-06-18: network-spawning pool 8/12 via the shot CREATE CRASHES the
+# client with a C++ "struct Aborted" (the isServer assert, shot.cpp:565) — so the old invariant
+# ("only networked shot specs are safe to server-spawn") holds for the turret pools too. The
+# turret's real MG/laser fire CANNOT be replicated as a shot; it must come from the turret's own
+# client-side weapon tick (trigger not yet found) OR stay a networked-pool placeholder (rocket).
+TURRET_SHOT_POOL_MG    = 8      # heavy_cannon_turret "0.3 Cal Machine Gun" (Simulated -> unspawnable)
+TURRET_SHOT_POOL_LASER = 12     # heavy_beam_cannon (hangar/laser) (Simulated -> unspawnable)
 TURRET_SHOT_SPEED    = 1200.0   # projectile speed (world units/s)
 TURRET_SHOT_TTL      = 3.0      # despawn the turret shot after this many seconds
 NID_TURRET_SHOT_BASE = 5000     # turret-shot net_ids 5000.. (clear of shots 1000.., turrets 700..)
@@ -1202,7 +1230,8 @@ def _build_turret_registry():
                         "world_up": _turret_world_up(ox, oz),
                         "type": TURRET_TYPE_HANGAR if hangar else TURRET_TYPE_HEAVY,
                         "indestructible": hangar,
-                        "dmg": TURRET_DMG_HANGAR if hangar else TURRET_DMG}
+                        "dmg": TURRET_DMG_HANGAR if hangar else TURRET_DMG,
+                        "shot_pool": TURRET_SHOT_POOL_LASER if hangar else TURRET_SHOT_POOL_MG}
             nid += 1
     return reg
 
@@ -1330,6 +1359,9 @@ _turret_lock = threading.Lock()
 # Current aim target per turret: nid -> victim.rship (or None=idle). Tracked so the AI loop
 # only re-sends a dirty&0x10 target UPDATE when the target actually changes (see TURRET_AIM).
 _turret_target = {}
+# Current fire state per turret: nid -> bool. Edge-triggered so we only send a +0x170 UPDATE when
+# firing actually starts/stops (target acquired / lost), not every volley (see TURRET_FIRE).
+_turret_firing = {}
 
 # ── s45 client-driven shot despawn ───────────────────────────────────────────────
 # A server-spawned NetPersistentShot (torpedo/rocket) doesn't simulate its own flight on
@@ -1553,6 +1585,14 @@ def _turret_ai_loop():
                         continue
                 _broadcast_all(repl_turret_orient(tnid, TURRET_AIM_DEBUG_QUAT))
             continue
+        if TURRET_FIRE_DEBUG:
+            # Probe: set the +0x170 firing-flag candidate on EVERY live turret; no targeting/damage.
+            for tnid in TURRETS:
+                with _turret_lock:
+                    if _turret_hp.get(tnid, 0.0) <= 0.0:
+                        continue
+                _broadcast_all(repl_turret_fireflag(tnid, True))
+            continue
         now = time.monotonic()
         with _clients_lock:
             players = [c for c in _clients if c.alive and c.deployed
@@ -1580,12 +1620,19 @@ def _turret_ai_loop():
                 # between updates so the ~per-volley cadence still reads as a smooth track.
                 _broadcast_all(repl_turret_orient(
                     tnid, _aim_quat(tpos, best_pos, world_up=t.get("world_up"))))
-                if TURRET_AIM_TARGET:   # optional: also set the target ref (per-recipient)
+                if TURRET_AIM_TARGET:   # also set the target ref (per-recipient) — full fire state
                     cur_key = best.rship
                     if _turret_target.get(tnid) != cur_key:
                         _turret_target[tnid] = cur_key
                         send_msg(best.conn, repl_turret_target(tnid, NID_SHIP))
                         _broadcast_others(best, repl_turret_target(tnid, best.rship))
+            if TURRET_FIRE:
+                # Drive the client's own weapon tick: +0x170=1 while a target is in range makes the
+                # turret auto-fire its real weapon locally (MG/beam) at its cooldown. Edge-triggered.
+                want = best is not None
+                if _turret_firing.get(tnid, False) != want:
+                    _turret_firing[tnid] = want
+                    _broadcast_all(repl_turret_fireflag(tnid, want))
             if best is None:
                 continue
             apply_damage(best, t["dmg"], best_pos, attacker=None)   # server-auth (per-type dmg)
@@ -1607,7 +1654,7 @@ def _turret_ai_loop():
                 for c in recips:
                     try:
                         send_msg(c.conn, repl_create_shot(
-                            snid, TURRET_SHOT_POOL, owner_nid=c.player_nid, shooter_nid=-1,
+                            snid, t["shot_pool"], owner_nid=c.player_nid, shooter_nid=-1,
                             target_nid=-1, pos=tpos, quat=(0.0, 0.0, 0.0, 1.0), vel=vel))
                     except Exception as e:
                         log(f"  [turret] shot -> slot{c.slot} failed: {e}")
