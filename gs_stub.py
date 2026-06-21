@@ -21,7 +21,8 @@ import socket, threading, struct, time, sys, os, json, glob, random, math, colle
 
 _DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
 GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
-LOG = os.path.join(_DATA_DIR, "gs_stub.log")
+# Env-overridable so a 2nd instance (alt game mode on another port) logs separately.
+LOG = os.environ.get("MB_GS_LOG", os.path.join(_DATA_DIR, "gs_stub.log"))
 
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -762,25 +763,49 @@ def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
     p += struct.pack("<I", flag & 0xFFFFFFFF)
     return p
 
-def repl_mco_state(net_id, state, idx=0, map_type=0, winner=-1,
+def repl_mco_state(net_id, state, map_idx=0, game_mode=0, winner=-1,
                    team1=0, team2=0, timer=300.0):
-    """Replicator type-2 sub-message → MCO::HandleSubMsgClient (0x42c2e0).
-    Opcode 0 = world-state. Fields match serializer FUN_0042bfd0:
-      [op=0][state→+0x11c][idx→+0x108][map→+0x114][zigzag winner→+0x130]
-      [team1→+0x124][team2→+0x128][float32 timer→+0x120]
-    On state change (old!=new): fires (RoidsWorld+0xf0)->vtable[0x2c](old,new)
-    = client match transition (leave black screen). NOTE: +0xf0 may be null
-    on client (ctor sets param_1[0x3c]=0); if so callback is skipped."""
-    payload = bytes([0x00, state & 0xFF, idx & 0xFF, map_type & 0xFF])
+    """Replicator type-2 sub-message → MasterControlObject::HandleSubMsgClient
+    (MCO vtable[6] @0x46e4f0, vftable @0x902a94; the MCO is a thin replicated
+    proxy whose this+0x14 → RoidsWorld 'W', where all match state actually lives).
+    Opcode 0 = world-state. Wire order = read order in FUN_0046e4f0 (★ RE
+    2026-06-17; supersedes the stale FUN_0042bfd0 offsets — wire is unchanged):
+      [op=0]
+      [state  byte → W+0x134]
+      [map    byte → W+0x120]   (map index into table (W+4)+0x138; 0 ok)
+      [GAME_MODE byte → W+0x12C] ★ gametype: 0=Carrier Assault, 2=Capture the Flag
+                                  (drives scoring spec in FUN_0047c8f0 + CTF HUD)
+      [winner zigzag-varint → W+0x148]   (object-nid lookup; -1 = none)
+      [team1  byte → W+0x13c]
+      [team2  byte → W+0x140]
+      [float32 timer → W+0x138 (= W+0x130 base + this)]
+    On state change (old!=new) fires (W+0x104)->vtable[0x2c](old,new) = client
+    match/screen transition (may be skipped if W+0x104 null on client)."""
+    payload = bytes([0x00, state & 0xFF, map_idx & 0xFF, game_mode & 0xFF])
     payload += zigzag(winner)
     payload += bytes([team1 & 0xFF, team2 & 0xFF])
     payload += struct.pack("<f", timer)
     return vle(2) + vle(net_id) + payload
 
-# Object type IDs (createObject factory FUN_004363a0):
+# Object type IDs (createObject factory roidsworld.cpp FUN_00494ad0):
 #   0=MCO  1=Player  2=Rock  3=Carrier  4=Ship  5=Shot  6=Turret  7=Flag  8=Skybox
 OBJ_MCO, OBJ_PLAYER, OBJ_ROCK, OBJ_CARRIER = 0, 1, 2, 3
 OBJ_SHIP, OBJ_SHOT, OBJ_TURRET, OBJ_FLAG, OBJ_SKYBOX = 4, 5, 6, 7, 8
+
+# ── Game mode (gametype) ──────────────────────────────────────────────────
+# Sent as the gametype byte in the MCO world-state submsg (repl_mco_state →
+# W+0x12C). The client picks its scoring spec + mode HUD from this (FUN_0047c8f0):
+#   0 = Carrier Assault (destroy enemy carrier)   ← default, fully the boot mode
+#   2 = Capture the Flag (most He3-payload captures)
+#   else → default scoring. (s48 RE: docs/sessions/GAMEMODES_2026-06-17.md)
+# NOTE: CA is playable as-is; CTF=2 switches the client UI/scoring but is not yet
+# *playable* until gs_stub spawns the flag objects (OBJ_FLAG) + drives the flag
+# state machine. Use 2 now to smoke-test the mode switch (lobby gametype + HUD).
+MODE_CARRIER_ASSAULT = 0
+MODE_CAPTURE_THE_FLAG = 2
+# Env-overridable so two gs_stub instances (different GAMESERVER_PORT) can run as
+# different modes simultaneously — see run_server.sh + ubernet_stub region routing.
+GAME_MODE = int(os.environ.get("MB_GAME_MODE", str(MODE_CARRIER_ASSAULT)))
 
 # Replicator net_id assignments (direct index into objects vector, FUN_004ead90)
 NID_MCO     = 0   # MasterControlObject (world state holder)
@@ -2209,7 +2234,7 @@ def handle(conn, addr):
         # to Match skips the lobby/ship-select UI creation, so step through Lobby(2)
         # first, then Match(3). Watch logs for "Creating lobby"/"Creating hangar".
         if LOBBY_FIRST:
-            lobby_msg = repl_mco_state(NID_MCO, state=2, map_type=0,
+            lobby_msg = repl_mco_state(NID_MCO, state=2, game_mode=GAME_MODE,
                                        team1=TEAM1_FACTION, team2=TEAM2_FACTION,
                                        timer=300.0)
             log(f"  [repl] MCO state=Lobby(2) teams={TEAM1_FACTION}/{TEAM2_FACTION}: {lobby_msg.hex()}")
@@ -2219,7 +2244,7 @@ def handle(conn, addr):
         # tears it down and snaps to the spectator view. STAY in Lobby so the menu
         # stays up and the user can pick a ship. Re-enable SEND_MATCH once deploy works.
         if SEND_MATCH:
-            state_msg = repl_mco_state(NID_MCO, state=3, map_type=0,
+            state_msg = repl_mco_state(NID_MCO, state=3, game_mode=GAME_MODE,
                                        team1=TEAM1_FACTION, team2=TEAM2_FACTION,
                                        timer=300.0)
             log(f"  [repl] MCO state=Match(3) teams={TEAM1_FACTION}/{TEAM2_FACTION}: {state_msg.hex()}")
@@ -2566,7 +2591,7 @@ def handle(conn, addr):
                 match_started = True
                 log("  [server] READY received -> starting match (MCO state=Match(3))")
                 time.sleep(0.2)
-                send_msg(conn, repl_mco_state(NID_MCO, state=3, map_type=0,
+                send_msg(conn, repl_mco_state(NID_MCO, state=3, game_mode=GAME_MODE,
                                               team1=TEAM1_FACTION, team2=TEAM2_FACTION,
                                               timer=300.0))
                 # Re-fire op0 (local + team-assigned) AFTER entering Match so
@@ -2705,7 +2730,9 @@ def main():
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", GAMESERVER_PORT))
     s.listen(5)
-    log(f"[*] Game server stub listening on :{GAMESERVER_PORT}")
+    _mode_name = {MODE_CARRIER_ASSAULT: "Carrier Assault",
+                  MODE_CAPTURE_THE_FLAG: "Capture the Flag"}.get(GAME_MODE, f"mode {GAME_MODE}")
+    log(f"[*] Game server stub listening on :{GAMESERVER_PORT}  [GAME_MODE={GAME_MODE} {_mode_name}]")
 
     if MP_INTERP_UPSAMPLE:
         threading.Thread(target=_interp_emitter, daemon=True).start()

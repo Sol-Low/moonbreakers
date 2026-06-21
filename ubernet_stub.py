@@ -21,7 +21,43 @@ SERVER_HOST = os.environ.get("MB_SERVER_IP", "127.0.0.1")
 UBERNET_PORT = int(os.environ.get("UBERNET_PORT", "8080"))
 WEBSOCKET_PORT = int(os.environ.get("WEBSOCKET_PORT", "9091"))
 GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
+# Second game server for the alt game mode (CTF). Its gs_stub runs with
+# MB_GAME_MODE=2 on this port; CA stays on GAMESERVER_PORT with MB_GAME_MODE=0.
+GAMESERVER_PORT_CTF = int(os.environ.get("GAMESERVER_PORT_CTF", "9092"))
 _DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+
+# ── Game-mode-as-region routing ──────────────────────────────────────────────
+# The game has no client-side mode picker we can drive, but the matchmaker DOES
+# send the player's selected region name back in the Matchmake request body
+# ("Region", decoded from client FUN_00788070). So we surface each game mode as
+# its own "region": the player picks a region → Matchmake returns that mode's
+# game-server port → a gs_stub running that GAME_MODE. Run one gs_stub per port
+# (see run_server.sh): CA on GAMESERVER_PORT (mode 0), CTF on GAMESERVER_PORT_CTF
+# (mode 2). Region NAME is matched case-insensitively; unknown/empty → first (CA).
+GAME_REGIONS = [
+    {"name": "Carrier Assault",  "port": GAMESERVER_PORT},
+    {"name": "Capture the Flag", "port": GAMESERVER_PORT_CTF},
+]
+
+def _port_for_region(region_name):
+    """Map a client-sent Region name to its mode game-server port (default = CA)."""
+    rn = (region_name or "").strip().lower()
+    for r in GAME_REGIONS:
+        if r["name"].lower() == rn:
+            return r["port"]
+    return GAME_REGIONS[0]["port"]
+
+def _regions_response():
+    """GetGameServerRegions payload — one selectable region per game mode."""
+    return {
+        "result": "Success",
+        "Regions": [
+            {"Name": r["name"], "Available": True,
+             "PingUrl": f"http://{SERVER_HOST}:{UBERNET_PORT}/ping",
+             "GameCount": 1, "GamePlayersCount": 1}
+            for r in GAME_REGIONS
+        ],
+    }
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 
@@ -396,21 +432,22 @@ class UberNetStub(BaseHTTPRequestHandler):
             return
 
         if "GetGameServerRegions" in self.path:
-            self.send_json(200, {
-                "result": "Success",
-                "Regions": [{
-                    "Name": "local", "Available": True,
-                    "PingUrl": f"http://{SERVER_HOST}:{UBERNET_PORT}/ping",
-                    "GameCount": 1, "GamePlayersCount": 1,
-                }],
-            }, seq)
+            self.send_json(200, _regions_response(), seq)
             return
 
         if "Matchmake" in self.path:
+            try:
+                req = json.loads(body) if body else {}
+            except Exception:
+                req = {}
+            region = req.get("Region")
+            port = _port_for_region(region)
+            _log(f"  [matchmake] region={region!r} -> game server "
+                 f"{SERVER_HOST}:{port}")
             self.send_json(200, {
                 "Ticket":         "gameticket123",
                 "ServerHostname": SERVER_HOST,
-                "ServerPort":     GAMESERVER_PORT,
+                "ServerPort":     port,
                 "WebSocketPort":  WEBSOCKET_PORT,
             }, seq)
             return
@@ -482,14 +519,7 @@ class UberNetStub(BaseHTTPRequestHandler):
         seq = self._log_request(body)
 
         if "GetGameServerRegions" in self.path:
-            self.send_json(200, {
-                "result": "Success",
-                "Regions": [{
-                    "Name": "local", "Available": True,
-                    "PingUrl": f"http://{SERVER_HOST}:{UBERNET_PORT}/ping",
-                    "GameCount": 1, "GamePlayersCount": 1,
-                }],
-            }, seq)
+            self.send_json(200, _regions_response(), seq)
             return
 
         if "login" in self.path:

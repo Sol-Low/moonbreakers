@@ -16,17 +16,23 @@
 # game server (instead of 127.0.0.1, which a remote client reads as itself).
 # Auto-detects the IP; override with MB_SERVER_IP=<ip>. See README "LAN play".
 #
+# Game modes as regions: two game servers run, one per mode. The client picks a
+# region ("Carrier Assault" / "Capture the Flag") and ubernet_stub's Matchmake
+# routes it to that mode's game server. See ubernet_stub GAME_REGIONS.
+#
 # Services:
 #   UberNet  HTTP  :8080  + WebSocket :9091   (auth, matchmake, profile save)
-#   GameSrv  TCP   :9090                       (in-match protocol)
-# Each stub writes its own log: ubernet_stub.log, gs_stub.log
+#   GameSrv  TCP   :9090   Carrier Assault    (gs_stub MB_GAME_MODE=0)
+#   GameSrv  TCP   :9092   Capture the Flag   (gs_stub MB_GAME_MODE=2)
+# Logs: ubernet_stub.log, gs_stub.log (CA), gs_stub_ctf.log (CTF)
 set -u
 SCRIPTDIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPTDIR"
 
 # ── defaults <- config ──────────────────────────────────────────────────────────
 UBERNET_PORT="8080"
-GAMESERVER_PORT="9090"
+GAMESERVER_PORT="9090"          # Carrier Assault game server (MB_GAME_MODE=0)
+GAMESERVER_PORT_CTF="9092"     # Capture the Flag game server (MB_GAME_MODE=2)
 WEBSOCKET_PORT="9091"
 CONF="$SCRIPTDIR/moonbreakers.conf"
 if [[ ! -f "$CONF" && -f "$SCRIPTDIR/moonbreakers.conf.example" ]]; then
@@ -64,7 +70,8 @@ _port_line() { ss -tlnp 2>/dev/null | grep ":$1 " || echo "not listening"; }
 
 if [[ $STATUS -eq 1 ]]; then
     echo "UberNet  :$UBERNET_PORT     $(_port_line "$UBERNET_PORT")"
-    echo "GameSrv  :$GAMESERVER_PORT     $(_port_line "$GAMESERVER_PORT")"
+    echo "GameSrv  :$GAMESERVER_PORT  CA   $(_port_line "$GAMESERVER_PORT")"
+    echo "GameSrv  :$GAMESERVER_PORT_CTF  CTF  $(_port_line "$GAMESERVER_PORT_CTF")"
     echo "WebSock  :$WEBSOCKET_PORT     $(_port_line "$WEBSOCKET_PORT")"
     exit 0
 fi
@@ -76,27 +83,39 @@ if [[ $KILL -eq 1 ]]; then
 fi
 
 # ── refuse to double-start ──────────────────────────────────────────────────────
-for p in "$UBERNET_PORT" "$GAMESERVER_PORT"; do
+for p in "$UBERNET_PORT" "$GAMESERVER_PORT" "$GAMESERVER_PORT_CTF"; do
     if ss -tlnp 2>/dev/null | grep -q ":$p "; then
         echo "ERROR: port $p already in use — run ./run_server.sh --kill first." >&2
         exit 1
     fi
 done
 
+# ubernet_stub needs both game-server ports to build its region list + route Matchmake.
+export UBERNET_PORT GAMESERVER_PORT GAMESERVER_PORT_CTF WEBSOCKET_PORT
+
 if [[ $BG -eq 1 ]]; then
     python3 ubernet_stub.py > /dev/null 2>&1 &  UBER_PID=$!
-    python3 gs_stub.py      > /dev/null 2>&1 &  GS_PID=$!
+    MB_GAME_MODE=0 GAMESERVER_PORT="$GAMESERVER_PORT" \
+        python3 gs_stub.py > /dev/null 2>&1 &  GS_PID=$!
+    MB_GAME_MODE=2 GAMESERVER_PORT="$GAMESERVER_PORT_CTF" MB_GS_LOG="$SCRIPTDIR/gs_stub_ctf.log" \
+        python3 gs_stub.py > /dev/null 2>&1 &  GS_CTF_PID=$!
     sleep 1
-    kill -0 "$UBER_PID" 2>/dev/null || { echo "ERROR: ubernet_stub failed to start" >&2; exit 1; }
-    kill -0 "$GS_PID"   2>/dev/null || { echo "ERROR: gs_stub failed to start" >&2; exit 1; }
+    kill -0 "$UBER_PID"   2>/dev/null || { echo "ERROR: ubernet_stub failed to start" >&2; exit 1; }
+    kill -0 "$GS_PID"     2>/dev/null || { echo "ERROR: gs_stub (CA) failed to start" >&2; exit 1; }
+    kill -0 "$GS_CTF_PID" 2>/dev/null || { echo "ERROR: gs_stub (CTF) failed to start" >&2; exit 1; }
     echo "ubernet_stub  PID=$UBER_PID  :$UBERNET_PORT/:$WEBSOCKET_PORT  log=ubernet_stub.log"
-    echo "gs_stub       PID=$GS_PID  :$GAMESERVER_PORT          log=gs_stub.log"
+    echo "gs_stub CA    PID=$GS_PID  :$GAMESERVER_PORT          log=gs_stub.log"
+    echo "gs_stub CTF   PID=$GS_CTF_PID  :$GAMESERVER_PORT_CTF          log=gs_stub_ctf.log"
 else
-    echo "Starting stubs — Ctrl-C to stop both"
+    echo "Starting stubs — Ctrl-C to stop all"
     echo "  UberNet :$UBERNET_PORT/:$WEBSOCKET_PORT  ->  ubernet_stub.log"
-    echo "  GameSrv :$GAMESERVER_PORT          ->  gs_stub.log"
+    echo "  GameSrv :$GAMESERVER_PORT  CA            ->  gs_stub.log"
+    echo "  GameSrv :$GAMESERVER_PORT_CTF  CTF           ->  gs_stub_ctf.log"
     python3 ubernet_stub.py &  UBER_PID=$!
-    python3 gs_stub.py      &  GS_PID=$!
-    trap "echo; echo 'Stopping stubs...'; kill $UBER_PID $GS_PID 2>/dev/null; wait; exit 0" INT TERM
+    MB_GAME_MODE=0 GAMESERVER_PORT="$GAMESERVER_PORT" \
+        python3 gs_stub.py &  GS_PID=$!
+    MB_GAME_MODE=2 GAMESERVER_PORT="$GAMESERVER_PORT_CTF" MB_GS_LOG="$SCRIPTDIR/gs_stub_ctf.log" \
+        python3 gs_stub.py &  GS_CTF_PID=$!
+    trap "echo; echo 'Stopping stubs...'; kill $UBER_PID $GS_PID $GS_CTF_PID 2>/dev/null; wait; exit 0" INT TERM
     wait
 fi
