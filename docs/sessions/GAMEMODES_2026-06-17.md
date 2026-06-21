@@ -200,3 +200,62 @@ re-enter the region screen / re-login to refresh). Mode switch fully works.
 - Faction strings @0x915810/1c (gov=0, pirate=1). Teams via `world+0xf8[idx]`.
 - gs_stub MCO call sites: ~L1666 (create), L1849 Lobby(2), L1859 Match(3), L2206.
 - Lobby gametype art: `ui_lobby_gametype_{CA,CTF,SaD}.png`; `LOC0382 Show Gametype Info`.
+
+## s51 (2026-06-20/21) — CTF flags SPAWN + CARRY STATE MACHINE working
+
+Branch `gamemodes-carrier-ctf`, all server-authoritative in gs_stub.
+
+### Flag wire (Flag::Deserialize FUN_00439240) — VERIFIED in Ghidra
+No create block; handler starts at the dirty mask. dirty = plain LEB128
+(FUN_00411450); floats FUN_00411510; team/ref/state = ZIGZAG (FUN_00411410).
+Fields read in ASCENDING bit order:
+- 0x01  3f pos            -> obj+0x08   (free/dropped position)
+- 0x02  7f = quat4 + pos3 -> quat obj+0x90, pos obj+0xa0  (the at-base position)
+- 0x04  3f vel            -> obj+0xac
+- 0x08  1f               -> obj+0x14
+- 0x10  zz team          -> world+0x10c[team] picks He3 gov/pir model (same team
+                            table carriers/turrets use; 0=gov 1=pir)
+- 0x20  zz nid           -> world+0xc[nid] -> obj+0x11c (carried-by/base ref; UNUSED)
+- 0x40  zz state         -> obj+0xc0 (FUN_00438670 just stores it) = state enum
+- 0x80  1f -> obj+0x124 ; 0x100 zz uint -> obj+0x128
+
+### ★ POSITION MODEL (getter FUN_00438430, branches on state obj+0xc0)
+- state==0 (AT BASE)      -> render pos = obj+0xa0 (the 0x02 transform's pos half)
+- state==1 + obj+0xbc set -> render pos = the attached object's pos (UNUSED by us)
+- else (>=2)              -> render pos = obj+0x08 (the streamed 0x01 field)
+Ctor (FUN_00438120) defaults state=0 and obj+0xa0=0, so a flag sent with ONLY
+0x01 pos renders at ORIGIN (s51 first bug: both flags piled at world centre).
+Spawn fix: send 0x02 with the base position (dirty 0x13 = 0x01+0x02+0x10).
+
+### Driving the flag (gs_stub)
+- SPAWN  = `repl_create_flag` (CREATE, has objtype): dirty 0x13, state 0 @ base.
+- CARRY/DROP = `repl_flag_streamed`: state=2 + 0x01 pos, streamed each frame.
+- RETURN = `repl_flag_at_base`: state=0 + 0x02 base pos.
+- ★ UPDATES HAVE **NO OBJTYPE BYTE** (`[1][nid][dirty][fields]`), only CREATE does
+  (s51 second bug: leaving objtype in the update made the client read 7 as the
+  dirty mask and misparse → flag never moved though server-side pickup fired).
+  Mirrors `repl_update_ship_*`. type-1 to an existing nid = update (Deserialize).
+
+### State machine (_flag_tick, runs in the 60Hz _interp_emitter)
+base → carried (enemy ship within FLAG_PICKUP_RADIUS of the flag) →
+{capture: carrier within FLAG_CAPTURE_RADIUS of its OWN base AND own flag home →
+ score++ + flag home} OR {carrier dies/leaves → dropped} ; dropped → {FLAG_DROP_GRACE
+ float window} → {owning-team touch OR FLAG_RETURN_SECS timer → home} OR {enemy touch
+ → carried}. Proximity uses `_ship_pos` = last_render_pos (vecC HULL pos), NOT
+last_pos (=off74 aim point, diverges hundreds of units). Carried flag hung at
+FLAG_CARRY_OFFSET below the hull so the He3 model doesn't block the chase cam.
+`_flags_rt` shared across clients (like turrets); `_reset_flags()` on match-empty.
+
+### Also fixed: 2-client relay-before-create crash (not flag-specific)
+A client was alive+in _clients on connect, so the upsampler relayed an existing
+ship's UPDATE before the joiner got that ship's CREATE → crash. Added per-client
+`synced` (set after MP-sync) gating _broadcast_others/_broadcast_all.
+
+### TESTED (2 clients): pickup, carry, deposit/capture, drop-on-death, return — all
+work. Score does NOT yet show on the scoreboard (server tracks `_ctf_score` + logs).
+
+### NEXT — Milestone 2: scoreboard + win
+RE which MCO fields carry the per-team CTF capture score + the match-END state
+value, then wire `_ctf_score`/`CTF_CAPTURE_LIMIT` into `repl_mco_state` (team1/
+team2 = W+0x13c/0x140 are currently faction ids — confirm vs score). This also
+unblocks the CA win condition and should clean up the dropzone-ring indicators.
