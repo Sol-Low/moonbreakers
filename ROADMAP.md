@@ -22,6 +22,62 @@ Status legend: ✅ done · 🔜 next / quick win · ⬜ todo · 🟡 partial/app
 
 ---
 
+# Guide-derived gaps (community player guide, reviewed 2026-06-21)
+A community "how to play" guide for the original game supplies exact constants and
+mechanics we were guessing at. Items cross-ref the tracks below; **numbers here are
+authoritative game values to match**, not our current stub values.
+
+### Tuning constants to plug in (pure value swaps)
+| System | Guide value | Stub now | Where |
+|---|---|---|---|
+| Turret range | ~3 km from turret / 3.1 km from carrier | `TURRET_RANGE=2000` | gs_stub |
+| CTF win | first to **10** captures | `CTF_CAPTURE_LIMIT=3` | gs_stub |
+| Respawn | **waves every ~15 s** (not per-player) | `RESPAWN_DELAY=4.0` | gs_stub |
+| MG range | 800–900 m | flat `COMBAT_MAX_RANGE=9000` | per-weapon |
+| Fast cannon range | ~1500 m | flat | per-weapon |
+| Beam | ~2 km reach, **3.5 km/s**, **400** flat dmg | flat scale | per-weapon |
+| Rocket | flies 1.2–1.4 km, **200 m** remote-det radius | n/a | new |
+| Torpedo fireball | **500 m** radius on impact | n/a | new |
+| Bounty (single life) | 500→250, 800→500, 1500→1000 | none | new |
+
+### New combat mechanics (Track A)
+- ⬜ **Per-weapon-class damage model.** MG = flat; **cannons & rockets scale** (cannon by
+  target size/range, rocket ∝ target's current health). We use one flat `COMBAT_PRIMARY_SCALE`.
+- ⬜ **Kill credit / assist.** Last shot = kill; death within **30 s** of your damage = credit;
+  one assist + one claimer; ramming = no credit. Blocks Track B match rewards.
+- ⬜ **Bounty system** (thresholds above; HUD yellow triangle).
+- ⬜ **Rocket remote detonation** (same button launches & detonates). ⚠ Guide IDs this as the
+  "pure virtual method" crash vector: short-lived spawnable + 2 players + latency — relevant to
+  our shot-TTL / relay-before-create handling.
+- ⬜ **Projectiles shootable**: rockets absorb gunfire; missiles/torps die to *any* damage.
+- ⬜ **Torpedo rules**: 4–5 s arm fuse (useless before armed); **only weapon that damages carriers**;
+  advanced torps = 20% faster arm/fly, 10% longer life, 75% player dmg.
+- ❓ **Weapon heat** (overheat locks primary fire; per-ship capacity/dissipation). Likely client-side —
+  **verify it's not server-gated** before assuming free.
+- ⬜ **Afterburner speed boost** — currently no boost (`0x428` pinned 1.0, see
+  `ship-0x428-afterburner-mult` memory; field is dual-use with launch fling).
+
+### Scoring engine + game modes
+- ⬜ **Per-event scoring ledger** (kills/assists/turret/objective) → scoreboard + draw resolution.
+  Shared dependency for win conditions AND Track B rewards. We have only CTF capture counters.
+- ⬜ **Search & Destroy mode** (third mode): first to **70 kills**, timeout→higher score;
+  kill/assist **100**, turret **50**.
+- ⬜ **Carrier Assault scoring + carrier HP**: carrier dies to **15 armed torpedoes** (torpedo-only
+  damage); kill/assist **25**, turret **150**, torpedo-shot-down **100**, torpedo-hits-carrier **200**,
+  destroy-carrier **300**. (Carrier HP/death already flagged NEXT in memory — guide gives the numbers.)
+- ⬜ **CTF granular scoring**: steal **150**, pickup-in-space **100**, kill-carrier **75**,
+  non-carrier kill/assist **50**, capture **200**, turret **25** (return=25 but original never awards
+  it — do NOT replicate the quirk). Plus: flag carrier accel penalty + throttle capped 90% (stays 100%
+  if untouched); any touch on a dropped flag resets its auto-return timer (verify `_flag_tick`).
+
+### Turret behavior (Track E)
+- ⬜ **Target priority**: rockets/missiles **>** players **>** torpedoes (rockets = deliberate bait).
+- ⬜ **Lead only on linear motion** (non-linear flight = ~95% safe — the core dodge mechanic).
+- Layout confirm: 16 MG turrets (3×4 faces + 2×2 sides) + 4 interior **beam** turrets (anti-spawn-camp);
+  reinforces the open per-bone TYPE work. Turrets don't respawn once destroyed.
+
+---
+
 # Track A — In-match gameplay (combat)
 Turns the tech demo into an actual fight. **v1 works** (s39–s41, 2026-06-08/09,
 LAN-verified): damage, death and respawn function, but weapons are rough.
