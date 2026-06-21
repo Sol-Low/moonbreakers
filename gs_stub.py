@@ -167,6 +167,45 @@ def repl_create_turret(net_id, type_idx=0, faction=0, pos=(0.0, 0.0, 0.0),
         payload += struct.pack("<f", f)
     return vle(1) + vle(net_id) + vle(OBJ_TURRET) + payload
 
+def repl_create_flag(net_id, team=0, pos=(0.0, 0.0, 0.0),
+                     orient=(0.0, 0.0, 0.0, 1.0)):
+    """CTF flag create (obj_type=7). The CTF "flag" is the He3 payload model;
+    the team byte picks the gov/pir variant. Flag::Deserialize (vtable[5] =
+    FUN_00439240) decoded 2026-06-20 via GhydraMCP. NO create block — the
+    handler starts straight at the dirty mask:
+
+      [VLE dirty]                                  (FUN_00411450, plain LEB128)
+      (dirty&0x01) [3×f32 px,py,pz]  -> obj+0x08   (free/dropped position)
+      (dirty&0x02) [7×f32 = quat(4)+pos(3)]        (quat -> obj+0x90; pos -> obj+0xa0)
+      (dirty&0x04) [3×f32]           -> obj+0xac   (velocity)
+      (dirty&0x08) [1×f32]           -> obj+0x14
+      (dirty&0x10) [zz team]         -> world+0x10c[team] (picks He3 gov/pir model;
+                                        team<0 = no team. ZIGZAG, FUN_00411410)
+      (dirty&0x20) [zz nid]          -> world+0xc[nid] -> obj+0x11c (carried-by/base ref)
+      (dirty&0x40) [zz state]        -> obj+0xc0  (AUFlagShadowState enum)
+      (dirty&0x80) [1×f32]           -> obj+0x124
+      (dirty&0x100)[zz uint]         -> obj+0x128
+
+    ★ POSITION MODEL (getter FUN_00438430, branches on the state enum obj+0xc0):
+      state==0 (AT BASE) -> render pos = obj+0xa0 (the pos half of the 0x02 field)
+      state==1 + base set -> render pos = the attached base/carrier's pos
+      else (dropped/loose) -> render pos = obj+0x08 (the 0x01 field)
+    The ctor defaults state=0, so a flag with ONLY the 0x01 pos renders at the
+    uninitialised obj+0xa0 = origin (s51 bug: both flags piled at world centre).
+    Fix: send 0x02 with the base position in its pos half so the at-base render
+    places it correctly. So spawn = dirty 0x13 (0x01 + 0x02 + 0x10):
+      0x01 pos      (also fills obj+0x08 in case it's later dropped)
+      0x02 quat+pos (quat=orient, pos=base position -> drives the at-base render)
+      0x10 team     (He3 gov/pir model)
+    Fields read in ASCENDING bit order, so payload order follows the bits."""
+    dirty = 0x13                          # 0x01 pos + 0x02 transform + 0x10 team
+    payload = vle(dirty)
+    payload += struct.pack("<3f", *pos)            # 0x01 free/dropped position
+    payload += struct.pack("<4f", *orient)         # 0x02a quaternion -> obj+0x90
+    payload += struct.pack("<3f", *pos)            # 0x02b at-base position -> obj+0xa0
+    payload += zigzag(team)                        # 0x10 team -> He3 model
+    return vle(1) + vle(net_id) + vle(OBJ_FLAG) + payload
+
 def repl_create_rock(net_id, spec_sel=1, pos=(0.0, 0.0, 0.0),
                      quat=(0.0, 0.0, 0.0, 1.0), scale=(1.0, 1.0, 1.0)):
     """Asteroid/rock create (obj_type=2). Rock::Deserialize (vtable[5]=0x48aaf0,
@@ -1082,6 +1121,36 @@ def _build_turret_registry():
 
 TURRETS = _build_turret_registry()
 
+# ── CTF flags (s51, 2026-06-20) ─────────────────────────────────────────────────
+# CTF "flag" = the He3 payload (obj_type 7). One per carrier; the team byte picks
+# the gov/pir model. Wire decoded from Flag::Deserialize (FUN_00439240) — see
+# repl_create_flag(). FIRST live test, so guarded like the turrets were:
+#   1. world+0x10c[team] must be a live team — flags spawn AFTER the carriers, and
+#      teams 0/1 are already proven good (turrets index the same table).
+#   2. obj_type 7 factory (ctor FUN_00438120) registers into world+0x1fc; no create
+#      block, so a wrong dirty mask just mis-reads fields — watch for silent no-spawn.
+# Only spawned in Capture-the-Flag mode (this gs_stub instance runs MB_GAME_MODE=2).
+SPAWN_FLAGS   = (GAME_MODE == MODE_CAPTURE_THE_FLAG)
+NID_FLAG_BASE = 800          # clear of turrets(700..) / tracers(600) / rocks(200..)
+# Flag spawn point relative to its carrier (carrier-LOCAL, Z up). Real flag bone not
+# yet extracted from the .papa — start above the deck so it's unmistakably visible,
+# then refine to the true spawn bone once it renders. Tweakable.
+FLAG_BASE_OFFSET = (0.0, 0.0, 200.0)
+
+def _build_flag_registry():
+    """nid -> {pos(world), team}. One flag per carrier (gov team 0, pir team 1),
+    positioned at that carrier's world pos + FLAG_BASE_OFFSET."""
+    reg = {}
+    ox, oy, oz = FLAG_BASE_OFFSET
+    groups = [(GOV_CARRIER_POS, 0)]
+    if PIRATE_CARRIER:
+        groups.append((PIRATE_CARRIER_POS, 1))
+    for i, ((cx, cy, cz), team) in enumerate(groups):
+        reg[NID_FLAG_BASE + i] = {"pos": (cx + ox, cy + oy, cz + oz), "team": team}
+    return reg
+
+FLAGS = _build_flag_registry()
+
 # ── Multiplayer: shared client registry + relay (s22) ───────────────────────────
 # Each connection = one player in ONE shared match. The static world (MCO, skybox,
 # carriers, rocks, dummies) is deterministic and recreated identically per connection
@@ -1286,6 +1355,12 @@ class ClientState:
         self.deployed = False
         self.spawn_pos = None
         self.alive = True
+        # s51: relay-eligibility gate. A client is `alive` the instant it connects, but
+        # it must NOT receive relayed remote-ship/world messages until it has been
+        # introduced to those objects (the MP-sync step). Otherwise the 60Hz upsampler
+        # relays an existing ship's UPDATE (its rship net_id) before this client got that
+        # ship's CREATE -> client crashes on an unknown net_id. Set True after MP sync.
+        self.synced = False
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
@@ -1339,7 +1414,9 @@ def _broadcast_others(cl, msg):
     if not MULTIPLAYER:
         return
     with _clients_lock:
-        others = [c for c in _clients if c is not cl and c.alive]
+        # s51: only relay to clients past MP-sync (synced) — an un-introduced joiner
+        # would get an UPDATE for a remote rship it has no CREATE for and crash.
+        others = [c for c in _clients if c is not cl and c.alive and c.synced]
     for c in others:
         try:
             send_msg(c.conn, msg)
@@ -1349,7 +1426,9 @@ def _broadcast_others(cl, msg):
 def _broadcast_all(msg):
     """Send a framed message to EVERY connected client (shared world objects: turrets)."""
     with _clients_lock:
-        cs = [c for c in _clients if c.alive]
+        # s51: gate on synced too — a joiner mid-setup may not yet hold the shared
+        # object (e.g. turret) a death/FX message targets.
+        cs = [c for c in _clients if c.alive and c.synced]
     for c in cs:
         try:
             send_msg(c.conn, msg)
@@ -1743,6 +1822,18 @@ def handle(conn, addr):
                 f"(nid {min(TURRETS)}..{max(TURRETS)})")
             time.sleep(0.3)
 
+        # Step 4b3: CTF flags (obj_type=7) — one He3 payload per carrier, team byte
+        # picks the gov/pir model. Only in Capture-the-Flag mode (SPAWN_FLAGS gates on
+        # GAME_MODE). Spawned AFTER the carriers so world+0x10c[team] is populated.
+        if SPAWN_FLAGS:
+            for fnid in sorted(FLAGS):
+                f = FLAGS[fnid]
+                fmsg = repl_create_flag(fnid, team=f["team"], pos=f["pos"])
+                log(f"  [repl] creating Flag net_id={fnid} team={f['team']} "
+                    f"pos={f['pos']}: {fmsg.hex()}")
+                send_msg(conn, fmsg)
+            time.sleep(0.3)
+
         # Step 4c: build a rock-field-style environment (obj_type=2 Rock), mirroring
         # the real server factory's recipe: a wide, vertically-thin asteroid SLAB
         # (no moons mixed in) plus a few large moons placed separately and far out.
@@ -1864,6 +1955,11 @@ def handle(conn, addr):
                     log(f"  [mp] -> slot{cl.slot}: remote ship rnid={c.rship}")
             _broadcast_others(cl, _player_create_msg(cl.rplayer, cl.name, cl.carrier_idx))
             log(f"  [mp] announced player {cl.name!r} rnid={cl.rplayer} to {len(others)} other(s)")
+        # s51: this client now knows every existing remote ship/player -> it is safe to
+        # receive relayed updates. Set AFTER the introduction (and unconditionally, so a
+        # single-client / MULTIPLAYER-off run still gets shared-world _broadcast_all FX).
+        with _clients_lock:
+            cl.synced = True
 
         # Step 7: MCO world-state. The HumanUI screen state machine expects the
         # phase progression Idle->Lobby->Match (each transition fires
