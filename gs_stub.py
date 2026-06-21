@@ -206,6 +206,30 @@ def repl_create_flag(net_id, team=0, pos=(0.0, 0.0, 0.0),
     payload += zigzag(team)                        # 0x10 team -> He3 model
     return vle(1) + vle(net_id) + vle(OBJ_FLAG) + payload
 
+# Flag state enum (obj+0xc0, set by the 0x40 field; read by the position getter
+# FUN_00438430). 0 = AT BASE -> render pos = obj+0xa0 (the 0x02 transform's pos half).
+# Non-zero (and no live attach object at obj+0xbc) -> render pos = obj+0x08 (the streamed
+# 0x01 field). We drive carried+dropped flags by streaming obj+0x08 each frame, so any
+# non-zero state works; 2 keeps clear of the engine's own 0/1 (base/attached) meanings.
+STATE_FLAG_BASE = 0
+STATE_FLAG_FREE = 2
+
+def repl_flag_streamed(net_id, pos, state=STATE_FLAG_FREE):
+    """Type-1 flag UPDATE that places the flag at a SERVER-STREAMED world position
+    (carried by a ship, or dropped in space). type-1 to an EXISTING net_id is an
+    update -> Flag::Deserialize re-applies the dirty fields. NOTE: an UPDATE has NO
+    objtype byte (only CREATE does) — the client dispatches by "net_id already exists".
+    state!=0 makes the getter render at obj+0x08 (our streamed pos). dirty 0x41 = 0x01
+    pos + 0x40 state."""
+    return vle(1) + vle(net_id) + vle(0x41) + struct.pack("<3f", *pos) + zigzag(state)
+
+def repl_flag_at_base(net_id, home, orient=(0.0, 0.0, 0.0, 1.0)):
+    """Type-1 flag UPDATE (no objtype byte) returning the flag to its base: state 0 ->
+    the getter renders at obj+0xa0 (the pos half of the 0x02 transform), so resend the
+    0x02 base position. dirty 0x42 = 0x02 quat+pos + 0x40 state(=0)."""
+    return (vle(1) + vle(net_id) + vle(0x42) + struct.pack("<4f", *orient)
+            + struct.pack("<3f", *home) + zigzag(STATE_FLAG_BASE))
+
 def repl_create_rock(net_id, spec_sel=1, pos=(0.0, 0.0, 0.0),
                      quat=(0.0, 0.0, 0.0, 1.0), scale=(1.0, 1.0, 1.0)):
     """Asteroid/rock create (obj_type=2). Rock::Deserialize (vtable[5]=0x48aaf0,
@@ -1151,6 +1175,60 @@ def _build_flag_registry():
 
 FLAGS = _build_flag_registry()
 
+# ── CTF flag STATE MACHINE (s51) ────────────────────────────────────────────────
+# Server-authoritative, like everything else. gs_stub owns each flag's position +
+# state; the client just renders what we stream (type-1 Flag::Deserialize updates).
+# A flag belongs to a team and sits at that team's base. The ENEMY steals it by
+# flying near it, carries it (the flag follows their ship), and CAPTURES by bringing
+# it back to their OWN base while their own flag is home. On the carrier's death the
+# flag DROPS in space and auto-returns after a timer (or instantly if a teammate of
+# the owning team touches it). Proximity is measured against each ship's last known
+# world pos (cl.last_pos, the off74 field gs_stub already tracks for hit-tests).
+FLAG_PICKUP_RADIUS  = 180.0   # enemy ship within this of the flag -> pickup
+FLAG_CAPTURE_RADIUS = 350.0   # carrier within this of its OWN base -> capture
+FLAG_RETURN_RADIUS  = 180.0   # owning-team ship within this of a dropped flag -> return
+FLAG_RETURN_SECS    = 30.0    # a dropped flag auto-returns after this long untouched
+FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long before it can
+                              # be returned/re-grabbed — so killing the carrier leaves a
+                              # visible dropped flag instead of an instant teammate-return.
+# Carried-flag offset from the ship hull, WORLD space (Z up). The He3 payload at the hull
+# centre sits right in the chase-cam's view; drop it below the ship so it stops blocking
+# the screen. Tune freely (refine to ship-local once a good magnitude is found).
+FLAG_CARRY_OFFSET   = (0.0, 0.0, -80.0)
+CTF_CAPTURE_LIMIT   = 3       # first team to this many captures wins
+_ctf_score = {0: 0, 1: 0}     # team -> captures (0=gov, 1=pir)
+
+def _team_base(team):
+    return GOV_CARRIER_POS if team == 0 else PIRATE_CARRIER_POS
+
+def _dist2(a, b):
+    return (a[0]-b[0])**2 + (a[1]-b[1])**2 + (a[2]-b[2])**2
+
+class FlagRuntime:
+    """Live state for one flag (shared across all clients, like turrets)."""
+    def __init__(self, nid, team, home):
+        self.nid = nid
+        self.team = team            # the team this flag BELONGS to (0=gov, 1=pir)
+        self.home = home            # base world pos
+        self.state = "base"         # base | carried | dropped
+        self.carrier = None         # ClientState carrying it (an enemy of self.team)
+        self.pos = home             # current world pos
+        self.drop_t = 0.0           # monotonic time it was dropped (return timer)
+
+    def msg(self):
+        """The wire update reflecting the current runtime state."""
+        if self.state == "base":
+            return repl_flag_at_base(self.nid, self.home)
+        return repl_flag_streamed(self.nid, self.pos)   # carried / dropped
+
+_flags_rt = {nid: FlagRuntime(nid, f["team"], f["pos"]) for nid, f in FLAGS.items()}
+
+def _reset_flags():
+    """Return every flag home + zero the score (call when a match empties)."""
+    for fr in _flags_rt.values():
+        fr.state, fr.carrier, fr.pos = "base", None, fr.home
+    _ctf_score[0] = _ctf_score[1] = 0
+
 # ── Multiplayer: shared client registry + relay (s22) ───────────────────────────
 # Each connection = one player in ONE shared match. The static world (MCO, skybox,
 # carriers, rocks, dummies) is deterministic and recreated identically per connection
@@ -1660,6 +1738,75 @@ def _sample_at(samples, t):
             return pos, _nlerp(q0, q1, a)
     return samples[-1][1], samples[-1][2]
 
+def _ship_pos(c):
+    """Hull world position (vecC) for proximity/flag-follow — NOT last_pos (=off74 aim
+    point, which diverges hundreds of units from the hull)."""
+    return c.last_render_pos or c.last_pos
+
+def _flag_tick(now):
+    """Drive the CTF flag state machine one step + stream each flag's position.
+    Called every emitter frame. Server-authoritative; broadcasts type-1 flag updates
+    to all (synced) clients. Returns quietly when not in CTF mode."""
+    if not SPAWN_FLAGS:
+        return
+    with _clients_lock:
+        ships = [c for c in _clients
+                 if c.alive and c.deployed and _ship_pos(c) is not None]
+    for fr in _flags_rt.values():
+        prev_state = fr.state
+
+        if fr.state == "carried":
+            cr = fr.carrier
+            crp = _ship_pos(cr) if cr is not None else None
+            if cr is None or not cr.alive or not cr.deployed or crp is None:
+                fr.state, fr.pos, fr.carrier, fr.drop_t = "dropped", fr.pos, None, now
+                log(f"  [ctf] flag {fr.nid} (team {fr.team}) DROPPED at {fr.pos}")
+            else:
+                ox, oy, oz = FLAG_CARRY_OFFSET           # hang it below the ship, off-camera
+                fr.pos = (crp[0]+ox, crp[1]+oy, crp[2]+oz)
+                own = cr.carrier_idx                     # carrier's OWN team
+                own_flag = next((g for g in _flags_rt.values() if g.team == own), None)
+                at_own_base = _dist2(crp, _team_base(own)) < FLAG_CAPTURE_RADIUS**2
+                if at_own_base and own_flag is not None and own_flag.state == "base":
+                    _ctf_score[own] += 1
+                    log(f"  [ctf] CAPTURE! team {own} ({cr.name}) -> score "
+                        f"{_ctf_score[0]}-{_ctf_score[1]}")
+                    fr.state, fr.carrier, fr.pos = "base", None, fr.home
+                    # win check (score wire / match-end = milestone 2)
+                    if _ctf_score[own] >= CTF_CAPTURE_LIMIT:
+                        log(f"  [ctf] team {own} WINS ({_ctf_score[own]} captures)")
+
+        elif fr.state == "base":
+            for c in ships:
+                if c.carrier_idx != fr.team and _dist2(_ship_pos(c), fr.home) < FLAG_PICKUP_RADIUS**2:
+                    fr.state, fr.carrier = "carried", c
+                    log(f"  [ctf] flag {fr.nid} (team {fr.team}) PICKED UP by {c.name} "
+                        f"(team {c.carrier_idx})")
+                    break
+
+        elif fr.state == "dropped":
+            # Grace window: the flag just floats, neither returnable nor grabbable, so a
+            # close-range kill leaves a visible dropped flag instead of snapping home.
+            if now - fr.drop_t >= FLAG_DROP_GRACE:
+                picked = returned = False
+                for c in ships:
+                    d2 = _dist2(_ship_pos(c), fr.pos)
+                    if c.carrier_idx == fr.team and d2 < FLAG_RETURN_RADIUS**2:
+                        returned = True; break
+                    if c.carrier_idx != fr.team and d2 < FLAG_PICKUP_RADIUS**2:
+                        fr.state, fr.carrier, picked = "carried", c, True
+                        log(f"  [ctf] flag {fr.nid} re-grabbed by {c.name}")
+                        break
+                if returned or (not picked and now - fr.drop_t > FLAG_RETURN_SECS):
+                    fr.state, fr.carrier, fr.pos = "base", None, fr.home
+                    log(f"  [ctf] flag {fr.nid} (team {fr.team}) RETURNED to base")
+
+        # Stream the flag's position. While carried it must update every frame to
+        # follow the ship; at base/dropped a single update on the transition suffices,
+        # but re-sending is cheap and keeps late/again-synced clients consistent.
+        if fr.state == "carried" or fr.state != prev_state:
+            _broadcast_all(fr.msg())
+
 def _interp_emitter():
     """Emit a smooth interpolated transform for every remote ship at MP_UPSAMPLE_HZ,
     rendered INTERP_DELAY in the past (interpolate between two real ~14Hz samples instead
@@ -1714,6 +1861,8 @@ def _interp_emitter():
                                 log(f"  [emit] -> rship={cl.rship} ({cl.name}) {e[1]} emits "
                                     f"rot_deg/emit avg/max={e[2]/e[1]:.2f}/{e[3]:.2f}")
                                 etel[cl.slot] = [quat, 0, 0.0, 0.0]
+            # CTF: advance the flag state machine + stream flag positions each frame.
+            _flag_tick(loop_t)
         except Exception as e:
             log(f"  [interp] emitter error: {e}")
         slp = period - (time.monotonic() - loop_t)
@@ -1832,6 +1981,11 @@ def handle(conn, addr):
                 log(f"  [repl] creating Flag net_id={fnid} team={f['team']} "
                     f"pos={f['pos']}: {fmsg.hex()}")
                 send_msg(conn, fmsg)
+                # Mid-match joiner: the create always places the flag at base; if it's
+                # currently carried/dropped, correct it with the live runtime update.
+                fr = _flags_rt.get(fnid)
+                if fr is not None and fr.state != "base":
+                    send_msg(conn, fr.msg())
             time.sleep(0.3)
 
         # Step 4c: build a rock-field-style environment (obj_type=2 Rock), mirroring
@@ -2438,6 +2592,14 @@ def handle(conn, addr):
             if cl in _clients:
                 _clients.remove(cl)
             _used_slots.discard(cl.slot)   # free the slot for reuse
+            empty = not _clients
+        # If this client was carrying a flag, hand it off: drop it where they were so
+        # the state machine can return/re-grab it (else it'd stay "carried" by a ghost).
+        for fr in _flags_rt.values():
+            if fr.carrier is cl:
+                fr.state, fr.carrier, fr.drop_t = "dropped", None, time.monotonic()
+        if empty and SPAWN_FLAGS:
+            _reset_flags()             # fresh match next time -> flags home, score 0
         if DESTROY_ON_DISCONNECT:
             # s42: drop the leaver's objects on the remaining clients (ship first,
             # then player — the ship references its owner).
