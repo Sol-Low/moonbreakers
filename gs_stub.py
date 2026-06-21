@@ -582,6 +582,12 @@ def repl_turret_orient(turret_nid, quat):
 def _cross(a, b):
     return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
 
+def _qrot(q, v):
+    """Rotate vec3 v by quaternion q=(x,y,z,w). (v + 2w(q×v) + 2 q×(q×v).)"""
+    x, y, z, w = q
+    tx = 2.0*(y*v[2]-z*v[1]); ty = 2.0*(z*v[0]-x*v[2]); tz = 2.0*(x*v[1]-y*v[0])
+    return (v[0]+w*tx+(y*tz-z*ty), v[1]+w*ty+(z*tx-x*tz), v[2]+w*tz+(x*ty-y*tx))
+
 def _norm(v):
     l = math.sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]) or 1.0
     return (v[0]/l, v[1]/l, v[2]/l)
@@ -1173,10 +1179,36 @@ TURRET_FIRE           = True
 TURRET_AIM_TARGET    = True     # send the dirty&0x10 target REF (repl_turret_target). Doesn't drive
                                 # the barrel (aim is +0x10c), but it's part of the full retail fire
                                 # state the client tick reads when firing (turret+0x14c). Per-recipient.
-TURRET_RANGE         = 2200.0   # engage radius (world units); < CARRIER_SEPARATION so no spawn-camp
-TURRET_DMG           = 15.0     # MG (heavy) damage per volley (many turrets can be in range)
-TURRET_DMG_HANGAR    = 40.0     # LASER (hangar/interior) damage per volley — high, anti-spawn-camp
-TURRET_FIRE_PERIOD   = 1.5      # seconds between volleys (per turret)
+TURRET_RANGE         = 2000.0   # heavy/MG engage radius (world units); < CARRIER_SEPARATION
+TURRET_RANGE_HANGAR  = 600.0    # interior/hangar LASER engage radius — SHORT (close-in defense,
+                                # high dmg up close, doesn't reach out across the map)
+# s50: LINE-OF-SIGHT gate. A turret physically can't aim through its own hull, so it only engages
+# players in its mount's FORWARD hemisphere/cone (the barrel's resting direction = the mount quat
+# applied to the barrel-local axis = "outward" from the hull, stored per-turret as "outward").
+# Blocks the through-the-ship firing the side + interior/hangar turrets were doing. Player must
+# satisfy dot(dir_to_player, outward) >= TURRET_FOV_COS. (Doesn't yet occlude rocks / the OTHER
+# carrier — hull-facing is the dominant case the user reported.)
+TURRET_LOS           = True
+TURRET_FOV_DEG       = 80.0     # hull turrets: half-angle of the engage cone around the outward
+                                # hull-face normal (can't fire back through the ship)
+TURRET_FOV_COS       = math.cos(math.radians(TURRET_FOV_DEG))
+# Interior/hangar turrets face INWARD (toward the bay/carrier center) to defend the hangar — a
+# player flying INTO the bay is on the inboard side. Wider cone so they cover the bay volume.
+TURRET_FOV_DEG_HANGAR = 110.0
+TURRET_FOV_COS_HANGAR = math.cos(math.radians(TURRET_FOV_DEG_HANGAR))
+# s50: damage is now DPS (per-second), applied in small ticks and SCALED BY ACCURACY so it tracks
+# the visual — when the client's bullets clearly miss (player dodging / at range) little damage
+# lands; point-blank on-target = full. (Was a flat per-1.5s volley regardless of hits = "hitscan"
+# feel.) DPS values ~match the old volley feel: 15/1.5s≈10 dps MG, 40/1.5s≈27 dps laser.
+TURRET_DPS           = 10.0     # MG (heavy) damage per second of accurate sustained fire
+TURRET_DPS_HANGAR    = 27.0     # LASER (hangar/interior) dps — high, anti-spawn-camp
+TURRET_AIM_PERIOD    = 0.2      # aim/track + fire-flag update cadence (fast => barrel follows the
+                                # moving player so the client's bullets actually lead onto them)
+TURRET_DMG_PERIOD    = 0.6      # how often server-auth damage is applied (coarser than aim so the
+                                # HUD damage indicator isn't spammed); dmg = dps * elapsed * accuracy
+TURRET_ACC_MIN       = 0.08     # floor accuracy at max range (bullets mostly miss but a trickle lands)
+TURRET_ACC_FALLOFF   = 1.6      # accuracy = max(ACC_MIN, (1 - d/RANGE) ** FALLOFF); >1 = sharper
+                                # drop with distance, matching how MG spread widens downrange
 TURRET_SPAWN_GRACE   = 3.0      # don't fire at a player within this many seconds of (re)deploy
 TURRET_VISIBLE_SHOT  = False    # spawn a NetPersistentShot projectile turret->target. s49 RE
                                 # RETRACTS the old "owner/shooter=-1 crashes" claim (the 0x559484
@@ -1207,6 +1239,20 @@ def _turret_world_up(ox, oz):
         return (1.0 if ox > 0.0 else -1.0, 0.0, 0.0)
     return (0.0, 0.0, 1.0)
 
+def _turret_outward(ox, oy, oz):
+    """Approx hull-outward normal at a turret = the carrier-box FACE it sits on (the dominant axis
+    of its carrier-local offset, scaled by the hull half-extents). Side turrets -> ±X, fore/aft ->
+    ±Y, top/bottom -> ±Z; corner turrets pick the strongest face. Used for the LOS engage cone so a
+    turret can't fire through its own hull. (Resting BARREL dir from the mount quat is NOT the hull
+    normal — many barrels rest pointing fore/aft — so we derive it from position, not orientation.)"""
+    Hx, Hy, Hz = 453.0, 787.0, 192.0          # carrier hull half-extents (turret envelope)
+    rx, ry, rz = abs(ox)/Hx, abs(oy)/Hy, abs(oz)/Hz
+    if rx >= ry and rx >= rz:
+        return (1.0 if ox >= 0 else -1.0, 0.0, 0.0)
+    if ry >= rz:
+        return (0.0, 1.0 if oy >= 0 else -1.0, 0.0)
+    return (0.0, 0.0, 1.0 if oz >= 0 else -1.0)
+
 def _turret_is_hangar(oy):
     """Classify a turret bone as hangar/interior (laser, indestructible) by its carrier-LOCAL Y.
     The 4 hangar mounts per carrier are the ONLY ones at Y~=-339.42 (front port/starboard hangar
@@ -1230,8 +1276,14 @@ def _build_turret_registry():
                         "world_up": _turret_world_up(ox, oz),
                         "type": TURRET_TYPE_HANGAR if hangar else TURRET_TYPE_HEAVY,
                         "indestructible": hangar,
-                        "dmg": TURRET_DMG_HANGAR if hangar else TURRET_DMG,
-                        "shot_pool": TURRET_SHOT_POOL_LASER if hangar else TURRET_SHOT_POOL_MG}
+                        "dps": TURRET_DPS_HANGAR if hangar else TURRET_DPS,
+                        "range": TURRET_RANGE_HANGAR if hangar else TURRET_RANGE,
+                        "shot_pool": TURRET_SHOT_POOL_LASER if hangar else TURRET_SHOT_POOL_MG,
+                        # engage direction + cone for the LOS gate (TURRET_LOS). Hull turrets face
+                        # OUTWARD (hull-face normal); interior/hangar face INWARD toward the bay
+                        # center (defend the hangar) with a wider cone.
+                        "outward": _norm((-ox, -oy, -oz)) if hangar else _turret_outward(ox, oy, oz),
+                        "fov_cos": TURRET_FOV_COS_HANGAR if hangar else TURRET_FOV_COS}
             nid += 1
     return reg
 
@@ -1566,15 +1618,23 @@ def _combat_hit_turrets(shooter, total_dmg):
         log(f"  [turret] {shooter.name} aim MISS (nearest turret {best} dist={best_d:.0f} "
             f"> {TURRET_HIT_RADIUS:.0f}; aim={tuple(round(v) for v in aim)})")
 
+def _turret_accuracy(d, rng):
+    """Fraction of sustained fire that lands at range `d` (vs this turret's max `rng`) — scales
+    turret damage so it tracks the visual (bullets spread + lead-error more downrange). 1.0
+    point-blank -> TURRET_ACC_MIN at/over max range. accuracy = max(MIN, (1 - d/rng) ** FALLOFF)."""
+    frac = 1.0 - d / rng
+    return TURRET_ACC_MIN if frac <= 0.0 else max(TURRET_ACC_MIN, frac ** TURRET_ACC_FALLOFF)
+
 def _turret_ai_loop():
-    """Offensive turrets — server-driven (the client never simulates turret fire). Every
-    TURRET_FIRE_PERIOD each LIVE turret targets the nearest ENEMY-faction player in range:
-    deals server-authoritative damage + spawns a visible projectile turret->target for all
-    clients. Turret faction F shoots players whose carrier_idx != F (gov turret 0 -> pirate
-    players idx 1, & vice versa)."""
+    """Offensive turrets — server-driven (the client renders the fire from its own weapon tick).
+    Runs every TURRET_AIM_PERIOD: each LIVE turret tracks the nearest ENEMY-faction player in range
+    (stream aim +0x10c + target +0x14c + fire flag +0x170 so the client auto-fires its real weapon).
+    Server-authoritative damage is applied every TURRET_DMG_PERIOD, SCALED BY ACCURACY (distance) so
+    it matches the visual instead of flat 'hitscan' chip. Turret faction F shoots carrier_idx != F."""
     shot_seq = 0
+    last_dmg_t = time.monotonic()
     while True:
-        time.sleep(TURRET_FIRE_PERIOD)
+        time.sleep(TURRET_AIM_PERIOD)
         if not (COMBAT_ENABLED and SPAWN_TURRETS and TURRET_OFFENSIVE):
             continue
         if TURRET_AIM_DEBUG:
@@ -1585,20 +1645,22 @@ def _turret_ai_loop():
                         continue
                 _broadcast_all(repl_turret_orient(tnid, TURRET_AIM_DEBUG_QUAT))
             continue
-        if TURRET_FIRE_DEBUG:
-            # Probe: set the +0x170 firing-flag candidate on EVERY live turret; no targeting/damage.
-            for tnid in TURRETS:
-                with _turret_lock:
-                    if _turret_hp.get(tnid, 0.0) <= 0.0:
-                        continue
-                _broadcast_all(repl_turret_fireflag(tnid, True))
-            continue
         now = time.monotonic()
+        do_damage = (now - last_dmg_t) >= TURRET_DMG_PERIOD
+        dmg_dt = now - last_dmg_t
         with _clients_lock:
             players = [c for c in _clients if c.alive and c.deployed
                        and (c.last_render_pos or c.last_pos)
                        and (now - c.deploy_t) >= TURRET_SPAWN_GRACE]   # respawn grace
         if not players:
+            # No targets: cease fire on any turret still firing (don't leave +0x170 stuck on).
+            if TURRET_FIRE:
+                for tnid in list(_turret_firing):
+                    if _turret_firing.get(tnid):
+                        _turret_firing[tnid] = False
+                        _broadcast_all(repl_turret_fireflag(tnid, False))
+            if do_damage:
+                last_dmg_t = now
             continue
         for tnid, t in TURRETS.items():
             with _turret_lock:
@@ -1607,17 +1669,26 @@ def _turret_ai_loop():
             tpos, fac = t["pos"], t["faction"]
             best = None
             best_d = None
+            outward = t.get("outward")
+            fov_cos = t["fov_cos"]
+            trange = t["range"]
             for c in players:
                 if c.carrier_idx == fac:           # same team -> friendly
                     continue
                 ppos = c.last_render_pos or c.last_pos
                 d = math.dist(tpos, ppos)
-                if d <= TURRET_RANGE and (best_d is None or d < best_d):
+                if d > trange:
+                    continue
+                if TURRET_LOS and outward and d > 1e-3:
+                    # facing/LOS: player must be in the mount's forward cone (else hull blocks).
+                    dirx = ((ppos[0]-tpos[0])/d, (ppos[1]-tpos[1])/d, (ppos[2]-tpos[2])/d)
+                    if (dirx[0]*outward[0] + dirx[1]*outward[1] + dirx[2]*outward[2]) < fov_cos:
+                        continue                   # outside the engage cone -> no line of sight
+                if best_d is None or d < best_d:
                     best_d, best, best_pos = d, c, ppos
             if TURRET_AIM and best is not None:
-                # Swing the model to face the victim by streaming its orientation (+0x10c).
-                # World-space => identical on every client, so broadcast. The client slerps
-                # between updates so the ~per-volley cadence still reads as a smooth track.
+                # Swing the model to face the victim by streaming its orientation (+0x10c) every
+                # tick (fast => smooth track; world-space => broadcast; client slerps between).
                 _broadcast_all(repl_turret_orient(
                     tnid, _aim_quat(tpos, best_pos, world_up=t.get("world_up"))))
                 if TURRET_AIM_TARGET:   # also set the target ref (per-recipient) — full fire state
@@ -1635,7 +1706,13 @@ def _turret_ai_loop():
                     _broadcast_all(repl_turret_fireflag(tnid, want))
             if best is None:
                 continue
-            apply_damage(best, t["dmg"], best_pos, attacker=None)   # server-auth (per-type dmg)
+            if do_damage:                          # server-auth damage, scaled by accuracy
+                acc = _turret_accuracy(best_d, trange)
+                dmg = t["dps"] * dmg_dt * acc
+                apply_damage(best, dmg, best_pos, attacker=None)
+                if COMBAT_DIAG:
+                    log(f"  [turret] {tnid} (fac{fac},{'laser' if t['indestructible'] else 'mg'}) "
+                        f"-> {best.name} d={best_d:.0f} acc={acc:.2f} -{dmg:.1f} (hp {best.hp:.0f})")
             if TURRET_VISIBLE_SHOT:
                 dx = tuple(best_pos[i] - tpos[i] for i in range(3))
                 dlen = math.sqrt(sum(v * v for v in dx)) or 1.0
@@ -1660,9 +1737,8 @@ def _turret_ai_loop():
                         log(f"  [turret] shot -> slot{c.slot} failed: {e}")
                 threading.Timer(TURRET_SHOT_TTL,
                                 lambda n=snid: _broadcast_all(repl_destroy(n))).start()
-            if COMBAT_DIAG:
-                log(f"  [turret] {tnid} (fac{fac},{'laser' if t['indestructible'] else 'mg'}) "
-                    f"FIRE -> {best.name} d={best_d:.0f} -{t['dmg']:.0f} (hp {best.hp:.0f})")
+        if do_damage:
+            last_dmg_t = now
 
 def _ray_sphere_hit(origin, direction, center, radius, max_range):
     """True if the ray from `origin` along `direction` passes within `radius` of `center`
@@ -2638,7 +2714,7 @@ def main():
     if SPAWN_TURRETS and TURRET_OFFENSIVE:
         threading.Thread(target=_turret_ai_loop, daemon=True).start()
         log(f"[*] turret AI: {len(TURRETS)} turrets, range {TURRET_RANGE:.0f}, "
-            f"{TURRET_DMG:.0f} dmg/{TURRET_FIRE_PERIOD}s")
+            f"{TURRET_DPS:.0f}/{TURRET_DPS_HANGAR:.0f} dps mg/laser, aim {TURRET_AIM_PERIOD}s")
 
     while True:
         try:
