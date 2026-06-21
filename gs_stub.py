@@ -230,6 +230,22 @@ def repl_flag_at_base(net_id, home, orient=(0.0, 0.0, 0.0, 1.0)):
     return (vle(1) + vle(net_id) + vle(0x42) + struct.pack("<4f", *orient)
             + struct.pack("<3f", *home) + zigzag(STATE_FLAG_BASE))
 
+def repl_flag_score(net_id, captures):
+    """Type-1 flag UPDATE carrying the per-flag CAPTURE COUNT (dirty 0x100, zigzag
+    svarint) -> flag+0xC8. This single field is the whole CTF scoreboard:
+
+      ★ RE 2026-06-21 (GhydraMCP): the live HUD team-progress meter FUN_004959e0
+      (gametype 2) returns team T's fill as FUN_004935f0(world, T) / 10.0, and
+      FUN_004935f0 reads team T's score as the count (FUN_00495ce0 = *(flag+0xC8))
+      on the ENEMY flag — i.e. the flag NOT owned by T (owner = FUN_00423030 =
+      *(flag+0xB8), the team set by the 0x10 create field). So the score for a team
+      lives on the flag IT captures (the enemy's), and we just bump that flag's
+      +0xC8 and stream it. The win check (RoidsWorld_MatchStep CTF branch) uses the
+      same value (> 9 = win). NO objtype byte (update). dirty 0x100 = 0x80,0x02 LEB128
+      then the zigzag count. Flags live in world+0x1fc (factory case 7 -> FUN_00497370),
+      ticked client-side every frame in CTF mode, so this updates the meter live."""
+    return vle(1) + vle(net_id) + vle(0x100) + zigzag(captures)
+
 def repl_create_rock(net_id, spec_sel=1, pos=(0.0, 0.0, 0.0),
                      quat=(0.0, 0.0, 0.0, 1.0), scale=(1.0, 1.0, 1.0)):
     """Asteroid/rock create (obj_type=2). Rock::Deserialize (vtable[5]=0x48aaf0,
@@ -850,6 +866,27 @@ def repl_mco_state(net_id, state, map_idx=0, game_mode=0, winner=-1,
     payload += struct.pack("<f", timer)
     return vle(2) + vle(net_id) + payload
 
+def repl_mco_scoreboard(rows, header=""):
+    """Replicator type-2 MCO sub-message, OPCODE 1 = scoreboard text (the Tab/stat
+    screen). ★ RE 2026-06-21: MCO_HandleSubmsg FUN_0046e4f0 opcode-1 branch reads
+      [op=1][count zigzag-svarint]
+      count==0 -> [1 string]              -> FUN_00421200(W+0x104, str)  (single line)
+      count>0  -> [header string][row string × count]
+                                          -> FUN_00421370(W+0x104, header, rows[])
+    Each string = [varint len (plain LEB128)][utf-8 bytes] (FUN_0046ec00 -> Stream_
+    ReadVarint + bytes). FUN_00421370 just sets free-text rows on the scoreboard UI
+    (W+0x104 +0x164), so the column layout is ours to format. Gated client-side by
+    (W+0x104)->vtable[0x58]() so it's a no-op if the scoreboard isn't up — safe to push
+    freely. We always send count>=1 (>=1 player row) to stay on the header+rows path."""
+    def s(text):
+        b = text.encode("utf-8", "replace")
+        return vle(len(b)) + b
+    payload = bytes([0x01]) + zigzag(len(rows))
+    payload += s(header)
+    for r in rows:
+        payload += s(r)
+    return vle(2) + vle(NID_MCO) + payload
+
 # Object type IDs (createObject factory roidsworld.cpp FUN_00494ad0):
 #   0=MCO  1=Player  2=Rock  3=Carrier  4=Ship  5=Shot  6=Turret  7=Flag  8=Skybox
 OBJ_MCO, OBJ_PLAYER, OBJ_ROCK, OBJ_CARRIER = 0, 1, 2, 3
@@ -1427,7 +1464,10 @@ FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long bef
 # centre sits right in the chase-cam's view; drop it below the ship so it stops blocking
 # the screen. Tune freely (refine to ship-local once a good magnitude is found).
 FLAG_CARRY_OFFSET   = (0.0, 0.0, -80.0)
-CTF_CAPTURE_LIMIT   = 3       # first team to this many captures wins
+CTF_CAPTURE_LIMIT   = 3       # first team to this many captures wins. NOTE: the client's
+                              # HUD team-progress meter is hard-calibrated to 10 (FUN_004959e0
+                              # returns score/10.0), so at 3 the bar only fills ~30% on win —
+                              # set to 10 to make the meter top out exactly at the win.
 _ctf_score = {0: 0, 1: 0}     # team -> captures (0=gov, 1=pir)
 
 def _team_base(team):
@@ -1446,6 +1486,8 @@ class FlagRuntime:
         self.carrier = None         # ClientState carrying it (an enemy of self.team)
         self.pos = home             # current world pos
         self.drop_t = 0.0           # monotonic time it was dropped (return timer)
+        self.captures = 0           # times THIS flag has been captured (= the score of
+                                    # the team that captures it; -> flag+0xC8 wire field)
 
     def msg(self):
         """The wire update reflecting the current runtime state."""
@@ -1455,11 +1497,15 @@ class FlagRuntime:
 
 _flags_rt = {nid: FlagRuntime(nid, f["team"], f["pos"]) for nid, f in FLAGS.items()}
 
+_match_over = False           # set once a team reaches CTF_CAPTURE_LIMIT (latches the win)
+
 def _reset_flags():
     """Return every flag home + zero the score (call when a match empties)."""
+    global _match_over
     for fr in _flags_rt.values():
-        fr.state, fr.carrier, fr.pos = "base", None, fr.home
+        fr.state, fr.carrier, fr.pos, fr.captures = "base", None, fr.home, 0
     _ctf_score[0] = _ctf_score[1] = 0
+    _match_over = False
 
 # ── Multiplayer: shared client registry + relay (s22) ───────────────────────────
 # Each connection = one player in ONE shared match. The static world (MCO, skybox,
@@ -1678,6 +1724,7 @@ class ClientState:
         # relays an existing ship's UPDATE (its rship net_id) before this client got that
         # ship's CREATE -> client crashes on an unknown net_id. Set True after MP sync.
         self.synced = False
+        self.captures = 0          # CTF: flags this player personally carried home (Tab scoreboard)
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
@@ -2106,6 +2153,35 @@ def _ship_pos(c):
     point, which diverges hundreds of units from the hull)."""
     return c.last_render_pos or c.last_pos
 
+def _ctf_scoreboard_msg():
+    """Build the Tab/stat scoreboard text from the live standings: header = team totals,
+    one row per connected player (its personal capture count)."""
+    with _clients_lock:
+        players = [(c.name, c.carrier_idx, c.captures) for c in _clients if c.alive]
+    header = f"GOVERNMENT {_ctf_score[0]}    -    PIRATES {_ctf_score[1]}"
+    rows = [f"{n:<16}{'GOV' if t == 0 else 'PIR'}    captures {c}"
+            for n, t, c in sorted(players, key=lambda p: (p[1], -p[2], p[0]))]
+    return repl_mco_scoreboard(rows or ["(waiting for players)"], header)
+
+def _broadcast_scoreboard():
+    """Push the Tab scoreboard to every synced client (CTF only)."""
+    if SPAWN_FLAGS:
+        _broadcast_all(_ctf_scoreboard_msg())
+
+def _declare_winner(team):
+    """Broadcast the match-over MCO world-state so every client shows the result.
+    The phase machine (RoidsWorld_Update switch) is server-gated (Replicator_IsServer),
+    so a pure client NEVER computes the winner itself — phase + winner arrive entirely
+    over the wire. The original server's MatchStep, on win, calls SetPhase(4, 8.0) =
+    'Post-match wrapup' with the winner already in W+0x148; we mirror that: state=4 +
+    winner=team (svarint -> world+0x10c[team]). The MCO state-change fires the client's
+    match-end UI transition (W+0x104 vtable[0x2c])."""
+    global _match_over
+    _match_over = True
+    log(f"  [ctf] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
+    _broadcast_all(repl_mco_state(NID_MCO, state=4, game_mode=GAME_MODE, winner=team,
+                                  team1=TEAM1_FACTION, team2=TEAM2_FACTION))
+
 def _flag_tick(now):
     """Drive the CTF flag state machine one step + stream each flag's position.
     Called every emitter frame. Server-authoritative; broadcasts type-1 flag updates
@@ -2131,13 +2207,26 @@ def _flag_tick(now):
                 own_flag = next((g for g in _flags_rt.values() if g.team == own), None)
                 at_own_base = _dist2(crp, _team_base(own)) < FLAG_CAPTURE_RADIUS**2
                 if at_own_base and own_flag is not None and own_flag.state == "base":
-                    _ctf_score[own] += 1
+                    # The captured flag (fr) is the ENEMY flag w.r.t. `own`, and team
+                    # `own`'s HUD score IS this flag's +0xC8 count (see repl_flag_score).
+                    fr.captures += 1
+                    cr.captures += 1                     # personal tally (Tab scoreboard)
+                    _ctf_score[own] = fr.captures        # keep the log mirror in sync
                     log(f"  [ctf] CAPTURE! team {own} ({cr.name}) -> score "
                         f"{_ctf_score[0]}-{_ctf_score[1]}")
                     fr.state, fr.carrier, fr.pos = "base", None, fr.home
-                    # win check (score wire / match-end = milestone 2)
-                    if _ctf_score[own] >= CTF_CAPTURE_LIMIT:
-                        log(f"  [ctf] team {own} WINS ({_ctf_score[own]} captures)")
+                    # Score wire: bump the meter for team `own` (flag+0xC8). Sent in
+                    # addition to the at-base transition msg emitted below.
+                    smsg = repl_flag_score(fr.nid, fr.captures)
+                    with _clients_lock:
+                        nrecip = sum(1 for c in _clients if c.alive and c.synced)
+                    log(f"  [ctf] score wire flag {fr.nid} +0xC8={fr.captures} "
+                        f"-> {nrecip} client(s): {smsg.hex()}")
+                    _broadcast_all(smsg)
+                    _broadcast_scoreboard()              # refresh the Tab/stat screen
+                    # Win: server-authoritative (client can't compute it). Latch once.
+                    if not _match_over and fr.captures >= CTF_CAPTURE_LIMIT:
+                        _declare_winner(own)
 
         elif fr.state == "base":
             for c in ships:
@@ -2344,11 +2433,14 @@ def handle(conn, addr):
                 log(f"  [repl] creating Flag net_id={fnid} team={f['team']} "
                     f"pos={f['pos']}: {fmsg.hex()}")
                 send_msg(conn, fmsg)
-                # Mid-match joiner: the create always places the flag at base; if it's
-                # currently carried/dropped, correct it with the live runtime update.
+                # Mid-match joiner: the create always places the flag at base with a
+                # zero count; correct both the live position (if carried/dropped) and
+                # the accumulated capture score so the joiner's HUD meter matches.
                 fr = _flags_rt.get(fnid)
                 if fr is not None and fr.state != "base":
                     send_msg(conn, fr.msg())
+                if fr is not None and fr.captures:
+                    send_msg(conn, repl_flag_score(fnid, fr.captures))
             time.sleep(0.3)
 
         # Step 4c: build a rock-field-style environment (obj_type=2 Rock), mirroring
@@ -2500,6 +2592,11 @@ def handle(conn, addr):
             log(f"  [repl] MCO state=Match(3) teams={TEAM1_FACTION}/{TEAM2_FACTION}: {state_msg.hex()}")
             send_msg(conn, state_msg)
             time.sleep(0.3)
+            # CTF Tab/stat scoreboard: now that this client is in the Match phase its
+            # scoreboard UI (W+0x104) exists — push the current standings (and refresh
+            # everyone so the new player's row appears).
+            if SPAWN_FLAGS:
+                _broadcast_scoreboard()
 
         # Step 8 (optional): force ship deploy via op2. Disabled — let the in-game
         # ship-select UI / user drive the launch now that the menu should appear.

@@ -259,3 +259,74 @@ RE which MCO fields carry the per-team CTF capture score + the match-END state
 value, then wire `_ctf_score`/`CTF_CAPTURE_LIMIT` into `repl_mco_state` (team1/
 team2 = W+0x13c/0x140 are currently faction ids — confirm vs score). This also
 unblocks the CA win condition and should clean up the dropzone-ring indicators.
+
+---
+
+## s52 (2026-06-21) — CTF SCOREBOARD + WIN CONDITION (Milestone 2) — implemented
+
+RE settled the surprise: **the CTF score is NOT in the MCO state.** team1/team2
+(W+0x13c/0x140) really are just faction ids. The whole CTF scoreboard rides on the
+**flag objects** — one int field per flag.
+
+### Score field = flag+0xC8 (dirty bit 0x100)
+- Flag::Deserialize FUN_00439240: dirty `0x100` reads a zigzag svarint into
+  `this+0xb0`. The deserialize `this` is the vtable-A subobject = `real_flag+0x18`
+  (factory case 7 returns `flag+0x18`), so the real field is **real_flag+0xC8**.
+  (gs_stub's old comment "obj+0x128" was 8 bytes stale — corrected.)
+- Getter `FUN_00495ce0(flag) = *(flag+0xC8)` = that flag's capture count.
+- Owner getter `FUN_00423030(flag) = *(flag+0xB8)` = the team obj set by create 0x10.
+
+### How a team's score is read (FUN_004935f0(world, teamIdx))
+Flags live in `world+0x1fc` (factory case 7 → FUN_00497370). For team T:
+`score(T) = count on the flag whose owner != team[T]` — i.e. **the score lives on
+the flag you CAPTURE (the enemy's), not your own.** So when team `own` deposits the
+enemy flag `fr`, bump **`fr`'s** +0xC8; team `own`'s displayed score == `fr.captures`.
+
+### Where it's displayed / used (all read flag+0xC8 live, server-gated machine NOT run by client)
+- HUD team-progress meter `FUN_004959e0` (gametype 2): returns `FUN_004935f0(world,T)/10.0`.
+  → **win target is 10 captures** and the bar is hard-calibrated to /10.
+- Win logic `RoidsWorld_MatchStep` CTF branch (world+0x12C==2): winner = higher
+  score; match ends when winner's score `> 9`.
+- **★ The entire phase machine in RoidsWorld_Update is gated by `Replicator_IsServer`**
+  → a pure client never computes winner/phase; both arrive over the wire via the MCO
+  submsg (MCO_HandleSubmsg writes phase→W+0x134, winner→W+0x148). On win the original
+  server does `SetPhase(4, 8.0)` = **Post-match wrapup** with winner preset.
+
+### Phase enum (GamePhase_ToString FUN_00491f80)
+1 Idle · 2 Lobby · 3 Match · 4 Post-match wrapup · 5 Match over · 6 Match Results Submit.
+
+### Implemented in gs_stub (CTF stub, MB_GAME_MODE=2)
+- `repl_flag_score(nid, captures)` = `[1][nid][0x100][zz captures]` (NO objtype; 0x100→`80 02`).
+- `FlagRuntime.captures`; on capture `fr.captures+=1`, broadcast `repl_flag_score(fr.nid,…)`
+  (alongside the at-base transition msg). `_ctf_score` kept as the log mirror.
+- `_declare_winner(team)` → `repl_mco_state(state=4, winner=team)` once any flag hits
+  `CTF_CAPTURE_LIMIT` (latched via `_match_over`; reset in `_reset_flags`).
+- Mid-match joiner: spawn hook now also sends `repl_flag_score` for any flag with a
+  nonzero count so a late client's meter matches.
+- `CTF_CAPTURE_LIMIT=3` for quick testing (meter only fills ~30% at 3 since it's /10;
+  set 10 to top the bar out exactly at the win).
+
+### NEEDS GUI TEST (2 clients): capture → HUD meter advances; reach the limit → both
+clients show the match-over/post-match result with the correct winner. Then: confirm
+phase 4 shows the victory UI (vs trying 5/6), check whether dropzone-ring indicators
+clean up, and decide final CTF_CAPTURE_LIMIT (10 to match the meter).
+
+### Unblocks CA win: same mechanism — CA branch of MatchStep compares carrier HP
+(FUN_00410f30) and ends on carrier death (FUN_00410ee0); winner→MCO state=4. Once CA
+carriers take server HP/death, reuse `_declare_winner`.
+
+### s52 GUI-TEST RESULTS (2 clients) — display map clarified
+- **Win condition works** — match ended at the capture limit, both clients got the
+  win/lose result screen with the correct winner + cred rewards.
+- **Always-visible score = the bars UNDER the corner team banners** (GOVERNMENT TL /
+  PIRATES TR). Driven by flag+0xC8 (FUN_004214f0/FUN_004959e0). Confirmed working — and
+  the SAME widget renders CARRIER HEALTH in CA, so CA win reuses it once carriers get HP.
+- **MCO opcode 1 = event/toast feed, NOT the Tab table.** Pushing it shows a centre-screen
+  message that fades (the LOC "flag taken/captured/returned" announcement system). gs_stub
+  now has `repl_mco_scoreboard`/`_broadcast_scoreboard` on this path — useful for proper
+  event notifications, but it is NOT a persistent scoreboard.
+- **Persistent Tab/stat table = per-player fields on roids::Player** (unresolved; old
+  "Player::Deserialize 0x42fd40" note is STALE = Damageable_PerFrameDrain). Future RE.
+- Set CTF_CAPTURE_LIMIT=10 to match the original + the /10 bar calibration (3 = fast test).
+- Deferred: magenta box on the lobby client (missing flag/dropzone HUD texture; tied to the
+  not-yet-complete match lifecycle).
