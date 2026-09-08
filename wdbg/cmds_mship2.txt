@@ -1,0 +1,42 @@
+# cmds_mship2.txt — is the ship's owner the SAME player the overlay checks? (2026-06-21, s54)
+#
+# cmds_mship.txt proved the LOCAL ship's owner RESOLVES (mShip binds). Yet the "Launching in 0"
+# overlay (gate FUN_00421d10 cond #5 = mShip of *(HumanUI+0xd8) is empty) persists. So the
+# overlay's player X = *(HumanUI+0xd8) may be a DIFFERENT object than the one the ship binds to.
+#
+# Break on the mShip-bind itself: FUN_00478130(this=ECX=PLAYER-getting-ship, [esp+4]=ship).
+# It's called from Ship_BindInit ONLY when owner != 0, so it fires ONLY for owned ships = the
+# LOCAL player's ship (dummies/remote are ownerless). At that hit, walk:
+#   world   = *(player + 0x1c)
+#   HumanUI = *(world  + 0x104)   <- client_ui (Player::Deserialize asserts mWorld->client_ui
+#                                    at world+0x104; the old +0xf0 was stale cross-build = garbage)
+#   X       = *(HumanUI+ 0xd8)   <- the overlay's launch-wait player
+# winedbg `x/1x ADDR` prints the dword AT ADDR. Cast/deref: *(int*)(expr). `*` binds before `+`.
+#
+# DECISIVE:
+#   * A (ECX) == C (X)  -> ship binds to the SAME player the overlay checks -> mShip should make
+#       the overlay hide; the persist is a deeper cause (mShip cleared later / different cond).
+#   * A (ECX) != C (X)  -> TWO local-player objects: ship binds to one, overlay watches another
+#       (whose mShip stays empty) -> THE BUG. Fix = bind the ship to the overlay's player
+#       (owner resolution mismatch: index vs the HumanUI-tracked local player).
+
+break *0x00478130
+echo ### FUN_00478130 mShip-bind: ECX=player-getting-ship  [esp+4]=ship (owned ships only) ###
+
+c
+echo ===== mSHIP-BIND HIT =====
+echo -- A) player getting the ship (ECX) --
+print $ecx
+echo -- B) ship [esp+4] --
+x/1x $esp+4
+echo -- world = *(player+0x1c) --
+x/1x $ecx+0x1c
+echo -- HumanUI = *(world+0x104) (client_ui) --
+x/1x *(int*)($ecx+0x1c)+0x104
+echo -- C) overlay player X = *(HumanUI+0xd8) --
+x/1x *(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8
+echo -- (also) HumanUI list-local-player slot *(HumanUI+0x94) for cross-check --
+x/1x *(int*)(*(int*)($ecx+0x1c)+0x104)+0x94
+echo ===== COMPARE A(ECX) vs C(X): equal=>deeper cause ; different=>two player objs = the bug =====
+
+q

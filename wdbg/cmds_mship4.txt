@@ -1,0 +1,36 @@
+# cmds_mship4.txt — WHAT CLASS is *(HumanUI+0xd8)? (identity, 2026-06-22 s55)
+#
+# mship3 result: ship-owner A=Player net_id1 local-flag set (correct). But C=*(HumanUI+0xd8)
+# had +0x48=0xCDCDCDCD (uninit) => C is NOT a Player (both Player ctors zero +0x49/4a/4b).
+# So +0xd8 is NOT mPlayer; the s54 "two players" reading was wrong (wrong object type).
+# Decide C's true class by its VTABLE: Player=0x009058c4  Ship=0x0091e13c (else = something
+# else, e.g. a launch-bay / view / weak-ref block). Also read A's vtable to confirm Player.
+#
+# FUN_00478130(ECX=A=owner-player, [esp+4]=ship). world=*(A+0x1c); HumanUI=*(world+0x104).
+# x/1x prints the dword MSB-first.
+
+break *0x00478130
+echo ### FUN_00478130: ECX=A(owner)  identify *(HumanUI+0xd8) class ###
+
+c
+echo ===== HIT =====
+echo -- A (ECX) --
+print $ecx
+echo -- *(A) = A vtable (expect Player 009058c4) --
+x/1x $ecx
+echo -- world=*(A+0x1c) --
+x/1x $ecx+0x1c
+echo -- HumanUI=*(world+0x104) --
+x/1x *(int*)($ecx+0x1c)+0x104
+echo -- C = *(HumanUI+0xd8) --
+x/1x *(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8
+echo -- *(C) = C vtable (Player=009058c4 Ship=0091e13c ELSE=other) --
+x/1x *(int*)(*(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8)
+echo -- C+0x0..0x10 raw (vtable, then RepObj/refcount region) --
+x/4x *(int*)(*(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8)
+echo -- also: HumanUI+0xd4 and HumanUI+0xdc neighbors (in case +0xd8 is mid-struct) --
+x/1x *(int*)(*(int*)($ecx+0x1c)+0x104)+0xd4
+x/1x *(int*)(*(int*)($ecx+0x1c)+0x104)+0xdc
+echo ===== if *(C) != 009058c4 then +0xd8 is NOT the player; re-derive the overlay target =====
+
+q

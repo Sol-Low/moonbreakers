@@ -449,9 +449,12 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
     #         afterBurnerMultiplier (1.5-2.75, Mamba 2.5). In FLYING (FUN_00531350 state 1,
     #         afterburner-on branch) AB target speed = maxSpeed(0x424)*0x428, so 1.0 = NO
     #         boost (the "afterburner doesn't go faster" bug, s48 2026-06-15). Same field
-    #         scales the tube fling (state 3 = 0x424*0x428) + launch time (550/(0x424*0x428*K)),
-    #         so >1 also makes launches faster/flingier — that's wanted (stock launches were
-    #         slow at 1.0). NOT maxSpeed*maxSpeed: fling = 108*2.5 ~= 270 for a couple frames.
+    #         scales the tube fling (state 3 = 0x424*0x428) + launch time (550/(0x424*0x428*0.5),
+    #         K=0.5 confirmed s53). ★ The tube velocity (maxSpeed*0x428 ~= 270) is held for the
+    #         ENTIRE state-3 duration, NOT "a couple frames"; velocity*duration = 550/0.5 = 1100u
+    #         is the engine's constant tube travel. Our 10s backstop overrode that -> 2700u
+    #         overshoot (s53). ★ 0x428 is CREATE-ONLY (Deserialize config block gated ship+0x118==0)
+    #         so it can't be lowered for launch then raised for AB — the dual-use is locked.
     #   0x42c afterBurnerTankSize -> current AB fuel 0x3d8 at bind -> 30  (was 0 = no AB)
     #   0x430 PREDICTED-fuel tank/clamp max -> abTank. NOT launch-progress (old guess):
     #         it's the local dead-reckon AB fuel cap in FUN_00531350 (param_2[0x45] =
@@ -509,6 +512,50 @@ def repl_update_ship_state(net_id, state):
     mask -> misparse -> dropped, ship stuck at its create state.)
     Wire: [1][net_id][0x01 dirty][state byte]."""
     return vle(1) + vle(net_id) + bytes([0x01, state & 0xFF])
+
+def repl_player_launch_time(player_nid, secs):
+    """Player UPDATE — drives the "Launching in N" hangar countdown. ★s54: Player::Deserialize
+    (vtable @0x9058c4 slot5 @0x479c50) dirty bit 0x40 reads ONE f32 and sets
+    player+0x50 = world+0x130 (the client's phase clock) + f32. The hangar overlay shows
+    "Launching in N" = player+0x50 − clock, so f32 = seconds until the ship launches.
+    The player object already exists (created with a name via _player_create_msg → player+0x4b=1),
+    so this UPDATE skips Deserialize's create name-block and omits the objtype byte:
+      [1][player_nid][dirty=0x40][f32 secs]
+    NB: requires the overlay un-suppressed in the exe (patch_url_permanent.py
+    MB_LAUNCH_COUNTDOWN=1, s54) — otherwise the text is patched out and nothing shows."""
+    return vle(1) + vle(player_nid) + bytes([0x40]) + struct.pack("<f", float(secs))
+
+def repl_ship_launched(ship_nid):
+    """Ship SUBMSG op 0 — the client's OWN "I have launched" signal; hides the
+    "Launching in N" hangar overlay the authentic way.
+
+    ★s56 (static RE, mb_debug): the overlay is a UI widget at HumanUI+0x224, and its whole
+    lifecycle hangs off the Ship object, NOT off any launch state:
+      • CREATE:  Ship::Ship/init FUN_0052f840 @0x5301bb calls
+                 (*(*(ship+0x100 mWorld)+0x104 client_ui))->vtable[0x3c] = FUN_00451310,
+                 which news the widget into HumanUI+0x224 — but ONLY under the @0x530182 gate
+                 `FUN_00536560(ship)` = `*(byte*)(ship+0x110)` = is-LOCAL-ship (s56b), so a
+                 remote ship create never touches the overlay.
+      • REMOVE:  Ship::clientProcessMessage FUN_00533ab0 **op 0** @0x533b16 calls the same
+                 client_ui vtable[0x44] = FUN_004514d0: shows the team launch message
+                 (team spec strings +0x138/+0x158, one-shot flag HumanUI+0x230), then
+                 unparents the widget (HumanUI+0x214 container) and nulls HumanUI+0x224.
+      • The death path Player op3 -> FUN_00478160 -> vtable[0x40] FUN_004512a0 removes the
+        SAME widget but also clears mShip + runs "lost ship" (that's why OP3_LAUNCH is a
+        regression at launch — op 0 is the "gentler clear" that comment asked for).
+    The per-frame draw gate (HumanUI vtable[0x58] FUN_0044f890 -> base FUN_00421d10) is only
+    chat-open (+0x17c) / in-game-menu (+0x234 mInGameMenu) / ui::Root activated (root+0x74 =
+    app window focus) / roster non-empty / local player HAS a ship / no popup child (+0xd8) —
+    NOTHING launch-related, which is why the text stuck forever with the ship in flight.
+    Payload is the bare op byte (FUN_00411390 reads 1 byte, op 0 takes no fields).
+    ★ SEND IT EXACTLY ONCE PER SHIP SPAWN. A second op 0 runs the removal with +0x224 already
+    NULL, and FUN_00576760(child=NULL) asserts `item && item->parent() == this`
+    (engine/ui/ui.cpp:332) — that killed a client on hardware, see s56b.
+    SAFETY: FUN_004514d0 derefs *(player+0x4c mTeam)+4 with no null check — safe here because
+    _player_create_msg already creates the player with dirty 0x02 + zigzag(carrier_idx), which
+    is what sets player+0x4c (Player::Deserialize FUN_00479c50 bit 0x02 -> world+0x10c[team]).
+    Wire: [2][ship_nid][0x00]."""
+    return repl_submsg(ship_nid, bytes([0x00]))
 
 def repl_update_ship_transform(net_id, pos, orient, vel=(0.0, 0.0, 0.0), interp=0.0,
                                fire=None, aim=None):
@@ -1067,6 +1114,50 @@ DEATH_RESPAWN      = True   # s41c: after op3 (lose ship -> spectator/killcam), 
                            # to bring the dead player back to the ship-SELECT to relaunch (respawn).
 RESPAWN_DELAY      = 4.0    # seconds after death before op0 (let the killcam play)
 
+# ── s54: WAVE-BATCHED SPAWN + "Launching in N" countdown ──────────────────────────
+# Original feel: players don't spawn the instant they pick a ship — they ARM and then launch
+# together on a fixed wave interval (~15s). The countdown rides the Player wire (player+0x50,
+# dirty 0x40 via repl_player_launch_time); the hangar overlay shows the remaining seconds.
+# Requires the launch-overlay un-suppressed in the exe: rebake with MB_LAUNCH_COUNTDOWN=1
+# (patch_url_permanent.py s54). Disable WAVE_SPAWN to revert to instant launch-on-pick.
+WAVE_SPAWN     = True
+WAVE_INTERVAL  = 15.0   # seconds between spawn waves (guide: "respawn in waves every 15s or so")
+WAVE_MIN       = 3.0    # if the next wave is sooner than this, roll to the FOLLOWING wave so the
+                        # countdown is always visible (avoids a ~0s instant launch on a lucky pick)
+# ★s56: hide the "Launching in N" overlay the authentic way — Ship submsg op 0
+# (repl_ship_launched). Sent to the launching client the moment the tube fires, i.e. exactly
+# when their countdown reaches 0. Replaces the OP3_LAUNCH hack (Player op3 = the DEATH path:
+# it clears mShip + snaps the camera). Set False to go back to a stuck overlay.
+SHIP_OP0_LAUNCHED = True
+# ★s56b DISPROVEN — DO NOT RE-ADD (it crashed Player1 on hardware, 2026-09-07 19:05:04).
+# The theory was: since Ship::Ship builds the overlay, a REMOTE ship create rebuilds it on an
+# already-flying client, so op 0 must be re-sent after each remote-ship broadcast. Both halves
+# are wrong:
+#   • the create is GATED — Ship::Ship @0x530182 does `if (FUN_00536560(ship))` =
+#     `*(byte*)(ship+0x110)` = the is-LOCAL-ship flag, so a remote ship never touches the
+#     overlay at all;
+#   • so the second op 0 ran with HumanUI+0x224 already NULL, and the removal path
+#     FUN_00576760(child=NULL) takes its assert branch — `item && item->parent() == this`,
+#     engine/ui/ui.cpp:332 — which kills the debug client.
+# One op 0 per ship spawn (in fire_launch_tube) is exactly right; never send it twice.
+
+_wave_t0 = None         # server epoch (monotonic) that wave boundaries are anchored to
+_wave_lock = threading.Lock()
+
+def _secs_to_next_wave():
+    """Seconds from now until the next spawn-wave boundary (anchored at first use), bumped to
+    the following wave if it's within WAVE_MIN so the countdown is always meaningful."""
+    global _wave_t0
+    with _wave_lock:
+        now = time.monotonic()
+        if _wave_t0 is None:
+            _wave_t0 = now
+        n = int((now - _wave_t0) // WAVE_INTERVAL) + 1
+        secs = (_wave_t0 + n * WAVE_INTERVAL) - now
+        if secs < WAVE_MIN:
+            secs += WAVE_INTERVAL
+        return secs
+
 # ── Track A: replicator DESTROY wire [3][nid] (s42, dispatcher case-3 — UNTESTED) ──
 # One wire, three uses: despawn spent projectiles, remove corpses for the OTHER
 # player, drop a leaver's objects. Also makes respawn re-CREATEs clean (create on a
@@ -1138,10 +1229,22 @@ LAUNCH_SEQ_STATES = [3]      # push to 3 (LAUNCHING) -> client tube motion runs;
                              # client's own launch SM (FUN_00531590) self-transitions
                              # 3->1 when its launch timer (ship+0xfc) expires.
 LAUNCH_SEQ_DELAY = 0.3       # seconds between create and the LAUNCHING push
-LAUNCH_BACKSTOP_STATE = 1    # backstop: force FLYING after BACKSTOP_DELAY in case the
-LAUNCH_BACKSTOP_DELAY = 10.0 # client doesn't self-advance. MUST be longer than the
-                             # client's own tube launch (ship+0xfc) or it cuts the tube
-                             # short and hands over control mid-tube at low speed.
+LAUNCH_BACKSTOP_STATE = 1    # state pushed to end the tube = FLYING/CS_Freefly.
+LAUNCH_BACKSTOP_DELAY = 10.0 # ★s53 now only a DEGENERATE FALLBACK (maxSpeed*ab==0). The real
+                             # state-3 hold = engine tube duration 1100/(maxSpeed*0x428),
+                             # computed per-ship in send_launch_sequence. The old fixed 10s
+                             # held LAUNCHING ~2.5x too long -> the ~2700u tube overshoot.
+
+# ★s55 DIAGNOSTIC (overlay-stick): at the wave boundary, DESTROY the docked tube ship and
+# re-CREATE it FLYING (state 1) instead of state-updating 2->3->1 in place. Tests the
+# hypothesis that the HumanUI cockpit-build keys off ship CREATE-state (so a fresh FLYING
+# create would clear the stuck "Launching in N"), vs a state-only UPDATE that it never
+# re-evaluates. Trade-off: loses the smooth tube-fling visual (ship just appears flying at
+# the tube mouth) — fine for the diagnostic. Set False to restore the normal s53/s54 tube fling.
+# ★s55 RESULT: False — recreate-FLYING did NOT hide the overlay (the cockpit-build is NOT keyed
+# to ship create/state at all), AND destroying the local ship mid-flight crashed the client.
+# Hypothesis disproven; reverted to the stable tube fling.
+LAUNCH_RECREATE_FLYING = False
 
 # ★2026-06-04 s17: spawn the ship AT a real carrier launch tube instead of origin.
 # Tubes are "spawn"-named bones in the carrier .papa, collected into carrier_spec+0x5c
@@ -2321,30 +2424,71 @@ def _interp_emitter():
         if slp > 0:
             time.sleep(slp)
 
-def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos):
-    """Authentic launch: create docked (state 2) -> LAUNCHING (3); client runs the tube
-    motion + self-transitions to FLYING (1). Force-1 backstop after BACKSTOP_DELAY."""
+def spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos):
+    """★s54: create the ship DOCKED in the launch tube (state 2 = SPAWN). No motion yet
+    (Ship_DeadReckonIntegrate only moves in state 3), so the player sits in their ship in the
+    tube — this is what engages the launch-wait camera + the 'Launching in N' overlay. Held in
+    state 2 (the server-gated state machine never self-advances on a pure client) until
+    fire_launch_tube pushes 3->1 at the wave boundary."""
     ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
                             ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos)
-    log(f"  [server][LAUNCH] create Ship nid={net_id} ({spec!r}) "
+    log(f"  [server][LAUNCH] spawn Ship nid={net_id} ({spec!r}) DOCKED "
         f"state={LAUNCH_SEQ_CREATE} pos={spawn_pos}: {ship.hex()}")
     send_msg(conn, ship)
+
+def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None):
+    """★s54: fire the tube — push state 2->3 (LAUNCHING) then ->1 (FLYING) after the engine's
+    own tube duration. Call once the countdown has elapsed (wave boundary).
+    ★s55 DIAGNOSTIC: if LAUNCH_RECREATE_FLYING, instead DESTROY the docked tube ship and
+    re-CREATE it FLYING — tests whether the HumanUI cockpit-build keys off ship CREATE-state."""
+    if LAUNCH_RECREATE_FLYING and spawn_pos is not None:
+        send_msg(conn, repl_destroy(net_id))
+        log(f"  [server][LAUNCH][s55] destroy docked tube ship nid={net_id}")
+        time.sleep(0.1)
+        ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
+                                ship_state=LAUNCH_BACKSTOP_STATE, pos=spawn_pos)
+        log(f"  [server][LAUNCH][s55] RE-CREATE Ship nid={net_id} FLYING(state="
+            f"{LAUNCH_BACKSTOP_STATE}) at tube pos={spawn_pos}: {ship.hex()}")
+        send_msg(conn, ship)
+        return
     for st in LAUNCH_SEQ_STATES:
-        time.sleep(LAUNCH_SEQ_DELAY)
         upd = repl_update_ship_state(net_id, st)
-        log(f"  [server][LAUNCH] update Ship nid={net_id} state={st}: {upd.hex()}")
+        log(f"  [server][LAUNCH] update Ship nid={net_id} state={st} (fire tube): {upd.hex()}")
         send_msg(conn, upd)
-    # op3 close-hangar (Player::HandleSubMsgClient case 3 -> HumanUI vtable[0x40]):
-    # fires the launch-out transition that clears the "Launching in 0" overlay. Sent
-    # right after LAUNCHING so the hangar UI closes as the tube launch begins.
     if OP3_LAUNCH:
         launch = repl_submsg(owner_nid, bytes([0x03]))
-        log(f"  [server][LAUNCH] op3 close-hangar (clear overlay): {launch.hex()}")
+        log(f"  [server][LAUNCH] op3 close-hangar: {launch.hex()}")
         send_msg(conn, launch)
-    time.sleep(LAUNCH_BACKSTOP_DELAY)
+    if SHIP_OP0_LAUNCHED:
+        # ★s56: the countdown hits 0 exactly here (player+0x50 was set to this wave boundary),
+        # so clear the overlay now, before the ~4s tube fling. Ship op 0 -> client_ui
+        # vtable[0x44] FUN_004514d0: unparents HumanUI+0x224 and prints the team launch line.
+        done = repl_ship_launched(net_id)
+        log(f"  [server][LAUNCH] ship op0 LAUNCHED (clear 'Launching in N') nid={net_id}: {done.hex()}")
+        send_msg(conn, done)
+    # ★s53: state 3 (LAUNCHING) flings the ship at maxSpeed*0x428 (~270 u/s) for the WHOLE
+    # window. The engine's own tube duration is ship+0xfc = 550/(maxSpeed*0x428*0.5) =
+    # 1100/(maxSpeed*0x428) (Ship_Tick 0x531590 state 2). On a pure client the state machine
+    # is server-gated (Replicator_IsServer false) so it never self-advances — WE time 3->1.
+    # The old fixed 10s backstop held state 3 ~2.5x too long -> ~2700u overshoot vs the
+    # engine's constant ~1100u tube travel. Match the engine: hold exactly tube_dur.
+    cfg = SHIP_CFG.get(spec, DEFAULT_CFG)
+    max_speed, ab_mult = cfg[0], cfg[1]
+    tube_dur = 1100.0 / (max_speed * ab_mult) if (max_speed * ab_mult) > 0 else LAUNCH_BACKSTOP_DELAY
+    tube_dur = max(1.5, min(tube_dur, 8.0))   # clamp out degenerate specs
+    log(f"  [server][LAUNCH] tube_dur={tube_dur:.2f}s (maxSpeed={max_speed:.0f}*ab={ab_mult:.2f}"
+        f" -> ~{max_speed*ab_mult*tube_dur:.0f}u travel)")
+    time.sleep(tube_dur)
     upd = repl_update_ship_state(net_id, LAUNCH_BACKSTOP_STATE)
-    log(f"  [server][LAUNCH] backstop Ship nid={net_id} state={LAUNCH_BACKSTOP_STATE}: {upd.hex()}")
+    log(f"  [server][LAUNCH] state->FLYING(1) after tube nid={net_id}: {upd.hex()}")
     send_msg(conn, upd)
+
+def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos):
+    """Legacy one-shot launch (instant, no countdown): spawn docked then fire immediately.
+    Used by the WAVE_SPAWN=False path."""
+    spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos)
+    time.sleep(LAUNCH_SEQ_DELAY)
+    fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos)
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -3006,37 +3150,64 @@ def handle(conn, addr):
                 carrier_pos = PIRATE_CARRIER_POS if cl.carrier_idx == 1 else GOV_CARRIER_POS
                 tx, ty, tz = CARRIER_TUBES[cl.tube]
                 cl.spawn_pos = (carrier_pos[0] + tx, carrier_pos[1] + ty, carrier_pos[2] + tz)
-                # MP: announce the ship to the others NOW (before the ~10s launch
-                # sequence) so they see this player launching, not 10s later.
-                cl.deployed = True
                 # s48: reset cached world pos to the (safe) spawn so the turret AI doesn't keep
                 # hitting the STALE death-spot position (which was near the enemy carrier) and
                 # instakill the player before their first post-respawn state update arrives.
                 cl.last_render_pos = cl.spawn_pos
                 cl.last_pos = cl.spawn_pos
-                cl.deploy_t = time.monotonic()        # respawn grace window
-                if MP_SHIPS:
-                    _broadcast_others(cl, _remote_ship_msg(cl))
-                    log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
-                if OP2_ON_REQUEST:
-                    dep = repl_submsg(cl.player_nid, player_deploy_ship(
-                        spec_idx=0, owner_nid=cl.player_nid, carrier_idx=cl.carrier_idx))
-                    log(f"  [server][DEPLOY] op2 native deploy -> {dep.hex()}")
-                    send_msg(conn, dep)
-                if SPAWN_ON_REQUEST:
-                    time.sleep(0.3)
-                    if LAUNCH_SEQ:
-                        # Play the real launch chain 2->3->1 so the launch-UI
-                        # lifecycle completes and the "Launching in 0" overlay clears.
-                        send_launch_sequence(conn, cl.ship_nid, picked, cl.player_nid,
-                                             cl.spawn_pos)
-                    else:
-                        ship = repl_create_ship(cl.ship_nid, spec_name=picked,
-                                                owner_nid=cl.player_nid,
-                                                ship_state=SHIP_STATE, pos=cl.spawn_pos)
-                        log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
-                            f"({picked!r}) state={SHIP_STATE} on pick: {ship.hex()}")
-                        send_msg(conn, ship)
+
+                if WAVE_SPAWN:
+                    # ★s54: WAVE-BATCHED launch with a REAL countdown. The "Launching in N"
+                    # overlay only shows while the player is sitting in their ship in the tube
+                    # (the ship must exist for the launch-wait camera/UI to engage — GUI finding:
+                    # deferring the whole ship to the boundary = 15s of bare map view, overlay
+                    # only popping up at 0). So: spawn the ship DOCKED in the tube NOW + send the
+                    # countdown (player+0x50), then FIRE the tube (3->1) at the wave boundary.
+                    secs = _secs_to_next_wave()
+                    cl.deployed = True
+                    cl.deploy_t = time.monotonic()
+                    spawn_ship_in_tube(conn, cl.ship_nid, picked, cl.player_nid, cl.spawn_pos)
+                    if MP_SHIPS:
+                        _broadcast_others(cl, _remote_ship_msg(cl))
+                        log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
+                    if OP2_ON_REQUEST:
+                        dep = repl_submsg(cl.player_nid, player_deploy_ship(
+                            spec_idx=0, owner_nid=cl.player_nid, carrier_idx=cl.carrier_idx))
+                        log(f"  [server][DEPLOY] op2 native deploy -> {dep.hex()}")
+                        send_msg(conn, dep)
+                    send_msg(conn, repl_player_launch_time(cl.player_nid, secs))
+                    log(f"  [server][WAVE] {cl.name!r} in tube ({picked!r}); launch in {secs:.1f}s "
+                        f"(player+0x50 countdown sent)")
+                    def _wave_fire(c=cl, sp=picked):
+                        try:
+                            fire_launch_tube(c.conn, c.ship_nid, sp, c.player_nid, c.spawn_pos)
+                            log(f"  [server][WAVE] {c.name!r} TUBE FIRED (wave)")
+                        except Exception as e:
+                            log(f"  [server][WAVE] fire {c.name!r} failed: {e}")
+                    threading.Timer(secs, _wave_fire).start()
+                else:
+                    # Legacy: instant launch on pick (no countdown).
+                    cl.deployed = True
+                    cl.deploy_t = time.monotonic()
+                    if MP_SHIPS:
+                        _broadcast_others(cl, _remote_ship_msg(cl))
+                        log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
+                    if OP2_ON_REQUEST:
+                        dep = repl_submsg(cl.player_nid, player_deploy_ship(
+                            spec_idx=0, owner_nid=cl.player_nid, carrier_idx=cl.carrier_idx))
+                        log(f"  [server][DEPLOY] op2 native deploy -> {dep.hex()}")
+                        send_msg(conn, dep)
+                    if SPAWN_ON_REQUEST:
+                        time.sleep(0.3)
+                        if LAUNCH_SEQ:
+                            send_launch_sequence(conn, cl.ship_nid, picked, cl.player_nid, cl.spawn_pos)
+                        else:
+                            ship = repl_create_ship(cl.ship_nid, spec_name=picked,
+                                                    owner_nid=cl.player_nid,
+                                                    ship_state=SHIP_STATE, pos=cl.spawn_pos)
+                            log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
+                                f"({picked!r}) state={SHIP_STATE}: {ship.hex()}")
+                            send_msg(conn, ship)
                 # ★2026-06-02 s2: op3 = Player::HandleSubMsgClient case 3 ->
                 # FUN_0042fcd0: if local (player+0x46) calls HumanUI vtable[0x40]
                 # (=0x4512a0, the close-hangar/launch transition -> flip +0x7f to

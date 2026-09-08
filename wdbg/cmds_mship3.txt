@@ -1,0 +1,56 @@
+# cmds_mship3.txt — WHAT is the HumanUI's mPlayer? (identity split, 2026-06-21 s55)
+#
+# Established this session (static RE):
+#   * NOTHING on the wire sets HumanUI mPlayer (+0xd8): op0 sets player+0x4a (local
+#     flag) and ADDS the player to the roster (+0x94) via vtable[0x30]=FUN_0041fd30,
+#     but never writes +0xd8. op1/op4/teamAssigned/selectShip/dirty-bits: none touch +0xd8.
+#   * Every Player is replicator-created (Player_Ctor / factory FUN_00476330 / dtor
+#     FUN_004767e0 — no direct ctor callers). So C HAS a net_id.
+#   * net::RepObj base (FUN_00735f00): Player+0x4 = replicator, Player+0xc = NET_ID,
+#     Player+0x8 = mode flag.  Local flag = Player+0x4a (FUN_00411b00). carrier=+0x48.
+#   * cmds_mship2 (same run): ship-owner A=0x48cc5e0 (early heap) != mPlayer C=0x0d42e480
+#     (LATE heap) -> C created much later than the initial net_id-1 player.
+#
+# DECIDES THE FIX: print A and C net_ids + local-flags at the mShip bind.
+#   FUN_00478130(ECX=A=player-getting-ship, [esp+4]=ship) fires for OWNED ships only.
+#   world=*(A+0x1c); HumanUI=*(world+0x104); C=*(HumanUI+0xd8).
+#     * C netid (+0xc) != 1  -> mPlayer is a REMOTE/wrong player = ASSIGNMENT bug
+#       (overlay watches the wrong player; fix = how/when +0xd8 is chosen).
+#     * C netid (+0xc) == 1  -> a DUPLICATE net_id-1 player object = CREATE bug
+#       (two players share net_id 1; fix = stop the duplicate / merge).
+#   Also dump each player's mShip CArray (+0x60 begin / +0x64 end): A should be
+#   non-empty (has ship), C empty (the stuck-overlay symptom).
+#
+# winedbg: `x` needs a size -> x/1x (prints the dword MSB-first). +0xc=netid dword.
+# +0x4a is a byte: read +0x48 dword; output bytes are (MSB..LSB)= +0x4b +0x4a +0x49 +0x48.
+
+break *0x00478130
+echo ### FUN_00478130 mShip-bind: ECX=A(owner)  [esp+4]=ship (owned only) ###
+
+c
+echo ===== mSHIP-BIND HIT =====
+echo -- A) ship-owner player (ECX) --
+print $ecx
+echo -- A net_id (*(A+0xc)) --
+x/1x $ecx+0xc
+echo -- A flags dword @+0x48 (bytes hi..lo = +0x4b +0x4a +0x49 +0x48 ; +0x4a=local) --
+x/1x $ecx+0x48
+echo -- A mShip begin/end (+0x60 / +0x64 ; equal => empty) --
+x/1x $ecx+0x60
+x/1x $ecx+0x64
+echo -- world = *(A+0x1c) --
+x/1x $ecx+0x1c
+echo -- HumanUI = *(world+0x104) --
+x/1x *(int*)($ecx+0x1c)+0x104
+echo -- C) mPlayer X = *(HumanUI+0xd8) --
+x/1x *(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8
+echo -- C net_id (*(C+0xc)) --
+x/1x *(int*)(*(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8)+0xc
+echo -- C flags dword @+0x48 (+0x4a=local) --
+x/1x *(int*)(*(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8)+0x48
+echo -- C mShip begin/end (+0x60 / +0x64 ; equal => empty = stuck-overlay symptom) --
+x/1x *(int*)(*(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8)+0x60
+x/1x *(int*)(*(int*)(*(int*)($ecx+0x1c)+0x104)+0xd8)+0x64
+echo ===== DECIDE: C netid==1 => duplicate(create bug) ; C netid!=1 => wrong player(assign bug) =====
+
+q

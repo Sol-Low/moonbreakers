@@ -1,0 +1,64 @@
+# cmds_mship.txt — does the LOCAL ship's bind get a valid owner? (2026-06-21, s54)
+#
+# WHY: the "Launching in 0..." overlay persists after launch. Traced to overlay gate
+# FUN_00421d10 cond #5 = the launch-wait check on the player's mShip CArray (player+0x60
+# empty == "no ship"). mShip is bound by Ship_BindInit (FUN_0052f840) ONLY when its owner
+# arg (param_1) != 0:  if(param_1) FUN_00478130(param_1, ship) -> FUN_00480e70(player+0x60, ship).
+# gs_stub sends owner = owner_nid+1 (resolved by INDEX into the net-id-indexed replicator
+# collection), so the LOCAL ship (net_id 5) SHOULD get owner=local player (net_id 1).
+#
+# Ship_BindInit is __thiscall(ECX=this=ship, [esp+4]=param_1=OWNER, [esp+8]=param_2=spec).
+# Fires for EVERY ship bind (local ship + remote ships + dummies). Remote/dummy ships are
+# created with NO owner -> [esp+4]==0. The LOCAL ship is created WITH owner -> [esp+4] should
+# be a heap ptr (non-zero) IF the owner resolves.
+#
+# DECISIVE:
+#   * If SOME bind shows [esp+4] != 0  -> owner resolves -> mShip binds (overlay bug is
+#     elsewhere: *(HumanUI+0xd8) may not be the local player / mShip cleared later).
+#   * If ALL binds show [esp+4] == 0   -> the local ship's owner is NOT resolving -> mShip
+#     never binds -> THAT is the overlay-persist cause; fix the owner field/resolution.
+# winedbg `x` takes NO size letter -> x/1x. Floats not needed here (pointers).
+
+break *0x0052f840
+echo ### Ship_BindInit: ECX=ship  [esp+4]=OWNER(0=none)  [esp+8]=spec ###
+
+c
+echo ===== BIND 1 =====
+echo -- ship (ECX) --
+print $ecx
+echo -- OWNER param_1 [esp+4] (0 = NO owner -> mShip NOT bound) --
+x/1x $esp+4
+echo -- spec [esp+8] --
+x/1x $esp+8
+
+c
+echo ===== BIND 2 =====
+print $ecx
+x/1x $esp+4
+x/1x $esp+8
+
+c
+echo ===== BIND 3 =====
+print $ecx
+x/1x $esp+4
+x/1x $esp+8
+
+c
+echo ===== BIND 4 =====
+print $ecx
+x/1x $esp+4
+x/1x $esp+8
+
+c
+echo ===== BIND 5 =====
+print $ecx
+x/1x $esp+4
+x/1x $esp+8
+
+c
+echo ===== BIND 6 =====
+print $ecx
+x/1x $esp+4
+x/1x $esp+8
+
+q

@@ -128,7 +128,12 @@ assert len(islocal_new) == len(ISLOCAL_OLD), len(islocal_new)
 # close-hangar transition, which also tears down the whole HUD + snaps the camera, so it's
 # unusable). Both guard tests already jump to 0x44f84c (past the block) to skip drawing, so
 # we turn the first JZ into an unconditional JMP -> the overlay is never drawn.
-# Trade-off: no launch countdown text at all (it was broken/stuck anyway).
+# ★s54: now CONDITIONAL. The overlay was only "broken/stuck" because gs_stub never set the
+# player launch-time (player+0x50, Player wire dirty 0x40). With the wave-countdown driver in
+# gs_stub (player+0x50 = clock + secs-to-wave), the overlay shows a REAL "Launching in N".
+# So default = countdown ON = DON'T suppress. Set MB_LAUNCH_COUNTDOWN=0 to restore the suppress
+# (e.g. if gs_stub isn't driving the countdown -> avoids a stuck "Launching in 0").
+LAUNCH_COUNTDOWN = os.environ.get("MB_LAUNCH_COUNTDOWN", "1") != "0"
 OVERLAY_VA  = 0x44f732
 OVERLAY_OLD = bytes.fromhex("0f8414010000")          # JZ 0x44f84c
 # JMP rel32 to same target: 0x44f84c - (0x44f732+5) = 0x115, pad to 6 bytes with NOP
@@ -218,10 +223,15 @@ PATCHES = [
     (f(SITE_VA),       bytes.fromhex("8b4dec83c11051"), detour,       "detour @0x4d456f -> cave"),
     (f(CAVE_VA),       b"\x00" * len(cave),             cave,         f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
     (f(ISLOCAL_VA),    ISLOCAL_OLD,                     islocal_new,  "is_local_player @0x411b00 -> (==1)"),
-    (f(OVERLAY_VA),    OVERLAY_OLD,                     overlay_new,  "suppress 'Launching in 0' overlay @0x44f732"),
     (fr(SENDRATE_VA),  SENDRATE_OLD,                    sendrate_new, f"state-send period @0x91cd7c -> {SEND_HZ:g} Hz"),
     (fr(LAUNCH_VA),    LAUNCH_OLD,                      launch_new,   f"launch throw const @0x91e164 550 -> {550.0*LAUNCH_SCALE:g} (scale {LAUNCH_SCALE:g})"),
 ]
+if not LAUNCH_COUNTDOWN:
+    # Suppress the overlay (old behavior) only when the countdown is explicitly disabled.
+    PATCHES.append(
+        (f(OVERLAY_VA), OVERLAY_OLD, overlay_new, "suppress 'Launching in 0' overlay @0x44f732"))
+else:
+    print("  (MB_LAUNCH_COUNTDOWN on -> overlay NOT suppressed; gs_stub drives player+0x50)")
 if HEALTH_PATCH:
     PATCHES += [
         (f(HEALTH_CAVE_VA), b"\x00" * len(health_cave), health_cave,
