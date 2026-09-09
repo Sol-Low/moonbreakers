@@ -1102,11 +1102,17 @@ COMBAT_RESPAWN_HP = True   # reset HP to max after death (instant; full respawn 
 HEALTHBAR_TEST = os.environ.get("MB_HB_TEST", "0") != "0"  # DIAGNOSTIC for the Patch 6 health
                            # bar: on any hit, fire a burst of op3 damage at the VICTIM's OWN ship
                            # without touching server HP or killing them (briefly invincible). The
-                           # client-side patch subtracts each op3's damage from ship+0x74, so the
-                           # burst drives +0x74 far down in one instant, beating any client regen.
-                           # If the dashboard damage bar craters -> +0x74 IS the bound field (real
-                           # combat just isn't moving it fast enough); if nothing -> +0x74 is wrong.
-HEALTHBAR_TEST_BURST = (40, 30.0)  # (count, dmg each): 40*30 = 1200 >> any maxHealth -> empty bar
+                           # client-side patch subtracts each op3's damage from the health field
+                           # (MB_HEALTH_OFF, s57 default ship+0x70 = meter cur), so the burst drives
+                           # it far down in ONE frame, beating any client regen or per-frame rewrite.
+                           # Bar craters -> right field, real combat is just too slow/regen-masked;
+                           # nothing -> wrong field or something re-writes it every frame.
+HEALTHBAR_TEST_BURST = tuple(float(x) for x in
+                             os.environ.get("MB_HB_BURST", "100,100").split(","))
+                           # (count, dmg each). Default 100x100 = 10000 >> the 4000 max HP of the
+                           # test ships, so cur goes hard negative -> bar must bottom out if the
+                           # field is bound. s47 used 40x30=1200, which is only ~30% of 4000 —
+                           # a drop that small is easy to miss on a 12-step bar.
 DEATH_CLOSE_HANGAR = True  # s41c: on death also send the dead player Player op3 (close-hangar) so
                            # they actually LOSE the ship -> lost-ship/killcam UI + respawn timer
                            # (FUN_00478160) instead of flying on after the op1 explosion VFX.
@@ -1120,7 +1126,9 @@ RESPAWN_DELAY      = 4.0    # seconds after death before op0 (let the killcam pl
 # dirty 0x40 via repl_player_launch_time); the hangar overlay shows the remaining seconds.
 # Requires the launch-overlay un-suppressed in the exe: rebake with MB_LAUNCH_COUNTDOWN=1
 # (patch_url_permanent.py s54). Disable WAVE_SPAWN to revert to instant launch-on-pick.
-WAVE_SPAWN     = True
+WAVE_SPAWN     = os.environ.get("MB_WAVE", "1") != "0"   # MB_WAVE=0 -> instant launch on
+                        # pick (no countdown). Use it for winedbg runs: the 15s wave wait makes
+                        # frame-counted debug scripts fire while you're still sitting in the tube.
 WAVE_INTERVAL  = 15.0   # seconds between spawn waves (guide: "respawn in waves every 15s or so")
 WAVE_MIN       = 3.0    # if the next wave is sooner than this, roll to the FOLLOWING wave so the
                         # countdown is always visible (avoids a ~0s instant launch on a lucky pick)
@@ -2108,7 +2116,7 @@ def apply_damage(victim, dmg, impact, attacker=None):
     if HEALTHBAR_TEST:
         # Diagnostic: blast the victim's OWN-ship +0x74 down hard via the real op3->patch path,
         # no HP change / no death, so we can see whether the dashboard bar reads +0x74 at all.
-        n, d = HEALTHBAR_TEST_BURST
+        n, d = int(HEALTHBAR_TEST_BURST[0]), float(HEALTHBAR_TEST_BURST[1])
         for _ in range(n):
             try:
                 send_msg(victim.conn, repl_damage(victim.ship_nid, d, impact,

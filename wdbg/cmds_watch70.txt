@@ -1,0 +1,312 @@
+# cmds_watch70.txt — s57f: WHO writes ship+0x70 every frame?
+# Measured (cmds_hudsrc v2): writing 300.0 into ship+0x70 decays ~2.3%/frame toward 0, so the
+# client actively maintains this field -- and FUN_0041dbc0 divides it by ship+0x74 to feed the
+# HUD marker. Everything about the field's OWNER is still guesswork (the ship+0x50 "meter" is
+# just one of Ship's own MI subobject vtables, all .?AVShip@@; the +0x20 writers found by byte
+# scan belong to roids::Shooter, a different object). So stop scanning and let a hardware
+# watchpoint name the writer: break the tick to capture the ship pointer, watch the dword, and
+# backtrace on each hit. READ-ONLY -- this run writes nothing to the game.
+# Run stubs with MB_WAVE=0. DEPLOY and fly; no need to shoot or look at anything.
+break *0x00531590
+echo ### tick bp set. DEPLOY NOW. ###
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+echo == SHIP CAPTURED ==
+print $ecx
+x/4x $ecx+0x70
+echo ### arming write-watchpoint on ship+0x70 ###
+watch *(int*)($ecx+0x70)
+delete break 1
+echo ### continuing; each hit backtraces the writer ###
+echo ---- write hit 0 ----
+c
+bt
+info reg
+echo ---- write hit 1 ----
+c
+bt
+info reg
+echo ---- write hit 2 ----
+c
+bt
+info reg
+echo ---- write hit 3 ----
+c
+bt
+info reg
+echo ---- write hit 4 ----
+c
+bt
+info reg
+echo ---- write hit 5 ----
+c
+bt
+info reg
+echo ---- write hit 6 ----
+c
+bt
+info reg
+echo ---- write hit 7 ----
+c
+bt
+info reg
+echo ### done ###
+quit
