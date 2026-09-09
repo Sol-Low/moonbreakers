@@ -161,3 +161,157 @@ play is untested — would also need :9090 + :9091 reachable (firewall) and the 
 to be the one the remote actually routes to. `ip route get 1.1.1.1` auto-detect returns the
 internet-facing source IP, which is NOT necessarily the VPN IP — set `MB_SERVER_IP` explicitly
 for non-bridged VPNs.
+
+---
+## s57 (2026-09-07) — THE HEALTH PAIR FOUND: ship+0x70 = current, ship+0x74 = MAX
+
+Static only (objdump on `mb_debug.exe.orig`; `ghidra function disasm` truncates at 10
+instructions — use objdump, slice at `VA-0x400c00` for .text).
+
+**The ship owns a Meter sub-object at `ship+0x50`** with `cur` at meter+0x20 and `max` at
+meter+0x24 — i.e. **`ship+0x70` = current health, `ship+0x74` = max health**:
+- `FUN_00426d50` is the meter's fraction accessor, literally `FLD [this+0x20]; FDIV [this+0x24]`.
+- Its ONLY caller is `FUN_0041dbc0` @`0x41dfab`: `ecx = ship+0x50; call FUN_00426d50`, feeding
+  the result into the per-ship HUD marker/health widget. `[ebp-0x1c]` there is a Ship —
+  confirmed by the ship.cpp call `FUN_00531050` at 0x41dfe7.
+- The widget is `ClientUI::roids::HealthBar` (TD `.?AVHealthBar@ClientUI@roids@@` @0x9f76e0,
+  COLs 0x9855dc/0x985610/0x985638, vtable **0x8f99e0**, ctor **FUN_004279d0**, created twice in
+  `FUN_004214f0`). Note `ship+0x50` is used by exactly one call site in the whole binary — the
+  HUD — which is why nothing else pointed at it.
+
+**This explains the s47 null result.** Patch 6 was subtracting from `ship+0x74` = the
+DENOMINATOR. `cur/max` with a shrinking max only grows, so the bar stayed pinned full — 28k
+op3 via `MB_HB_TEST` moved nothing, exactly as observed. Three "eliminated" fields were really
+two wrong ones plus the right pair read backwards: `+0x3d8` (AB fuel) and `+0x3c0` are still
+out; `+0x74` is real health data, just the max.
+
+**Patch 6 retargeted to `ship+0x70`** (`wdbg/patch_url_permanent.py`): same detour @0x533b6c,
+same 20-byte cave, one displacement byte different — now
+`FLD [EAX+0x70]; FSUB [EBP-0x3c]; FSTP [EAX+0x70]`. Cave bytes
+`8b45f0 d94070 d86dc4 d95870 c745fc00000000 c3`. New env `MB_HEALTH_OFF` (default `0x70`) makes
+the field switchable for A/B tests; `MB_HEALTH=0` still disables the patch.
+
+`run_game.sh` now records the health flags in the bake marker
+(`URL|SEND_HZ|COUNTDOWN|HEALTH|HEALTH_OFF`) and passes them to the patcher, so changing either
+re-bakes automatically — previously a health change would NOT have triggered a re-bake.
+
+Since gs_stub already sends the real per-hit damage in the DamageInfo (`apply_damage` →
+`repl_damage`, both to the victim's own ship nid and to everyone else on the victim's remote
+ship nid), this should move both the victim's own HUD and the enemy bar other players see.
+
+NEEDS GUI TEST: shoot someone and watch (a) the victim's own dashboard damage bar, (b) the
+health bar over the target ship on the shooter's screen. Caveats: no clamp (cur can go
+negative on overkill — the server kills at 0 anyway) and any client-side regen writing the
+meter drifts the bar back up between hits; if either bites, go absolute-set (gs_stub sends
+remaining HP in a spare DamageInfo field, cave FSTPs it instead of FSUB).
+
+### s57b/c (2026-09-07) — MEASURED: the ship has exactly one health field, and it is +0x74
+
+`ship+0x70` was WRONG (my s57 call). `wdbg/cmds_hpscan.txt` dumped a live flying ship
+(base 0x41d5a30, `+0x00 = 0x0091e13c` = the Ship vtable, so genuinely a Ship):
+```
+ship+0x70 = 0x00000000 =   0.0     <- s57's "current health". A flying ship is not at 0.
+ship+0x74 = 0x43fa0000 = 500.0     <- the ONLY health-shaped float in the object
+ship+0x78 = 0x43480000 = 200.0
+```
+The object ends around `+0x460` (past it is freed-heap `0xdddddddd`), and a full scan of
+`+0x000..+0x500` finds no other value in the 50..20000 range except `108.0` (maxSpeed) repeated.
+So `FUN_00426d50`'s `cur/max` accessor is real but `[ebp-0x1c]` in `FUN_0041dbc0` is NOT a Ship —
+the `ship+0x50` sub-object (own vtable @0x91e110) is some other meter whose numerator is 0.
+Patch 6 default reverted to `MB_HEALTH_OFF=0x74`; writing into `+0x70` (a live 0.0) was worse
+than useless.
+
+**The untested assumption in both s47 and s57: does the detour even execute?** Both null
+results came from driving the field *through* the op3 cave. A cave that never runs produces
+exactly the same nothing, for any field. `wdbg/cmds_pin74.txt` settles it by writing
+`ship+0x74 = 25.0` directly on the ship tick, no patch involved:
+- bar drops  -> `+0x74` is the bound field and the DETOUR is what's broken (check the type-3
+  branch is actually taken, and that the running exe is the baked one);
+- bar stays  -> no Ship field drives the bar; the value is cached in the cockpit/HUD at spawn,
+  and the write site to find is the marker path `FUN_0041dbc0` -> `FUN_0044a290`.
+That run was started but stopped before reaching free flight — NO RESULT YET. Rerun:
+`./wdbg/run_wdbg.sh wdbg/cmds_pin74.txt`, deploy, watch the dashboard.
+
+### s57c RESULT (2026-09-08) — the ENTIRE Ship is eliminated for the dashboard bar
+
+Valid run (`wdbg/cmds_pin74.txt` v2, with `MB_WAVE=0` so the s54 countdown doesn't eat the
+frame budget — v1 was void: the pin window ran while the player was still docked):
+```
+ship+0xf8 = 1 (FLYING) at the dump and all 3 checkpoints
+ship+0x74 = 0x41c80000 (25.0) held across all 400 frames — nothing overwrote it
+```
+`+0x74` pinned at 1/30th of full, on a flying ship, for ~7 s, written DIRECTLY (no patch in the
+loop) → **the dashboard damage bar did not move** (user, on screen). With the s57b scan showing
+the Ship holds no other health-shaped float and ends at ~+0x460, this rules out the whole
+object: **no Ship field drives the dashboard bar.** Patch 6's approach — subtract into a ship
+field on op3 — cannot work at ANY offset. That closes the line s46/s47/s57 were all digging in.
+The dashboard value must be cached in the cockpit/HumanUI at spawn; the place to look is the
+copy `FUN_0044aa40` makes (cockpit `+0x174[12]` → HumanUI `+0xa4[12]`, added as children), not
+a ship offset.
+
+### s57d — self-inflicted crash, and what it accidentally proved
+
+`cmds_hudsrc.txt` v1 crashed the client mid-launch (`Debug Assertion Failed: vector erase
+iterator outside range`, `vector` line 1200). Cause: the bp at `0x41dfab` fires BEFORE
+`add ecx,0x50` executes, so `$ecx` is the OBJECT BASE, not `obj+0x50` — every offset in that
+script was 0x50 low, and the pin wrote 0.1 into `ship+0x20` (a live pointer in the Damageable
+subobject) 300 times.
+
+The dump it captured first is still useful: `$ecx+0x18 = 0x0091e120` = the **Damageable
+vtable**, and Damageable sits at `ship+0x18`, so `$ecx` IS a Ship base. So `FUN_0041dbc0`'s
+fraction is `*(ship+0x70) / *(ship+0x74)` after all — but note WHICH ships it runs for: it is
+the per-MARKER update (bars drawn over OTHER ships), not the local dashboard. Two separate
+problems:
+- **marker/enemy bars**: read `ship+0x70 / ship+0x74`; on our clients that is `0.0 / spec-max`,
+  a permanently-zero fraction. Drivable — and gs_stub already broadcasts op3 on the victim's
+  REMOTE ship to every other client, so the cave could ABSOLUTE-SET that ship's `+0x70` from
+  the message (gs_stub sends remaining HP as the damage value; the cave FSTPs instead of FSUBs;
+  `+0x74` is already the correct spec max, so the fraction comes out right).
+- **own dashboard**: cached HUD value, per s57c. Different hunt.
+
+`cmds_hudsrc.txt` v2 (offsets fixed, pins `ship+0x70 = 300.0`) is written and ready but NOT yet
+run — it needs another ship in view (turret/carrier/second client) to watch a marker bar.
+
+### s57e/f (2026-09-08) — ship+0x70/+0x74 are WEAPON HEAT, and the Ship has no health at all
+
+`cmds_hudsrc.txt` v2 pinned `ship+0x70 = 300.0` each frame and read it back a frame later:
+```
+before:  +0x70 = 0.000   +0x74 = 1000.0   +0x78 = 225.0
+ckpt100: +0x70 = 293.156     ckpt200: 292.387     end: 291.409
+```
+i.e. the client rewrites the field every frame, pulling it ~2.3%/frame toward 0 — so it is a
+live client-maintained value, not a replicated one. A write watchpoint (`cmds_watch70.txt`,
+read-only) then named the writer outright:
+```
+Stopped on watchpoint at 0x554d18 ... new value 0
+  0 0x554d18  FUN_00554cd0   +0x20 = clamp(+0x20 + delta, 0, +0x24)
+  1 0x554a14  FUN_005549e0
+  2 0x5326b1  FUN_00531590   Ship_Tick
+ECX 0x132295e8 - ship 0x13229598 = 0x50
+```
+The code is in `roids/shooter.cpp`, so **`ship+0x50` is Ship's `roids::Shooter` BASE subobject**
+and `ship+0x70`/`+0x74` are its accumulator/capacity — weapon heat or charge (0 while idle,
+capacity 500/750/1000 across three different ships, which is exactly why it looked like health).
+`FUN_00426d50`'s cur/max fraction in `FUN_0041dbc0` therefore feeds the **heat gauge**, not any
+health bar. (Note on method: RTTI is useless for telling base subobjects from the derived class
+here — MSVC base-subobject COLs all name the complete type, `.?AVShip@@` for every one of
+ship+0x00/0x14/0x18/0x50. The watchpoint + source-file label is what settled it.)
+
+**Net state of the health hunt after tonight:**
+- The Ship object contains NO health field. Scanned `+0x000..+0x500` (object ends ~`+0x460`);
+  the only health-shaped floats were the Shooter's, now excluded. Fields ruled out to date:
+  `+0x3d8` (AB fuel), `+0x3c0`, `+0x74` + `+0x70` (Shooter), and by extension the whole object.
+- Direct pinning proves no ship field drives the dashboard bar (s57c).
+- Patch 6 (op3 → subtract into a ship field) cannot work at any offset. It is left in the tree
+  at its original `MB_HEALTH_OFF=0x74` default but is now known-inert; disable with `MB_HEALTH=0`.
+- REMAINING SEARCH SPACE: health is either on a separate heap object the Ship points at, or the
+  client keeps no health state at all and the HUD caches a value the real server used to push.
+  Next probe should target the HUD side, not the Ship: watchpoint the 12-image damage array
+  (cockpit `+0x174[12]` → HumanUI `+0xa4[12]`, `FUN_0044aa40`) or break `FUN_0044a290` and read
+  the args it is handed each frame.
+
+Tooling added tonight (all committed): `cmds_hpscan.txt` (struct map), `cmds_pin74.txt` (direct
+field pin, `MB_WAVE=0` required), `cmds_hudsrc.txt` (HUD read bp + pin), `cmds_watch70.txt`
+(write watchpoint + backtrace — the technique that actually worked). `gs_stub.py` gained
+`MB_WAVE=0` (instant launch; the s54 countdown breaks frame-counted debug scripts) and
+`MB_HB_BURST`; `run_game.sh` records `HEALTH|HEALTH_OFF` in the bake marker.

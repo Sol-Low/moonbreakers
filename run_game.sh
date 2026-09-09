@@ -74,13 +74,18 @@ else
 fi
 if [[ "$GAME_EXE" == "mb_server.exe" ]]; then
     ORIG="$GAMEDIR/mb_debug.exe.orig"
-    MARKER="$GAMEDIR/.mb_server.exe.baked"          # records "URL|SEND_HZ" of last bake
-    WANT="${TARGET_URL}|${MB_SEND_HZ}"
+    MARKER="$GAMEDIR/.mb_server.exe.baked"          # "URL|SEND_HZ|COUNTDOWN|HEALTH|HEALTH_OFF"
+    MB_LAUNCH_COUNTDOWN="${MB_LAUNCH_COUNTDOWN:-1}"  # s54: 1 = show the hangar launch countdown
+    MB_HEALTH="${MB_HEALTH:-1}"                      # s47/s57: HUD health patch (Patch 6)
+    MB_HEALTH_OFF="${MB_HEALTH_OFF:-0x70}"           # s57: ship+0x70 = meter cur health
+    WANT="${TARGET_URL}|${MB_SEND_HZ}|${MB_LAUNCH_COUNTDOWN}|${MB_HEALTH}|${MB_HEALTH_OFF}"
     HAVE="$( [[ -f "$MARKER" ]] && cat "$MARKER" || true )"
     if [[ ! -f "$GAMEDIR/$GAME_EXE" || "$HAVE" != "$WANT" ]]; then
         if [[ -f "$ORIG" ]]; then
-            echo "Baking server address into $GAME_EXE -> $TARGET_URL (send ${MB_SEND_HZ}Hz)"
+            echo "Baking server address into $GAME_EXE -> $TARGET_URL (send ${MB_SEND_HZ}Hz, countdown ${MB_LAUNCH_COUNTDOWN}, health ${MB_HEALTH}@${MB_HEALTH_OFF})"
             if MB_PATCH_OUT="$GAME_EXE" MB_PATCH_URL="$TARGET_URL" MB_SEND_HZ="$MB_SEND_HZ" \
+                 MB_LAUNCH_COUNTDOWN="$MB_LAUNCH_COUNTDOWN" \
+                 MB_HEALTH="$MB_HEALTH" MB_HEALTH_OFF="$MB_HEALTH_OFF" \
                  python3 "$SCRIPTDIR/wdbg/patch_url_permanent.py"; then
                 printf '%s' "$WANT" > "$MARKER"
             else

@@ -99,7 +99,16 @@ Server → client (clientProcessMessage):
 - Ship op **3** = damage (DamageInfo wire below) — FX + HUD only, health is
   server-owned (client never decrements; verified by watchpoint).
 - Ship op **1** = death/explosion (no payload).
-- Player op **3** = close hangar → spectator/lost-ship UI.
+- Ship op **0** = **launched** (no payload) → `client_ui->vtable[0x44]`
+  `FUN_004514d0`: prints the team launch line and unparents the "Launching in N"
+  widget (`HumanUI+0x224`). The widget is (re)created by *every* Ship CREATE the
+  client sees for its **own** ship (`Ship::Ship FUN_0052f840` → `client_ui->vtable[0x3c]`,
+  gated at 0x530182 on `*(byte*)(ship+0x110)` = is-local-ship, so remote ships never
+  build it). Send op 0 **exactly once per spawn**: a second one removes an already-NULL
+  child and trips the `ui.cpp:332` assert, killing the client (s56b, seen on hardware).
+- Player op **3** = close hangar → spectator/lost-ship UI. NB this is the DEATH
+  path (`FUN_00478160` clears mShip + `vtable[0x40]` "lost ship"); to only clear the
+  launch overlay use Ship op 0, not this (`OP3_LAUNCH` stays off).
 - Player op **0** = team-assign → opens ship-select (used for respawn).
 
 ### DamageInfo wire (Ship op3, parse `FUN_0042f330`)

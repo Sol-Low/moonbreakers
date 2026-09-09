@@ -1,0 +1,66 @@
+# cmds_remoteid.txt — MP identity stress-test: is the REMOTE player non-local? (2026-06-22 s55)
+#
+# Resolves s23 ("remote players never init +0x4a -> 0xCD garbage -> remote ship self-sims")
+# vs s55 static (both Player ctors zero +0x49/4a/4b; only op0 sets +0x4a=1; remotes get NO op0
+# -> remote +0x4a should be 0). Ship_BindInit sets ship+0x110 = ownerPlayer+0x4a, so owner+0x4a
+# IS the "remote ship reads as local" source.
+#
+# Break Ship_BindInit FUN_0052f840 (__thiscall ECX=ship, [esp+4]=owner, [esp+8]=spec).
+# Per bind: owner=[esp+4] (0=dummy); owner net_id=*(owner+0xc) (1=LOCAL, 10/12=REMOTE);
+# owner flags=*(owner+0x48) dword (byte +0x4a=local; winedbg prints MSB..LSB = +4b +4a +49 +48).
+# DECISIVE: the bind with owner net_id 10/12 (REMOTE) MUST show +0x4a (3rd byte) == 00.
+#   00 => remote correctly non-local (s23 stale; identity SOLID).
+#   01/CD/nonzero => remote reads as local = real self-sim identity bug.
+# Run 2-client; let BOTH launch so A binds its OWN ship (netid 1) AND B's remote ship (10/12).
+# winedbg: one command per line; x needs size -> x/1x; nested deref *(int*)(...) is OK.
+
+break *0x0052f840
+echo ### Ship_BindInit: ECX=ship [esp+4]=owner [esp+8]=spec ###
+
+c
+echo ===== BIND 1 =====
+print $ecx
+echo -- owner [esp+4] (0=dummy) --
+x/1x $esp+4
+echo -- owner net_id *(owner+0xc) (1=LOCAL 10/12=REMOTE) --
+x/1x *(int*)($esp+4)+0xc
+echo -- owner flags *(owner+0x48) (3rd byte = +0x4a local) --
+x/1x *(int*)($esp+4)+0x48
+
+c
+echo ===== BIND 2 =====
+print $ecx
+x/1x $esp+4
+x/1x *(int*)($esp+4)+0xc
+x/1x *(int*)($esp+4)+0x48
+
+c
+echo ===== BIND 3 =====
+print $ecx
+x/1x $esp+4
+x/1x *(int*)($esp+4)+0xc
+x/1x *(int*)($esp+4)+0x48
+
+c
+echo ===== BIND 4 =====
+print $ecx
+x/1x $esp+4
+x/1x *(int*)($esp+4)+0xc
+x/1x *(int*)($esp+4)+0x48
+
+c
+echo ===== BIND 5 =====
+print $ecx
+x/1x $esp+4
+x/1x *(int*)($esp+4)+0xc
+x/1x *(int*)($esp+4)+0x48
+
+c
+echo ===== BIND 6 =====
+print $ecx
+x/1x $esp+4
+x/1x *(int*)($esp+4)+0xc
+x/1x *(int*)($esp+4)+0x48
+echo ===== the bind with owner netid 10/12 (REMOTE): its +0x4a (3rd byte) must be 00 =====
+
+q

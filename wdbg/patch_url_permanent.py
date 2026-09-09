@@ -128,7 +128,12 @@ assert len(islocal_new) == len(ISLOCAL_OLD), len(islocal_new)
 # close-hangar transition, which also tears down the whole HUD + snaps the camera, so it's
 # unusable). Both guard tests already jump to 0x44f84c (past the block) to skip drawing, so
 # we turn the first JZ into an unconditional JMP -> the overlay is never drawn.
-# Trade-off: no launch countdown text at all (it was broken/stuck anyway).
+# ★s54: now CONDITIONAL. The overlay was only "broken/stuck" because gs_stub never set the
+# player launch-time (player+0x50, Player wire dirty 0x40). With the wave-countdown driver in
+# gs_stub (player+0x50 = clock + secs-to-wave), the overlay shows a REAL "Launching in N".
+# So default = countdown ON = DON'T suppress. Set MB_LAUNCH_COUNTDOWN=0 to restore the suppress
+# (e.g. if gs_stub isn't driving the countdown -> avoids a stuck "Launching in 0").
+LAUNCH_COUNTDOWN = os.environ.get("MB_LAUNCH_COUNTDOWN", "1") != "0"
 OVERLAY_VA  = 0x44f732
 OVERLAY_OLD = bytes.fromhex("0f8414010000")          # JZ 0x44f84c
 # JMP rel32 to same target: 0x44f84c - (0x44f732+5) = 0x115, pad to 6 bytes with NOP
@@ -174,20 +179,30 @@ LAUNCH_SCALE = float(os.environ.get("MB_LAUNCH_SCALE", "0.5"))
 launch_new   = struct.pack("<f", 550.0 * LAUNCH_SCALE)
 assert len(launch_new) == len(LAUNCH_OLD)
 
-# ---- Patch 6 (HEALTH BAR) — drive the dashboard damage bar from server HP ----
-# The 12-image dashboard damage bar ("hud_dashboard_damage_%0%.png", loaded in the cockpit
-# init FUN_004ec060) is a DATA-BOUND element whose %0% index comes from the ship's health
-# field. ship+0x74 is the damage-responsive health (=maxHealth at spawn, observed 500 changing
-# under fire; cmds_healthwatch3.txt). On a pure client nothing writes it after spawn — the op3
-# damage handler FUN_00534ca0 is FX-ONLY (hit sparks + floating damage numbers, ship.cpp:0x5f8)
-# — so the bar is frozen full. We detour the NETWORK-ONLY op3 path in Ship::clientProcessMessage
-# (FUN_00533ab0, message type 3): right after FUN_0042f330 parses the DamageInfo into [EBP-0x3c]
-# (damage f32 at +0) and with `this` (Ship) at [EBP-0x10], do  ship->health(+0x74) -= dmg.
+# ---- Patch 6 (HEALTH BAR) — drive the HUD health from server HP ----
+# ★s57 (2026-09-07): RETARGETED to ship+0x70 after finding the real health pair statically.
+# The ship owns a Meter sub-object at **ship+0x50** whose fields are `cur` @meter+0x20 and
+# `max` @meter+0x24 — i.e. **ship+0x70 = CURRENT health, ship+0x74 = MAX health**. Proof:
+# FUN_00426d50 (the meter's fraction accessor) is literally `FLD [this+0x20]; FDIV [this+0x24]`,
+# and its only caller is the per-ship HUD update FUN_0041dbc0 @0x41dfab, which does
+# `ecx = ship+0x50; call FUN_00426d50` and feeds the result straight into the marker/health
+# widget (`ClientUI::roids::HealthBar`, vtable 0x8f99e0, ctor FUN_004279d0 built in
+# FUN_004214f0). `[ebp-0x1c]` there is a Ship — confirmed by the ship.cpp call FUN_00531050
+# at 0x41dfe7.
+# ⇒ the s47 version of this patch subtracted from the DENOMINATOR (max). That makes cur/max
+# grow, so the bar sat pinned at full — which is exactly the s47 hardware result (28k op3 via
+# MB_HB_TEST moved nothing). Same detour, same cave, one displacement byte different.
+#
+# On a pure client nothing writes the meter after spawn (op3's FX handler FUN_00534ca0 is
+# FX-only: hit sparks + floating numbers), so the bar is frozen full. We detour the
+# NETWORK-ONLY op3 path in Ship::clientProcessMessage (FUN_00533ab0, message type 3): right
+# after FUN_0042f330 parses the DamageInfo into [EBP-0x3c] (damage f32 at +0), with `this`
+# (Ship) at [EBP-0x10], do  ship->health(+0x70) -= dmg.
 # Network-only is deliberate — the FX vtable slot also fires for client-LOCAL collisions the
 # server never adjudicates; routing the subtract through clientProcessMessage means only
 # gs_stub's op3 moves the bar. BONUS: gs_stub also broadcasts op3 on the victim's REMOTE ship
-# to every other client, so the same detour decrements that ship's +0x74 on their screens ->
-# the enemy-ship health indicator (ClientUI::roids::HealthBar) follows for free.
+# to every other client, so the same detour decrements that ship's health on their screens ->
+# the enemy-ship health bar follows for free.
 #
 # Detour mechanics: overwrite the 7-byte `MOV [EBP-4],0` @0x533b6c with `CALL health_cave`
 # (5B) + 2 NOP. The cave does the FLD/FSUB/FSTP, re-runs the displaced MOV [EBP-4],0, then
@@ -196,20 +211,24 @@ assert len(launch_new) == len(LAUNCH_OLD)
 # is popped by RET so ESP stays balanced. Cave is the 20B tail of the .text padding, right
 # after the URL cave (URL code 42B + 32B slot = 74B; .text padding is 95B -> 21B free).
 #
-# Caveat (v1, subtract not absolute-set): client-side health regen also writes +0x74, so
-# between hits the bar drifts back up (gs_stub doesn't model regen). If regen masks the drop,
-# switch to absolute-set (gs_stub sends remaining HP in a spare DamageInfo field). Confirm the
-# dashboard actually reads +0x74 with wdbg/cmds_dashtest.txt first. Disable: MB_HEALTH=0.
+# Caveats (v1, subtract not absolute-set): no clamp — sustained overkill can drive cur below 0
+# (server kills the ship at 0 anyway), and any client-side regen writing the meter drifts the
+# bar back up between hits. If either bites, switch to absolute-set (gs_stub sends remaining HP
+# in a spare DamageInfo field and the cave FSTPs that instead of FSUB).
+# MB_HEALTH=0 disables; MB_HEALTH_OFF=0x74 goes back to the old (wrong) field for A/B testing.
 HEALTH_PATCH   = os.environ.get("MB_HEALTH", "1") != "0"
 HEALTH_DET_VA  = 0x533b6c
 HEALTH_DET_OLD = bytes.fromhex("c745fc00000000")          # MOV [EBP-4],0  (7B, displaced)
 HEALTH_CAVE_VA = CAVE_VA + len(cave)                      # 20B tail, right after URL code+slot
-health_cave = (b"\x8b\x45\xf0"                # MOV EAX,[EBP-0x10]     ; this (Ship)
-               b"\xd9\x40\x74"                # FLD  dword [EAX+0x74]  ; mHealth
-               b"\xd8\x6d\xc4"                # FSUB dword [EBP-0x3c]  ; - DamageInfo.damage
-               b"\xd9\x58\x74"                # FSTP dword [EAX+0x74]  ; store back
-               b"\xc7\x45\xfc\x00\x00\x00\x00"  # MOV [EBP-4],0        ; displaced original
-               b"\xc3")                       # RET -> 0x533b71 (NOP NOP -> 0x533b73)
+HEALTH_OFF     = int(os.environ.get("MB_HEALTH_OFF", "0x74"), 0)   # s57c: back to +0x74
+assert 0 <= HEALTH_OFF <= 0x7f, "health offset must fit a disp8"
+OFF = bytes([HEALTH_OFF])
+health_cave = (b"\x8b\x45\xf0"                      # MOV EAX,[EBP-0x10]     ; this (Ship)
+               + b"\xd9\x40" + OFF                  # FLD  dword [EAX+off]   ; meter cur health
+               + b"\xd8\x6d\xc4"                    # FSUB dword [EBP-0x3c]  ; - DamageInfo.damage
+               + b"\xd9\x58" + OFF                  # FSTP dword [EAX+off]   ; store back
+               + b"\xc7\x45\xfc\x00\x00\x00\x00"    # MOV [EBP-4],0          ; displaced original
+               + b"\xc3")                           # RET -> 0x533b71 (NOP NOP -> 0x533b73)
 health_detour = b"\xe8" + struct.pack("<i", HEALTH_CAVE_VA - (HEALTH_DET_VA + 5)) + b"\x90\x90"
 assert len(health_detour) == len(HEALTH_DET_OLD), len(health_detour)
 assert HEALTH_CAVE_VA + len(health_cave) <= 0x8f2800, "health cave overflows .text padding"
@@ -218,16 +237,21 @@ PATCHES = [
     (f(SITE_VA),       bytes.fromhex("8b4dec83c11051"), detour,       "detour @0x4d456f -> cave"),
     (f(CAVE_VA),       b"\x00" * len(cave),             cave,         f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
     (f(ISLOCAL_VA),    ISLOCAL_OLD,                     islocal_new,  "is_local_player @0x411b00 -> (==1)"),
-    (f(OVERLAY_VA),    OVERLAY_OLD,                     overlay_new,  "suppress 'Launching in 0' overlay @0x44f732"),
     (fr(SENDRATE_VA),  SENDRATE_OLD,                    sendrate_new, f"state-send period @0x91cd7c -> {SEND_HZ:g} Hz"),
     (fr(LAUNCH_VA),    LAUNCH_OLD,                      launch_new,   f"launch throw const @0x91e164 550 -> {550.0*LAUNCH_SCALE:g} (scale {LAUNCH_SCALE:g})"),
 ]
+if not LAUNCH_COUNTDOWN:
+    # Suppress the overlay (old behavior) only when the countdown is explicitly disabled.
+    PATCHES.append(
+        (f(OVERLAY_VA), OVERLAY_OLD, overlay_new, "suppress 'Launching in 0' overlay @0x44f732"))
+else:
+    print("  (MB_LAUNCH_COUNTDOWN on -> overlay NOT suppressed; gs_stub drives player+0x50)")
 if HEALTH_PATCH:
     PATCHES += [
         (f(HEALTH_CAVE_VA), b"\x00" * len(health_cave), health_cave,
          f"health cave @0x{HEALTH_CAVE_VA:x} ({len(health_cave)}B)"),
         (f(HEALTH_DET_VA),  HEALTH_DET_OLD,             health_detour,
-         "health: op3 -=dmg into ship+0x74 (dashboard + enemy bar)"),
+         f"health: op3 -=dmg into ship+0x{HEALTH_OFF:x} (meter cur -> HUD bars)"),
     ]
 
 def main():

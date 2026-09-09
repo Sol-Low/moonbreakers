@@ -1,0 +1,286 @@
+# cmds_hpscan.txt — s57b: FIND the client's health fields empirically instead of guessing.
+# The op3 subtract into ship+0x70 moved nothing even at 10000 dmg/hit (MB_HB_TEST, 121 bursts),
+# so the bound field is elsewhere (or is rewritten per frame). This run just MAPS the ship
+# struct: break the ship tick (ecx = Ship), advance to free flight, then dump ship+0x00..0x500.
+# We then look for the ship's max HP as a float -- the test ships are 4500.0 = 0x458c8000
+# (4000.0 = 0x457a0000, 500.0 = 0x43fa0000) -- and any field sitting next to it.
+# NOTE winedbg x/Nx prints dwords MSB-first, so these read as big-endian floats.
+# Just DEPLOY a ship and fly straight; no need to shoot or be shot.
+break *0x00531590
+echo ### tick bp set. DEPLOY now; advancing to free-flight... ###
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+echo == FREE-FLIGHT TICK ==
+print $ecx
+echo ---- ship+0x000 ----
+x/20x $ecx+0x0
+echo ---- ship+0x050 ----
+x/20x $ecx+0x50
+echo ---- ship+0x0a0 ----
+x/20x $ecx+0xa0
+echo ---- ship+0x0f0 ----
+x/20x $ecx+0xf0
+echo ---- ship+0x140 ----
+x/20x $ecx+0x140
+echo ---- ship+0x190 ----
+x/20x $ecx+0x190
+echo ---- ship+0x1e0 ----
+x/20x $ecx+0x1e0
+echo ---- ship+0x230 ----
+x/20x $ecx+0x230
+echo ---- ship+0x280 ----
+x/20x $ecx+0x280
+echo ---- ship+0x2d0 ----
+x/20x $ecx+0x2d0
+echo ---- ship+0x320 ----
+x/20x $ecx+0x320
+echo ---- ship+0x370 ----
+x/20x $ecx+0x370
+echo ---- ship+0x3c0 ----
+x/20x $ecx+0x3c0
+echo ---- ship+0x410 ----
+x/20x $ecx+0x410
+echo ---- ship+0x460 ----
+x/20x $ecx+0x460
+echo ---- ship+0x4b0 ----
+x/20x $ecx+0x4b0
+echo ### scan complete ###
+quit

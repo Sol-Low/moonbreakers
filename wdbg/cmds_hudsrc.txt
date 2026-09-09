@@ -1,0 +1,667 @@
+# cmds_hudsrc.txt — s57e: drive the MARKER health bar via ship+0x70.  (v2, offsets FIXED)
+# v1 CRASHED the client (Debug Assertion: "vector erase iterator outside range"): the bp at
+# 0x41dfab fires BEFORE `add ecx,0x50` executes, so $ecx is the OBJECT BASE, not obj+0x50.
+# v1's writes to $ecx+0x20 therefore landed on ship+0x20 -- a live pointer in the Damageable
+# subobject -- 300 times. Confirmed from v1's own dump: $ecx+0x18 = 0x0091e120 = the Damageable
+# vtable, and Damageable sits at ship+0x18, so $ecx IS a Ship base.
+# => the HUD marker fraction is *(ship+0x70) / *(ship+0x74), and on our clients that reads
+#    0.0 / spec-max = an always-empty bar. This run reads the pair, then PINS cur = 300.0 so a
+#    marker bar should sit somewhere around half on a 500-750 HP ship.
+# Look at another ship (turret/carrier/the other player) and watch for a health bar over it.
+# Run stubs with MB_WAVE=0. DEPLOY, then look at another ship.
+break *0x0041dfab
+echo ### bp at the HUD health read ($ecx = Ship). DEPLOY NOW. ###
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+echo == HUD MARKER READ ==  $ecx (= Ship base):
+print $ecx
+echo ---- ship+0x00: vtable (expect 0091e13c) ----
+x/2x $ecx
+echo ---- the pair the bar divides: +0x70 = cur, +0x74 = max ----
+x/4x $ecx+0x70
+echo ### PINNING cur (ship+0x70) = 300.0 for ~300 frames. LOOK AT ANOTHER SHIP. ###
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+echo -- checkpoint 100 (cur/max) --
+x/4x $ecx+0x70
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+echo -- checkpoint 200 (cur/max) --
+x/4x $ecx+0x70
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+set *(int*)($ecx+0x70) = 0x43960000
+c
+echo ### done ###
+x/4x $ecx+0x70
+quit

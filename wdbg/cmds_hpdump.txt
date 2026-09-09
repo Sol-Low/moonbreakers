@@ -1,0 +1,365 @@
+# cmds_hpdump.txt — s57: MEASURE the ship's health fields instead of guessing them.
+# Same preamble as cmds_dashtest (break the ship tick, ecx = ship, advance to free flight),
+# then DUMP a wide window around the meter at ship+0x50 so we can read cur/max for real,
+# then PIN ship+0x70 (the s57 "current health" candidate) to 0.0 for ~60 frames.
+#   - If the bar empties while pinned -> +0x70 IS the bound field (so the op3 subtract is
+#     being undone by a per-frame writer, and the fix is absolute-set, not subtract).
+#   - If the bar does not move -> +0x70 is not the source; the dump tells us which nearby
+#     field actually holds ~maxHealth (4000.0 = 0x457a0000, 500.0 = 0x43fa0000) and we retarget.
+# NOTE winedbg x/Nx prints dwords MSB-first -> decode floats big-endian ('>f').
+# DEPLOY a ship before the advance finishes.
+break *0x00531590
+echo ### tick bp set. DEPLOY now; advancing to free-flight... ###
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+echo == FREE-FLIGHT TICK == ship ptr ($ecx):
+print $ecx
+echo ---- ship+0x40 .. +0x90 (meter at +0x50: cur=+0x70, max=+0x74) ----
+x/20x $ecx+0x40
+echo ---- ship+0x90 .. +0xe0 ----
+x/20x $ecx+0x90
+echo ---- ship+0x3b0 .. +0x3e0 (old AB-fuel/health guesses) ----
+x/12x $ecx+0x3b0
+echo ### PINNING ship+0x70 = 0.0 for ~60 frames. WATCH BOTH BARS NOW. ###
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+set *(int*)($ecx+0x70) = 0x00000000
+c
+echo == released ==
+x/8x $ecx+0x70
+echo ### If a bar emptied while pinned, +0x70 is the bound field. ###
+quit
