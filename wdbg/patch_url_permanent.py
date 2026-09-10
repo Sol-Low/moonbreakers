@@ -18,9 +18,12 @@ Patch 4 (SEND RATE): raise the local-ship state-send frequency (_DAT_0091cd7c, t
                 is the root latency/smoothness lever for remote-ship sync: a denser
                 source stream lets the gs_stub upsampler interpolate over smaller gaps
                 so INTERP_DELAY can drop. Pair a higher rate with a lower INTERP_DELAY.
-Patch 6 (HEALTH): drive the cockpit dashboard damage bar (+ enemy HealthBar) from server HP
-                by detouring the network-only op3 path to do ship->health(+0x74) -= dmg.
-                Toggle with MB_HEALTH=0. See docs/sessions/HEALTHBAR_2026-06-10.md §s47.
+Patch 6 (HEALTH): ★OBSOLETE / OFF by default since s58 (2026-09-09). The real health field
+                is ship+0x3d8 and the real server drove it with Ship dirty bit 0x80, which
+                gs_stub now sends (repl_update_ship_health). This detour subtracted op3 damage
+                from ship+0x74 = the Shooter's heat capacity, i.e. it shrank the heat gauge on
+                every hit. Kept only for archaeology; MB_HEALTH=1 re-enables it.
+                See docs/sessions/HEALTHBAR_2026-06-10.md §s58.
 
 --- Patch 1 (URL) details ---
 
@@ -216,7 +219,7 @@ assert len(launch_new) == len(LAUNCH_OLD)
 # bar back up between hits. If either bites, switch to absolute-set (gs_stub sends remaining HP
 # in a spare DamageInfo field and the cave FSTPs that instead of FSUB).
 # MB_HEALTH=0 disables; MB_HEALTH_OFF=0x74 goes back to the old (wrong) field for A/B testing.
-HEALTH_PATCH   = os.environ.get("MB_HEALTH", "1") != "0"
+HEALTH_PATCH   = os.environ.get("MB_HEALTH", "0") != "0"   # s58: OFF (see header)
 HEALTH_DET_VA  = 0x533b6c
 HEALTH_DET_OLD = bytes.fromhex("c745fc00000000")          # MOV [EBP-4],0  (7B, displaced)
 HEALTH_CAVE_VA = CAVE_VA + len(cave)                      # 20B tail, right after URL code+slot

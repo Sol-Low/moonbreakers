@@ -99,9 +99,14 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   tracers enabled (`TRACER_PRIMARY=True`) but **did not render** in the s42 test —
   `_spawn_tracers` has no diag log; first step is logging whether it even fires
   (needs `cl.last_pos`; fire msgs may only arrive on hits).
-- ⬜ **Victim's own health BAR doesn't move** (damage numbers/FX do). The bar reads the
-  client's local mHealth, which nothing writes client-side (op3 is FX-only, verified by
-  watchpoint s39). Needs a binary patch (client-side decrement) or an undiscovered wire.
+- ✅ **Player health bars (own dashboard + enemy HealthBar) — WORKING on hw (s58).**
+  Health = `ship+0x3d8`, replicated by Ship UPDATE dirty `0x80` (the real server's wire).
+  gs_stub sends `repl_update_ship_health` on every hit + while regenerating, and the
+  create's config floats carry real maxHealth/regenRate (were AB values → 30 HP ships).
+  Patch 6 is OFF. Probe: `wdbg/cmds_hp3d8.txt`. Uncommitted at end of s58.
+- ⬜ **Turret health bars don't move.** Likely wire: Turret UPDATE dirty `0x01` f32 →
+  `turret+0xf8` (ctor inits it from turretSpec+4; server mHealth is +0xe0). Plan + static
+  facts in `docs/sessions/HEALTHBAR_2026-06-10.md` §s58 "TURRETS".
 - 🟡 **Primary damage tuning.** Real per-bullet dmg = `POOL_DMG[widx]` from the burst's
   weaponSpecIdx × `COMBAT_PRIMARY_SCALE=0.5` (wire's own f32 dmg is always 1.0). TTK
   mamba ≈ 2 s sustained — hot; tune the scale.

@@ -1,0 +1,98 @@
+# cmds_hp3d8.txt — s58: read the REAL client health field live (read-only, no pins).
+# ship+0x3d8 = health, ship+0x42c = maxHealth (both from the create's config floats),
+# ship+0x43c = regenRate, ship+0x3dc = seconds since last damage,
+# shipConfig+0x90/+0x94 = regenRate/regenDelay from the ship json.
+# Break in the ship tick regen block (FUN_00531590 @0x532175, runs every FLYING frame);
+# ship = [EBP-0x14]. Run the stubs with MB_WAVE=0 so the tube wait doesn't eat the run.
+# Expected on a Mamba with the s58 gs_stub: 0x3d8 = 0x43fa0000 (500) = 0x42c, 0x43c =
+# 0x42480000 (50). After being shot, 0x3d8 must drop by the server's damage, then climb
+# back at 50/s once 0x3dc passes cfg+0x94 (5.0 = 0x40a00000).
+# winedbg prints dwords MSB-first: decode as big-endian floats.
+break *0x00532175
+echo ### tick bp set. DEPLOY + LAUNCH NOW. ###
+c
+echo === HEALTH DUMP #1 (should be full) ===
+echo state_0xf8 (1 = FLYING):
+x/x (*(int*)($ebp-0x14)+0xf8)
+echo health_0x3d8:
+x/x (*(int*)($ebp-0x14)+0x3d8)
+echo maxHealth_0x42c:
+x/x (*(int*)($ebp-0x14)+0x42c)
+echo regenRate_0x43c:
+x/x (*(int*)($ebp-0x14)+0x43c)
+echo sinceDamage_0x3dc:
+x/x (*(int*)($ebp-0x14)+0x3dc)
+echo cfg_regenRate_0x90 / cfg_regenDelay_0x94:
+x/x (*(int*)(*(int*)(*(int*)($ebp-0x14)+0x118)+0x80)+0x90)
+x/x (*(int*)(*(int*)(*(int*)($ebp-0x14)+0x118)+0x80)+0x94)
+delete 1
+echo ### running free — GET SHOT (or ram a turret), then the 2nd dump fires in ~600 frames ###
+break *0x00532175
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+c
+echo === HEALTH DUMP #2 ===
+echo health_0x3d8:
+x/x (*(int*)($ebp-0x14)+0x3d8)
+echo sinceDamage_0x3dc:
+x/x (*(int*)($ebp-0x14)+0x3dc)
+delete 1
+c
+quit

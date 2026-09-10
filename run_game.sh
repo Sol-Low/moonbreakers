@@ -76,8 +76,8 @@ if [[ "$GAME_EXE" == "mb_server.exe" ]]; then
     ORIG="$GAMEDIR/mb_debug.exe.orig"
     MARKER="$GAMEDIR/.mb_server.exe.baked"          # "URL|SEND_HZ|COUNTDOWN|HEALTH|HEALTH_OFF"
     MB_LAUNCH_COUNTDOWN="${MB_LAUNCH_COUNTDOWN:-1}"  # s54: 1 = show the hangar launch countdown
-    MB_HEALTH="${MB_HEALTH:-1}"                      # s47/s57: HUD health patch (Patch 6)
-    MB_HEALTH_OFF="${MB_HEALTH_OFF:-0x70}"           # s57: ship+0x70 = meter cur health
+    MB_HEALTH="${MB_HEALTH:-0}"                      # s58: Patch 6 OFF — health now rides the
+    MB_HEALTH_OFF="${MB_HEALTH_OFF:-0x74}"           #      real wire (gs_stub dirty 0x80)
     WANT="${TARGET_URL}|${MB_SEND_HZ}|${MB_LAUNCH_COUNTDOWN}|${MB_HEALTH}|${MB_HEALTH_OFF}"
     HAVE="$( [[ -f "$MARKER" ]] && cat "$MARKER" || true )"
     if [[ ! -f "$GAMEDIR/$GAME_EXE" || "$HAVE" != "$WANT" ]]; then

@@ -96,8 +96,16 @@ Client → server (serverProcessMessage): `0` state update, `1` primary fire
 Player submsg `[2][1][07]` op7 = secondary fire (server-authoritative).
 
 Server → client (clientProcessMessage):
-- Ship op **3** = damage (DamageInfo wire below) — FX + HUD only, health is
-  server-owned (client never decrements; verified by watchpoint).
+- Ship op **3** = damage (DamageInfo wire below) — FX only (sparks, floating numbers,
+  resets the regen timer `ship+0x3dc`); it never changes health.
+- **Health value = Ship UPDATE dirty `0x80` → f32 → `ship+0x3d8`** (s58). This is the
+  wire the real server used: its dirty-mask builder (0x536cc5) sets 0x80 whenever
+  `ship+0x3d8` differs from the last-sent snapshot. Applies to the local ship too
+  (Deserialize is not is-local gated for this bit). `repl_update_ship_health()`;
+  sent on every hit and at `MB_HEALTH_SYNC_HZ` while regenerating. Max health =
+  create config float `0x42c` (see below); HUD fraction `FUN_00426ef0` = 0x3d8/0x42c
+  drives BOTH the cockpit 12-image damage bar (via `FUN_0044a290` → HumanUI+0xec)
+  and the `ClientUI::roids::HealthBar` under remote ships.
 - Ship op **1** = death/explosion (no payload).
 - Ship op **0** = **launched** (no payload) → `client_ui->vtable[0x44]`
   `FUN_004514d0`: prints the team launch line and unparents the "Launching in N"
@@ -117,6 +125,12 @@ Server → client (clientProcessMessage):
 
 ### Ship create / launch state
 Create payload: `[dirty][speclen][spec][owner+1][40B config floats][pos][vel]...`
+Config floats (`ship+0x424..0x448`; real server fills them in `FUN_00532c60` =
+upgradeMult × spec field): `0x424` maxSpeed · `0x428` afterBurnerMultiplier ·
+**`0x42c` maxHealth** (ctor copies it to `ship+0x3d8` = health) · `0x430` AB tank ·
+`0x434` AB recharge · `0x438` gun mult · **`0x43c` regenRate** (client tick regens
+0x3d8 toward 0x42c after shipConfig+0x94 regenDelay) · `0x440/444/448` weapon mults.
+(0x42c/0x43c carried AB values until s58 → every client ship had 30 HP.)
 Spec key = ship JSON `config.ID` (e.g. `LT_FTR_1_GOV`), registry @ShipSpec+0x80,
 lookup `FUN_004f0d10`. `ship+0xf8` launch-state enum: 0 inert, 2 SPAWN(tube),
 3 LAUNCHING, 1 FLYING (controls live, asserts CS_Freefly). Replicated via dirty
@@ -157,7 +171,12 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 | Address / offset | What |
 |---|---|
 | `FUN_00734400` | replicator client dispatcher (msg-type switch) |
-| `FUN_00533380` | Ship::Deserialize (remote-only) |
+| `FUN_00533380` | Ship::Deserialize (runs for the local ship too: dirty 0x1 state, 0x80 health land on it) |
+| `ship+0x3d8` / `+0x42c` / `+0x43c` / `+0x3dc` | health / maxHealth / regenRate / seconds since last damage (s58) |
+| `FUN_00426ef0` (`FUN_00426f60`/`FUN_00426f40`) | health fraction = 0x3d8/0x42c (getters); feeds HUD damage bar, enemy HealthBar, low-health smoke |
+| `FUN_00533fd0` | Ship::takeDamage (server; Damageable vtable 0x91e120 slot 2; `this`=ship+0x18) — `+0x3c0 -= dmg` → ship+0x3d8, death via `FUN_00534230` |
+| `0x536cc5` | server dirty-mask builder: `snapshot+0x4c != ship+0x3d8` → dirty 0x80 |
+| shipConfig `+0x88..+0x9c` | startingHealth · maxHealth · regenRate · regenDelay · heatCapacity · coolingFactor (loader `FUN_004e9f10`) |
 | `0x533ab0` / `0x5339f0` | Ship clientProcessMessage / serverProcessMessage (vtable 0x91e13c slots 6/7) |
 | `FUN_0052f840` | Ship bind/init (ECX=ship; builds cockpit, binds player+0x60) |
 | `FUN_00531590` → `FUN_00531350` | per-ship tick → forward dead-reckon integrator |

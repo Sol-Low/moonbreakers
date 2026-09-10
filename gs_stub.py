@@ -267,15 +267,25 @@ def repl_create_rock(net_id, spec_sel=1, pos=(0.0, 0.0, 0.0),
     return vle(1) + vle(net_id) + vle(OBJ_ROCK) + p
 
 # --- Per-ship wire-config table -------------------------------------------------
-# The 10 config floats (ship+0x424..0x448) are authoritative from gs_stub. Only 3
-# differ per ship and matter for feel: maxSpeed (0x424 throttle cap + launch fling),
-# afterBurnerTankSize (0x42c AB fuel), afterBurnerRechargeRate (0x43c refill). The
-# rest are safe constants (launch scalars + no-upgrade weapon mults = 1.0).
-#   cfg = [maxSpeed, abMult, abTank, 1.0, 1.0, 1.0, abRecharge, 1.0, 1.0, 1.0]
-# Slot 2 (0x428) is the afterburner SPEED multiplier (AB top speed = maxSpeed*0x428)
+# The 10 config floats (ship+0x424..0x448) are authoritative from gs_stub.
+# ★s58 (2026-09-09): the REAL server fills them in Ship::serverInit FUN_00532c60 (called
+# from the Ship ctor under isServer) — each = upgradeMult(bit) * a spec field:
+#   0x424 = controlSpec+0x88 maxSpeed        0x428 = controlSpec+0x0c afterBurnerMultiplier
+#   0x42c = shipConfig+0x8c **maxHealth**    0x430 = controlSpec+0x14 afterBurnerTankSize
+#   0x434 = controlSpec+0x18 afterBurnerRechargeRate   0x438 = gun mount mult
+#   0x43c = shipConfig+0x90 **regenRate**    0x440/0x444/0x448 = weapon mults
+# The ctor then does ship+0x3d8 = ship+0x42c, i.e. HEALTH = maxHealth. Slots 2 and 6 were
+# mislabeled "AB tank / AB recharge" from s31..s57 — that is why every ship had 30 HP on
+# the client and the dashboard damage bar looked frozen (30/30 vs the server's 500/500).
+#   cfg = [maxSpeed, abMult, maxHealth, abTank, abRecharge, 1.0, regenRate, 1.0, 1.0, 1.0]
+# Slot 1 (0x428) is the afterburner SPEED multiplier (AB top speed = maxSpeed*0x428)
 # AND the launch-fling scalar — see the field-map note in the create builder below.
 # DEFAULT_CFG = Mamba (fallback for unknown specs). SHIP_CFG keyed by json config.ID.
-DEFAULT_CFG = [108.0, 2.5, 30.0, 30.0, 1.3, 1.0, 1.3, 1.0, 1.0, 1.0]
+DEFAULT_CFG = [108.0, 2.5, 500.0, 30.0, 1.3, 1.0, 50.0, 1.0, 1.0, 1.0]
+# {config.ID: (regenRate hp/s, regenDelay s)} — the client tick FUN_00531590 regens
+# ship+0x3d8 += dt*0x43c after shipConfig+0x94 regenDelay seconds without damage (the op3
+# FX handler resets the timer ship+0x3dc). gs_stub mirrors that so server HP == HUD HP.
+SHIP_REGEN = {}
 SPECS_DIR = os.environ.get(
     "MB_SPECS_DIR",
     "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers/media/roids/specs/ships",
@@ -304,17 +314,21 @@ def _load_ship_cfg(specs_dir=SPECS_DIR):
                 c = json.load(f)
             ab_tank = float(c.get("afterBurnerTankSize", 30))
             ab_rech = float(c.get("afterBurnerRechargeRate", 1.3))
+            max_hp  = float(conf.get("maxHealth", conf.get("startingHealth", DEFAULT_CFG[2])))
+            regen   = float(conf.get("regenRate", 0.0))
             cfg = [
                 float(c.get("maxSpeed", 108)),
                 float(c.get("afterBurnerMultiplier", 2.5)),
-                ab_tank,        # 0x42c authoritative AB fuel (HUD, FUN_00531590)
-                ab_tank,        # 0x430 PREDICTED-fuel tank — gates local AB in FUN_00531350
-                ab_rech,        # 0x434 predicted-fuel recharge
+                max_hp,         # 0x42c maxHealth -> ship+0x3d8 health at create (HUD bars read
+                                #       health/0x42c via FUN_00426ef0; s58)
+                ab_tank,        # 0x430 AB fuel tank — gates local AB in FUN_00531350
+                ab_rech,        # 0x434 AB recharge rate
                 1.0,            # 0x438 gun mount mult
-                ab_rech,        # 0x43c authoritative AB recharge
+                regen,          # 0x43c health regenRate (client tick regen, s58)
                 1.0, 1.0, 1.0,  # 0x440/0x444/0x448 weapon mults
             ]
             table[ship_id] = cfg
+            SHIP_REGEN[ship_id] = (regen, float(conf.get("regenDelay", 10.0)))
         except Exception as e:
             print(f"[cfg] skip {os.path.basename(gov)}: {e}")
     print(f"[cfg] loaded per-ship stats for {len(table)} ships")
@@ -455,17 +469,19 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
     #         is the engine's constant tube travel. Our 10s backstop overrode that -> 2700u
     #         overshoot (s53). ★ 0x428 is CREATE-ONLY (Deserialize config block gated ship+0x118==0)
     #         so it can't be lowered for launch then raised for AB — the dual-use is locked.
-    #   0x42c afterBurnerTankSize -> current AB fuel 0x3d8 at bind -> 30  (was 0 = no AB)
-    #   0x430 PREDICTED-fuel tank/clamp max -> abTank. NOT launch-progress (old guess):
-    #         it's the local dead-reckon AB fuel cap in FUN_00531350 (param_2[0x45] =
-    #         clamp(fuel+dt*0x434, 0, 0x430)). Was 1.0 -> local AB drained in ~0.2s and
-    #         cut out (s48). Mirror to abTank so predicted fuel == authoritative (0x42c).
-    #   0x434 predicted-fuel recharge rate               -> abRecharge (mirror of 0x43c)
+    #   0x42c ★s58 = shipConfig **maxHealth** (FUN_00532c60: mult(4) * config+0x8c). The
+    #         ctor copies it into ship+0x3d8 = current HEALTH, and the HUD health fraction
+    #         FUN_00426ef0 = [0x3d8]/[0x42c]. (s31..s57 sent afterBurnerTankSize=30 here,
+    #         so every client ship had 30 HP and the s46 "-22 cratered the bar" test was
+    #         the HEALTH bar working, not an AB gauge.)
+    #   0x430 afterBurnerTankSize (controlSpec+0x14): the dead-reckon AB fuel cap in
+    #         FUN_00531350 (param_2[0x45] = clamp(fuel+dt*0x434, 0, 0x430)). Was 1.0 ->
+    #         local AB drained in ~0.2s and cut out (s48).
+    #   0x434 afterBurnerRechargeRate (controlSpec+0x18) -> abRecharge
     #   0x438 gun mount multiplier (FUN_0056ffe0 +0x18)  -> 1.0
-    #   0x43c afterBurnerRechargeRate                     -> 1.3  (AB fuel recharge: tick
-    #         FUN_00531590 does fuel(0x3d8)+=dt*0x43c after cfg+0x94=5s delay. Was 0 = no
-    #         recharge. winedbg confirms fuel=tank=30 at spawn, so AB has fuel; this just
-    #         restores refill after use.)
+    #   0x43c ★s58 = shipConfig **regenRate** (config+0x90): the ship tick FUN_00531590
+    #         does health(0x3d8) += dt*0x43c, clamped to 0x42c, once ship+0x3dc (time since
+    #         last damage, reset by the op3 FX handler) exceeds config+0x94 regenDelay.
     #   0x440 rocket mount mult, cfg-flag 0x80           -> 1.0
     #   0x444 rocket mount mult, cfg-flag 0x100          -> 1.0
     #   0x448 weapon mult (default/both)                 -> 1.0
@@ -512,6 +528,26 @@ def repl_update_ship_state(net_id, state):
     mask -> misparse -> dropped, ship stuck at its create state.)
     Wire: [1][net_id][0x01 dirty][state byte]."""
     return vle(1) + vle(net_id) + bytes([0x01, state & 0xFF])
+
+def repl_update_ship_health(net_id, hp):
+    """Ship HEALTH UPDATE — the wire the real server used to move the HUD health bars.
+    ★s58 (2026-09-09, static RE of mb_debug): the client's health field is **ship+0x3d8**
+    (mislabeled "AB fuel" since s46). Proof chain:
+      • Ship::takeDamage (server, FUN_00533fd0 = Damageable vtable[2], ship.cpp:0x565) does
+        `this+0x3c0 -= dmg` with this = Damageable = ship+0x18 -> ship+0x3d8, then calls
+        FUN_00534230 (op1 death) when it drops below 0.
+      • The server's dirty-mask builder (0x536cc5) sets **dirty 0x80** when the snapshot's
+        +0x4c (= ship+0x3d8 at last send, Ship::Serialize FUN_005331f0) != ship+0x3d8.
+      • Ship::Deserialize FUN_00533380: `if (dirty & 0x80) ship+0x3d8 = f32` — NOT gated on
+        is-local, so it lands on the victim's own ship too (same as the dirty-0x1 state byte).
+      • HUD: FUN_00426ef0 = health/maxHealth = [ship+0x3d8]/[ship+0x42c]; called by the
+        per-frame HUD update FUN_0041dbc0 both for the local dashboard (-> FUN_0044a290
+        param -> HumanUI+0xec -> 12-image damage bar) and in the remote-ship marker loop
+        (-> FUN_004230b0, the ClientUI::roids::HealthBar under each ship), and by the ship
+        tick for the low-health smoke.
+    Deserialize reads the 0x80 field AFTER the 0x7e movement block and the 0x1 state byte,
+    so a health-only update is just [1][nid][vle 0x80 = 80 01][f32 hp]."""
+    return vle(1) + vle(net_id) + vle(0x80) + struct.pack("<f", float(hp))
 
 def repl_player_launch_time(player_nid, secs):
     """Player UPDATE — drives the "Launching in N" hangar countdown. ★s54: Player::Deserialize
@@ -1099,6 +1135,10 @@ COMBAT_WEAPON_FX_IDX = -1  # weaponSpecIdx for op3 hit FX (-1 = none/safe; 0..21
 COMBAT_ATTRIBUTION = False # send attacker Player net_id as op3 instigator (kill credit);
                            # -1 (none) first for max safety, enable once the wire is proven
 COMBAT_RESPAWN_HP = True   # reset HP to max after death (instant; full respawn flow TBD)
+# ── s58: HUD health bars via the real wire (Ship dirty 0x80 -> ship+0x3d8) ─────────
+HEALTH_SYNC    = os.environ.get("MB_HEALTH_SYNC", "1") != "0"   # send HP to victim + others
+HEALTH_REGEN   = os.environ.get("MB_HEALTH_REGEN", "1") != "0"  # mirror the client's regen
+HEALTH_SYNC_HZ = float(os.environ.get("MB_HEALTH_SYNC_HZ", "4"))  # re-anchor rate while regenerating
 HEALTHBAR_TEST = os.environ.get("MB_HB_TEST", "0") != "0"  # DIAGNOSTIC for the Patch 6 health
                            # bar: on any hit, fire a burst of op3 damage at the VICTIM's OWN ship
                            # without touching server HP or killing them (briefly invincible). The
@@ -1839,6 +1879,10 @@ class ClientState:
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
+        self.last_damage_t = 0.0     # s58: monotonic time of last hit (regen delay gate)
+        self.hp_synced = None        # s58: last HP value pushed over the wire (None = fresh)
+        self.hp_sync_t = 0.0         # s58: monotonic time of that push
+        self.hp_tick_t = 0.0         # s58: last regen integration time
         self.last_pos = None
         self.last_render_pos = None  # s43: accurate rendered world pos (vecC) for tracers/visuals
         self.fire = (0, 0)           # s44: latest primary-firing bools (ship+0x178/0x179)
@@ -2105,6 +2149,52 @@ def _ray_closest_dist(origin, direction, center, max_range):
     closest = tuple(origin[i] + t * d[i] for i in range(3))
     return math.dist(closest, center)
 
+def _send_health(cl, now):
+    """s58: push cl.hp to the client's OWN ship nid (cockpit dashboard damage bar) and to
+    everyone else's copy of it (rship -> the HealthBar drawn under the ship). One wire for
+    both: Ship UPDATE dirty 0x80 -> ship+0x3d8 (see repl_update_ship_health)."""
+    if not HEALTH_SYNC:
+        return
+    hp = max(0.0, float(cl.hp))
+    try:
+        send_msg(cl.conn, repl_update_ship_health(cl.ship_nid, hp))
+    except Exception as e:
+        log(f"  [health] hp -> {cl.name} failed: {e}")
+    _broadcast_others(cl, repl_update_ship_health(cl.rship, hp))
+    cl.hp_synced = hp
+    cl.hp_sync_t = now
+
+def _health_tick(now):
+    """s58 (runs from the 60Hz emitter): mirror the CLIENT's health regen so gs_stub's
+    authoritative HP tracks what the HUD shows, and re-anchor the wire at HEALTH_SYNC_HZ
+    while the value is moving. Client side (ship tick FUN_00531590, every flying ship):
+    after shipConfig+0x94 regenDelay seconds without damage, ship+0x3d8 += dt * 0x43c
+    (regenRate) clamped to 0x42c (maxHealth). We integrate the same curve here; the periodic
+    push only corrects drift (the client regens smoothly on its own between pushes).
+    Gated on cl.ts0 (first relayed state sample) so we never send an UPDATE for a ship a
+    client has not been handed the CREATE for (an unknown nid makes the dispatcher read the
+    dirty byte as an objtype -> crash)."""
+    with _clients_lock:
+        clients = [c for c in _clients if c.alive and c.deployed and c.ts0 is not None]
+    for cl in clients:
+        dt = (now - cl.hp_tick_t) if cl.hp_tick_t else 0.0
+        cl.hp_tick_t = now
+        if HEALTH_REGEN and 0.0 < cl.hp < cl.max_hp and 0.0 < dt < 1.0:
+            rate, delay = SHIP_REGEN.get(cl.spec, (0.0, 10.0))
+            if rate > 0.0 and (now - cl.last_damage_t) > delay:
+                cl.hp = min(cl.max_hp, cl.hp + rate * dt)
+        if cl.hp_synced is None:
+            # Fresh ship: the client ctor already set health = maxHealth (0x42c). Nothing to
+            # send; just record the baseline so the first real change triggers a push.
+            cl.hp_synced = cl.hp
+            cl.hp_sync_t = now
+            continue
+        if abs(cl.hp - cl.hp_synced) < 0.5:
+            continue
+        if (now - cl.hp_sync_t) < 1.0 / max(HEALTH_SYNC_HZ, 0.1):
+            continue
+        _send_health(cl, now)
+
 def apply_damage(victim, dmg, impact, attacker=None):
     """Server-authoritative damage (Track A). Subtract victim HP, replicate the hit to the
     victim's client (op3 = FX + damage numbers, on its own ship nid 5) and to every other
@@ -2128,6 +2218,7 @@ def apply_damage(victim, dmg, impact, attacker=None):
             f"(no HP change; watch the dashboard bar). server hp stays {victim.hp:.0f}")
         return
     victim.hp -= dmg
+    victim.last_damage_t = time.monotonic()
     dead = victim.hp <= 0.0
     is_self = attacker is victim
     if COMBAT_ATTRIBUTION and attacker is not None:
@@ -2144,6 +2235,9 @@ def apply_damage(victim, dmg, impact, attacker=None):
     _broadcast_others(victim, repl_damage(victim.rship, dmg, impact,
                                           instigator_nid=inst_others,
                                           weapon_idx=COMBAT_WEAPON_FX_IDX))
+    # s58: push the new HP right behind the FX so the dashboard bar + the enemy HealthBar
+    # move on this very hit (op3 itself never touches health on the client).
+    _send_health(victim, time.monotonic())
     log(f"  [combat] {'SELF-' if is_self else ''}hit {victim.name} -{dmg:.0f} "
         f"-> hp={victim.hp:.0f}/{victim.max_hp:.0f}{' DEAD' if dead else ''}")
     if dead:
@@ -2178,6 +2272,7 @@ def apply_damage(victim, dmg, impact, attacker=None):
             threading.Timer(DESTROY_DELAY, _cleanup, args=(victim,)).start()
         if COMBAT_RESPAWN_HP:
             victim.hp = victim.max_hp     # HP reset for the respawn (re-deploy also resets it)
+            victim.hp_synced = None       # s58: the respawned ship is created at full health
         if DEATH_RESPAWN:
             def _respawn(v):
                 try:
@@ -2426,6 +2521,8 @@ def _interp_emitter():
                                 etel[cl.slot] = [quat, 0, 0.0, 0.0]
             # CTF: advance the flag state machine + stream flag positions each frame.
             _flag_tick(loop_t)
+            # s58: health regen + periodic HP re-anchor (dashboard bar / enemy HealthBar).
+            _health_tick(loop_t)
         except Exception as e:
             log(f"  [interp] emitter error: {e}")
         slp = period - (time.monotonic() - loop_t)
@@ -3154,6 +3251,8 @@ def handle(conn, addr):
                 cl.spec = picked
                 cl.max_hp = SHIP_HP.get(cl.spec, DEFAULT_HP)   # HP from the picked ship
                 cl.hp = cl.max_hp
+                cl.hp_synced = None          # s58: fresh ship = full health on every client
+                cl.last_damage_t = 0.0
                 # spawn point = this client's carrier + its assigned launch tube
                 carrier_pos = PIRATE_CARRIER_POS if cl.carrier_idx == 1 else GOV_CARRIER_POS
                 tx, ty, tz = CARRIER_TUBES[cl.tube]

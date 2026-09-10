@@ -34,7 +34,8 @@ python3 wdbg/patch_url_permanent.py  # rebuild mb_server.exe from .orig
 - Both exe modes are pure UberNet **clients**; there is no hidden native server.
   gs_stub IS the server. (Self-host disproven: `docs/sessions/SELFHOST_2026-05-31.md`.)
 - Client never simulates authority: health, hits, death, respawn = server sends
-  the wire (Ship op3/op1, Player op3/op0). HUD follows server messages.
+  the wire (Ship op3/op1, Player op3/op0). HUD follows server messages. The health
+  VALUE rides Ship UPDATE dirty 0x80 → `ship+0x3d8` (s58); op3 is FX only.
 - UPDATE wire has **no objtype byte**; CREATE does. Create interp scalar must be
   **−1.0** or remote clocks seed wrong (frozen-rotation bug, s38).
 - The 60 Hz server upsampler is REQUIRED (client dead-reckons forward-only

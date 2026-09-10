@@ -1,8 +1,99 @@
-# HUD health bar — investigation (s46, WIP) — 2026-06-10
+# HUD health bar — investigation (s46 → s58) — 2026-06-10 .. 2026-09-09
 
-**Status: PATCH STAGED (2026-06-14, s47) — awaiting hardware confirmation.** The first attempt
-(s46, below) hit the wrong field and was reverted. The redo is now implemented as **Patch 6**
-in `wdbg/patch_url_permanent.py` and deploys on next `run_game.sh` (bake marker invalidated).
+**Status: ★★★ CONFIRMED ON HARDWARE (s58, 2026-09-09) for PLAYER ships** — own dashboard
+damage bar AND the enemy HealthBar under other ships both move with server HP, via the real
+wire, no binary patch. User: "Holy moly its working for players". **Open: TURRET health bars
+don't move** (notes at the end of this section). Everything below s58 is the history of
+looking in the wrong place; keep it for the offset facts.
+
+### s58 result + next steps (written at session end, uncommitted on master)
+- Working: hits drop the victim's bar and the bar the shooter sees; regen behaviour not
+  explicitly reported yet (watch: after `regenDelay` the bar should climb at `regenRate`; if
+  the client's bar climbs but gs_stub's HP doesn't, `MB_HEALTH_REGEN` mirroring is off by
+  timing — compare `[combat] hp=` log vs the bar).
+- TODO commit: `gs_stub.py`, `run_game.sh`, `wdbg/patch_url_permanent.py`, docs, new
+  `wdbg/cmds_hp3d8.txt`. Suggested msg: `feat(health): HUD health bars via Ship dirty 0x80`.
+- **TURRETS (open):** turret HP is server-owned in `_turret_hp` and `_hit_turret` only sends
+  op0 (FX) + op1 (death); nothing replicates the value. Static facts so far:
+  - Server-side `Turret::takeDamage FUN_0056ade0`: `mHealth` = **turret+0xe0**
+    (`local_14[0x38]`), `mHealth == mHealth` NaN assert turret.cpp:0x1e4.
+  - `Turret::Deserialize FUN_0056a970` dirty bits: `&1` f32 → **turret+0xf8**, `&2` pos →
+    +0x158, `&4` orient → +0x10c, `&8` byte → +0x170, `&0x10` target nid → +0x14c.
+  - Turret ctor `FUN_0056a070` @line "…+0xf8 = *(turretSpec(+0x11c) + 4)" — +0xf8 is
+    initialised from turret-spec field +4. If spec+4 is the turret's maxHealth, then
+    **dirty 0x1 is the turret health wire** (same pattern as the ship: server mHealth at one
+    offset, replicated copy at another that the HUD reads), and +0xe0 is the server-only
+    accumulator.
+  - Next steps, in order: (1) `ghidra decompile` the turret spec loader (find who stores
+    turretSpec+4; string "maxHealth" refs are 0x4eac89 = ship loader and **0x4fc9fc /
+    FUN_004fc9d0 → FUN_00505b50** — that second one is probably the turret/other spec
+    loader, check it); (2) find the HUD reader: `ghidra find bytes f8000000` hits inside
+    `FUN_0041dbc0` / the marker loop (0x41fd67, 0x420a75…) — see which one indexes a Turret
+    (Targetable, not Collidable+0x80 like ships); (3) cheapest test: in `_hit_turret` send
+    `vle(1)+vle(tnid)+bytes([0x01])+struct.pack("<f", hp)` to all (gate on a new
+    `MB_TURRET_HEALTH_SYNC` flag) and watch the turret bar. Bars for `indestructible`
+    turrets should stay full (don't send). Send only via `_broadcast_all` (turrets are
+    shared objects; every synced client has the CREATE).
+
+## s58 (2026-09-09) — the health field is `ship+0x3d8`, the wire is Ship dirty 0x80
+
+The s46 "offset trap" was the trap: `ship+0x3d8` was labelled AFTERBURNER FUEL because gs_stub
+sent `afterBurnerTankSize` (30) in config float `0x42c` and the ctor copies 0x42c into 0x3d8.
+The regen block in the tick then looked like an AB refill. It was health all along, with a
+30 HP max — which is why the s46 patch's single −22 "cratered the bar": that WAS the health
+bar reading 8/30. Static proof chain (ghidra-cli on mb_debug.exe, all decompiles):
+
+1. **Spec loader** `FUN_004e9f10`: shipConfig `+0x88 startingHealth · +0x8c maxHealth ·
+   +0x90 regenRate · +0x94 regenDelay · +0x98 heatCapacity · +0x9c coolingFactor` (the string
+   pushes at 0x4eac01/0x4eac88/0x4ead0f/... pair with `FSTP [spec+off]`).
+2. **Server ship init** `FUN_00532c60` (called from the Ship ctor under `isServer`) fills the
+   10 config floats: `0x424 = ctrl+0x88 maxSpeed · 0x428 = ctrl+0x0c abMult · **0x42c =
+   config+0x8c maxHealth** · 0x430 = ctrl+0x14 abTank · 0x434 = ctrl+0x18 abRecharge ·
+   0x438 gun mult · **0x43c = config+0x90 regenRate** · 0x440/444/448 weapon mults`.
+   The ctor (`FUN_0052f840` @0x52fb39) then does `ship+0x3d8 = ship+0x42c`, `ship+0x3dc = 0`.
+3. **Server takeDamage** `FUN_00533fd0` = Damageable vtable (0x91e120) slot 2, asserts
+   `replicator()->isServer()` ship.cpp:0x565. With `this` = Damageable = ship+0x18 it does
+   `this+0x3c0 -= damage` (= **ship+0x3d8**), `this+0x3c4 = 0` (= ship+0x3dc timer), awards
+   the attacker (`FUN_00478400`) and calls `FUN_00534230` (op1 death) when `< 0`. Same shape
+   as the turret's `FUN_0056ade0` (`mHealth == mHealth` assert, turret+0xe0).
+4. **Server dirty mask** (0x536cc5..0x536ce3): `FLD [snapshot+0x4c]; FLD [ship+0x3d8];
+   FUCOMPP; ... OR dirty,0x80`. `Ship::Serialize FUN_005331f0` stores `snapshot+0x4c =
+   ship+0x3d8`. So **dirty 0x80 == "health changed"** — the wire the 2013 server sent.
+5. **Client Deserialize** `FUN_00533380`: `if (dirty & 0x80) ship+0x3d8 = readFloat()`,
+   unconditional (not is-local gated), read after the 0x7e block and the 0x1 state byte.
+   Health-only update = `[1][nid][80 01][f32]`.
+6. **HUD readers**: `FUN_00426f60` = `[ship+0x3d8]`, `FUN_00426f40` = `[ship+0x42c]`,
+   `FUN_00426ef0` = their quotient. Callers: the per-frame HUD update `FUN_0041dbc0`
+   @0x41df90 (local ship → arg of `FUN_0044a290` → HumanUI+0xec → cockpit damage images)
+   and @0x41e48e (remote-ship marker loop → `FUN_004230b0` → `ClientUI::roids::HealthBar`),
+   plus the ship tick @0x53208b/0x5320b0/0x5320d2 (low-health smoke amount).
+7. **Client regen** (tick `FUN_00531590` @0x5321d5, every flying ship, not server-gated):
+   `0x3dc += dt; if (config+0x94 < 0x3dc) 0x3d8 = clamp(0x3d8 + dt*0x43c, 0, 0x42c)`. The
+   op3 FX handler `FUN_00534ca0` resets 0x3dc, so the client's regen delay restarts on each
+   hit exactly like the server's.
+
+Why every earlier probe missed it: the s57b "50..20000 scan" saw 30.0 at +0x3d8 and skipped it
+(gs_stub's own bad config made it look like a fuel tank), +0x70/+0x74 are the Shooter heat
+meter, and Patch 6 subtracted op3 damage from +0x74 = heat CAPACITY (shrinking the heat gauge).
+
+**Fix (gs_stub, no exe patch):**
+- `_load_ship_cfg`: cfg[2] = `maxHealth`, cfg[6] = `regenRate` (from the ship json config);
+  `SHIP_REGEN[id] = (regenRate, regenDelay)`. DEFAULT_CFG updated (500 / 50).
+- `repl_update_ship_health(nid, hp)` = `[1][nid][vle 0x80][f32]`.
+- `apply_damage` → `_send_health(victim)`: to the victim's own ship nid AND broadcast on
+  `rship` to the others, right after the op3 FX (the enemy HealthBar and the dashboard use
+  the same field).
+- `_health_tick` in the 60 Hz emitter: mirrors the client regen (same rate/delay) and
+  re-anchors at `MB_HEALTH_SYNC_HZ` (4) while HP is moving. Gated on `cl.ts0` so no UPDATE
+  is sent for a ship a client hasn't been handed the CREATE for. Flags: `MB_HEALTH_SYNC`,
+  `MB_HEALTH_REGEN`.
+- Patch 6 OFF by default (`MB_HEALTH=0` in run_game.sh + patcher); the bake marker changes
+  so the next `run_game.sh` re-bakes a clean exe.
+
+**GUI test:** restart gs_stub, get shot → own dashboard damage bar drops on the hit; the
+other player sees the bar under your ship drop; ~regenDelay later it climbs at regenRate.
+If nothing moves, `./wdbg/run_wdbg.sh wdbg/cmds_hp3d8.txt` (MB_WAVE=0) reads 0x3d8/0x42c
+live and tells whether the wire landed (0x3d8 dropped) or the HUD didn't redraw.
 
 ## s47 implementation (2026-06-14)
 - **Where:** detour the NETWORK-ONLY op3 path — `Ship::clientProcessMessage` `FUN_00533ab0`,
