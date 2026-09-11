@@ -10,3 +10,7 @@ ubernet_profile.json
 moonbreakers.conf
 # Docker Compose local overrides (machine-specific paths)
 .env
+# player database (mbdata.py) + WAL sidecars + backups
+moonbreakers.db
+moonbreakers.db-*
+moonbreakers.db.*.bak
