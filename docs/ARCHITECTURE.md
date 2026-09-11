@@ -201,6 +201,19 @@ i.e. `turret+0xf0 == -1`) then dirty-gated: `&1` f32→+0xf8 · `&2` pos f32×3�
 team array `world+0x10c` (distinct from the carrier's `world+0xf8`). Implemented
 as `repl_create_turret()` in gs_stub.
 
+## 6b. The debug build's in-process dev harness (s60 — patch built, NOT GUI-tested)
+
+`mb_debug.exe` links `roids::RoidsStandaloneGame` (ctor `FUN_0051fb00`, **zero callers**):
+one process = a real `roids::RoidsServer` (+`ServerUI`) + 8 `RoidsClientShell` views over an
+in-process fake UberNet (`StandaloneUberNetBackend`, no HTTP/TCP). `main` (`FUN_004d1e60`)
+only ever builds `RoidsSteamClientGame`; there is **no argv mode** — `standalone-build` /
+`standalone-server` are internal tags, and the only positional argv is the UberNet URL.
+`wdbg/patch_standalone.py` rewrites the ctor call in `main` (@0x4d22fe) →
+`mb_standalone.exe`; run with `./run_game.sh --exe mb_standalone.exe` (stubs not needed).
+Keys: **F3..F9 = client views, F10 = server view** (keycodes F1=0x100; the banner text is
+off by one). `FUN_00461070` is string-equals, not an init guard (s31 note was wrong).
+Full map + catalog of other debug bits: `docs/sessions/STANDALONE_HARNESS_2026-09-10.md`.
+
 ## 7. Debugging workflow
 
 - **winedbg in the SLR container**: `./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt` — feeds a
