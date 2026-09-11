@@ -141,3 +141,41 @@ warnings are harmless). Watch `logs/game.log` for the banner, "Loading package �
    banner text delivered as the fake backend's `motd`. No "server: got ticket" until
    someone presses Play. Note the on-screen banner (F1/F2-F9) vs the code (F3-F9/F10).
 Next: press Play on a client view; check log for `server: got ticket`, then F10.
+
+## 8. Second hands-on pass — profile / unlock (stopped early on request)
+
+Observed by the user: the region picker lists 3 regions, every client view is a
+different user, nothing is unlocked, and unlocking fails.
+
+- **Regions = the fake backend's own list** (`USEast`, `EUWest`, `Australia` @0x96e214..
+  next to its "localhost"/"DirectPort"/"WebSocketPort" literals). No HTTP left the
+  process: ubernet_stub.log shows no requests during the harness run.
+- **Each view is its own user by design**: `StandaloneUberNetConnector` logs each shell
+  in as its view name (`dev-F2` … `dev-F9`).
+- **Balances**: `FUN_0078ab80` seeds every user with CR 2,000,000 / RE 10,000 / H3 1,000
+  (literals @0x96b57c). Inventories start EMPTY and the backend never grants `IsFree`
+  items — "unlocked" is decided by the inventory, so a fresh user owns nothing.
+- **Unlock path exists in the backend**: client provider vtable @0x96e2ac; slots
+  `FUN_0079b030` profile (VirtualCurrency/UberName/DisplayName/UserTitleData),
+  `FUN_0079b860` catalog passthrough, `FUN_0079b9b0` inventory, `FUN_0079c360` start
+  purchase (OrderId/ProviderName/Currency → order state +0x24), `FUN_0079cb00` confirm
+  (Items → inventory, VirtualCurrency debit).
+- **Catalog item schema** (client parser `FUN_00726280`, price parser `FUN_007251e0`):
+  ObjectName, DisplayName, ClassName, Description, VCAmount, `Prices` = JSON **object**
+  {currencyCode: number} (object-begin `FUN_007a9df0` asserts type 5; empty/missing is
+  skipped), DropDate, Expiration, IsFree, ValidUsageCount (null-checked).
+- **BLOCKER (unresolved)**: every catalog I generated is rejected at package load with
+  `Invalid item in catalog: Json value isn't an object` (catch @0x726ed8). Runs:
+  18 items, 2 free w/ `{}` + 16 priced → 16 rejected; diagnostic 18 items (6 not-free
+  `{}`, 6 not-free priced, 6 free priced) → **all 18 rejected**. So the throw is not
+  simply the price map or IsFree; something about the *item* as parsed from the file
+  differs from the two originally-accepted entries (only remaining differences: item
+  order/description text, `json.dump(indent=1)` formatting, or an object-typed field I
+  haven't identified — the 5 "isn't an object" copies @0x96f008.. belong to 5 different
+  throw sites, and I only traced two). Next cheap probe: write the ORIGINAL 2-item
+  file back verbatim with only `"Prices": {"CR": 1000}` added to one item and diff the
+  log; then bisect formatting. `wdbg/make_standalone_catalog.py` keeps the 18-item
+  generator (currently produces 2 accepted items); the game dir was restored to the
+  original 410-byte 2-ship catalog + re-signed manifest.
+- Untested alternative that avoids the catalog entirely: patch the backend's user
+  creation (`FUN_0078ab80`) to pre-fill the inventory, or seed via the confirm path.
