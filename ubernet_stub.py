@@ -223,128 +223,102 @@ _CATALOG = [
     for sid, cls, dname in _SHIPS
 ]
 
+# ── Accounts & persistence (mbdata.py / SQLite) ───────────────────────────────────
+# Identity = the SteamID64 parsed from the Steam session ticket the client posts to
+# /GC/Authenticate_v2 (mbdata.parse_steam_ticket; no signature check — LAN trust).
+# Everything persistent (profile CustomizationData/KeyBindings/ProfileItems, currency
+# CR/H3 + ledger, stats, match history) lives in $MB_DATA_DIR/moonbreakers.db, shared
+# with every gs_stub instance. Design: docs/design/PLAYER_DATA.md.
+#
 # Currency codes the client actually reads (RE'd from the balance-display fn
 # FUN_0043d0f0 -> GetVirtualCurrency(FUN_00725570); code literals "CR"/"H3" at 0x8fc7dc):
-#   "CR" = Cred  (credibility / soft currency, earned in matches, buys upgrades)
+#   "CR" = Cred  (soft currency, earned in matches, buys upgrades)
 #   "H3" = He-3  (premium currency, unlocks ships faster + buys boosts)
-# The old "UN" code was never read by the client, so currency displayed as 0/0.
-CUR_CRED = "CR"
-CUR_HE3  = "H3"
-START_CRED = 50000     # generous starting balances (match-reward earning not wired yet)
-START_HE3  = 5000
-_VIRTUAL_CURRENCY = {CUR_CRED: START_CRED, CUR_HE3: START_HE3}
+#
+# Sessions: Authenticate mints a 'game' token returned as SessionTicket; the client
+# echoes it as X-Authorization on every later request. Matchmake mints a single-use
+# 'match' ticket that the client hands verbatim to gs_stub as its first TCP message.
+#
+# Same-box dev testing: two clients on one machine share a SteamID. A second
+# Authenticate from the same SteamID+IP within mbdata's dup window gets a shadow
+# player "<sid>#2" (MB_ALLOW_DUP_STEAM=1, default). Set 0 on a real LAN if you ever
+# want a relaunch within 2 min to be treated as the same player regardless.
+#
+# Legacy ubernet_profile.json is NOT auto-imported; `python3 mbdata.py migrate-json
+# ubernet_profile.json` then `mbdata.py claim <id> <steam_id>` if that progress matters.
+import mbdata
+STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
+ALLOW_DUP_STEAM = os.environ.get("MB_ALLOW_DUP_STEAM", "1") != "0"
+# Unknown/expired X-Authorization: 0 (default) = log + fall back to the most recently
+# authenticated player (keeps a mid-session stub restart from stranding the client);
+# 1 = HTTP 401. Client behaviour on 401 is untested — flip only with the GUI at hand.
+STRICT_AUTH = os.environ.get("MB_STRICT_AUTH", "0") == "1"
+GAME_SESSION_TTL = int(os.environ.get("MB_GAME_SESSION_TTL", str(24 * 3600)))
+MATCH_TICKET_TTL = int(os.environ.get("MB_MATCH_TICKET_TTL", "300"))
 
-def _grant_currency(uber_id: str, code: str, delta: int) -> int:
-    """Add (or subtract, if delta<0) currency for an account; persists. Returns new balance.
-    Clamps at 0. Used by purchases (spend) and, later, match rewards (earn)."""
-    with _profile_lock:
-        cur = _profile_for(uber_id)["VirtualCurrency"]
-        cur[code] = max(0, int(cur.get(code, 0)) + int(delta))
-        _save_profiles()
-        return cur[code]
+_last_player_lock = threading.Lock()
+_last_player = [None]            # most recently authenticated Player (fallback)
 
-# ── Persistent player profile ────────────────────────────────────────────────────
-# The game stores account progress as Profile "CustomizationData" key/value pairs:
-#   - HELPID_*  tutorial/help "seen" flags (Value "1" once dismissed) -> persisting
-#     these stops the tutorial prompts reappearing every launch
-#   - settings: GraphicsDetail, MusicVolume, SoundFXVolume, VoiceoverVolume, region
-#   - UI state: SMARTUI_LastGroupSelected
-# It WRITES them via POST /GC/Profile/Update and READS them via GET /GC/Profile. We
-# persist to a JSON file so progress survives restarts (keyed by UberId for future
-# multi-account support; currently a single account "1" = Player1).
-PROFILE_FILE = os.path.join(_DATA_DIR, "ubernet_profile.json")
-_profile_lock = threading.Lock()
+def _client_ip(handler) -> str:
+    return handler.client_address[0] if handler.client_address else ""
 
-# Fresh-profile defaults: mark every known first-time/help prompt as already seen so a
-# brand-new save starts with tutorials OFF (evergreen). Any HELPID not listed here just
-# appears once and then persists after the game posts it dismissed.
-_DEFAULT_HELP_SEEN = {
-    "HELPID_Main_Menu_First_Time": "1",
-    "HELPID_First_Time_Instructions": "1",
-    "HELPID_Hangar_First_Time": "1",
-    "HELPID_Lobby_First_Time": "1",
-    "HELPID_Options_First_Time": "1",
-    "HELPID_Upgrades_First_Time": "1",
-    "HELPID_Light_Fighter_Description": "1",
-    "HELPID_Medium_Fighter_Description": "1",
-    "HELPID_Heavy_Fighter_Description": "1",
-    "HELPID_Bomber_Description": "1",
-    "HELPID_Carrier_Assault_Description": "1",
-}
-
-def _load_profiles() -> dict:
+def _authenticate(handler, body: bytes):
+    """Authenticate_v2 → (Player, session_token). Malformed/missing ticket → synthetic
+    identity 'anon:<ip>' so a broken Steam client still gets a persistent player."""
+    steam_id = None
     try:
-        with open(PROFILE_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        # No save yet -> seed the single account with tutorials pre-dismissed.
-        return {"1": {"CustomizationData": dict(_DEFAULT_HELP_SEEN),
-                      "KeyBindings": [], "ProfileItems": []}}
-
-_PROFILES = _load_profiles()   # { uber_id: {"CustomizationData": {name: value}, "KeyBindings": [...], "ProfileItems": [...]} }
-
-def _profile_for(uber_id: str) -> dict:
-    new = str(uber_id) not in _PROFILES
-    p = _PROFILES.setdefault(str(uber_id), {})
-    # New accounts start with tutorials pre-dismissed (evergreen), same as account 1.
-    p.setdefault("CustomizationData", dict(_DEFAULT_HELP_SEEN) if new else {})
-    p.setdefault("KeyBindings", [])
-    p.setdefault("ProfileItems", [])
-    # Per-account currency (persisted). Track B earns/spends these.
-    cur = p.setdefault("VirtualCurrency", dict(_VIRTUAL_CURRENCY))
-    cur.pop("UN", None)                              # drop legacy code the client never read
-    cur.setdefault(CUR_CRED, START_CRED)             # ensure the real codes exist
-    cur.setdefault(CUR_HE3, START_HE3)
-    return p
-
-def _save_profiles():
-    try:
-        tmp = PROFILE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_PROFILES, f, indent=2)
-        os.replace(tmp, PROFILE_FILE)
+        req = json.loads(body) if body else {}
+        t = mbdata.parse_steam_ticket((req.get("AuthData") or {}).get("SessionTicket", ""))
+        if t is not None:
+            steam_id = t.steam_id
+            if t.app_id not in (None, 208030):
+                _log(f"  [auth] WARN ticket app_id={t.app_id} (expected 208030)")
     except Exception as e:
-        _log(f"[profile] save failed: {e}")
+        _log(f"  [auth] ticket parse failed: {e}")
+    ip = _client_ip(handler)
+    if steam_id is None:
+        steam_id = f"anon:{ip or 'unknown'}"
+        _log(f"  [auth] WARN no SteamID in ticket -> identity {steam_id!r}")
+    player = STORE.player_for_steam(steam_id, ip, allow_dup=ALLOW_DUP_STEAM)
+    token = STORE.new_session(player.id, "game", GAME_SESSION_TTL, ip)
+    with _last_player_lock:
+        _last_player[0] = player
+    _log(f"  [auth] steam {steam_id} -> player {player.id} {player.display_name!r}"
+         f"{' (shadow)' if player.is_shadow else ''} from {ip}")
+    return player, token
 
-def _custom_as_list(p: dict) -> list:
-    return [{"Name": n, "Value": v} for n, v in p["CustomizationData"].items()]
-
-
-# ── Accounts (per-login identity) ────────────────────────────────────────────────
-# Two same-machine clients share one Steam account (the auth ticket embeds the same
-# SteamID; only per-request nonces differ), so we can't tell them apart by ticket
-# content. Instead we assign accounts by LOGIN ORDER: the 1st Authenticate -> Player1,
-# the 2nd -> Player2, etc. We hand each a DISTINCT SessionTicket, and the client echoes
-# it back as the "X-Authorization" header on every later request, so we map each request
-# to its account. (On real LAN with different Steam accounts this order scheme still
-# works; SteamID-keyed accounts would be a future refinement for stable cross-session
-# identity.) Profiles + currency are persisted per UberId in ubernet_profile.json.
-ACCOUNT_NAMES = ["Player1", "Player2", "Player3", "Player4"]
-_accounts_by_ticket = {}      # session_ticket -> {"uber_id","name","ticket"}
-_accounts_seq = [0]
-_accounts_lock = threading.Lock()
-
-def _new_account() -> dict:
-    """Allocate the next account by login order and register its session ticket."""
-    with _accounts_lock:
-        n = _accounts_seq[0]; _accounts_seq[0] += 1
-        uid = str(n + 1)                                  # UberId "1","2",...
-        name = ACCOUNT_NAMES[n] if n < len(ACCOUNT_NAMES) else f"Player{n + 1}"
-        ticket = f"stubtoken-{uid}"
-        acct = {"uber_id": uid, "name": name, "ticket": ticket}
-        _accounts_by_ticket[ticket] = acct
-    _log(f"  [account] login #{uid} -> {name!r} (ticket {ticket})")
-    return acct
-
-def _account_for(handler) -> dict:
-    """Resolve a request's account from the X-Authorization session ticket the client
-    echoes after auth. Falls back to account 1 for pre-auth / unknown-ticket calls."""
+def _player_for(handler):
+    """Resolve X-Authorization → Player, or None (caller sends 401) under STRICT_AUTH.
+    Non-strict: fall back to the last authenticated player (logged)."""
     tok = handler.headers.get("X-Authorization")
-    acct = _accounts_by_ticket.get(tok)
-    if acct is None:
-        acct = _accounts_by_ticket.get("stubtoken-1") \
-               or {"uber_id": "1", "name": ACCOUNT_NAMES[0], "ticket": "stubtoken-1"}
-    return acct
+    player = STORE.session(tok, "game")
+    if player is not None:
+        return player
+    with _last_player_lock:
+        fallback = _last_player[0]
+    if fallback is None:
+        rows = STORE.players()
+        fallback = max(rows, key=lambda p: p.last_seen_at or 0) if rows else None
+    if STRICT_AUTH or fallback is None:
+        _log(f"  [auth] unknown X-Authorization {tok!r} -> 401")
+        return None
+    _log(f"  [auth] WARN unknown X-Authorization {tok!r} -> fallback player "
+         f"{fallback.id} {fallback.display_name!r}")
+    return fallback
+
+def _user_info(player) -> dict:
+    """The UserInfo block the client reads (Authenticate + GET /GC/UserInfo)."""
+    return {
+        "UberName":        player.display_name,
+        "DisplayName":     player.display_name,
+        "UberId":          str(player.id),
+        "VirtualCurrency": STORE.balances(player.id),
+        "TicketIsValid":   True,
+        "UserTitleData":   {k: str(v) for k, v in STORE.stats(player.id).items()},
+    }
+
+def _custom_as_list(custom: dict) -> list:
+    return [{"Name": n, "Value": v} for n, v in custom.items()]
 
 
 class UberNetStub(BaseHTTPRequestHandler):
@@ -409,22 +383,13 @@ class UberNetStub(BaseHTTPRequestHandler):
         seq = self._log_request(body)
 
         if "Authenticate" in self.path:
-            acct = _new_account()
-            with _profile_lock:
-                cur = _profile_for(acct["uber_id"])["VirtualCurrency"]
+            player, token = _authenticate(self, body)
             self.send_json(200, {
                 "Registered":    True,
-                "SessionTicket": acct["ticket"],
+                "SessionTicket": token,
                 "TicketIsValid": True,
-                "UberId":        acct["uber_id"],
-                "UserInfo": {
-                    "UberName":        acct["name"],
-                    "DisplayName":     acct["name"],
-                    "UberId":          acct["uber_id"],
-                    "VirtualCurrency": cur,
-                    "TicketIsValid":   True,
-                    "UserTitleData":   {},
-                },
+                "UberId":        str(player.id),
+                "UserInfo":      _user_info(player),
                 "Data":          {},
                 "Provider":      "Steam",
                 "Canceled":      False,
@@ -442,10 +407,17 @@ class UberNetStub(BaseHTTPRequestHandler):
                 req = {}
             region = req.get("Region")
             port = _port_for_region(region)
-            _log(f"  [matchmake] region={region!r} -> game server "
-                 f"{SERVER_HOST}:{port}")
+            player = _player_for(self)
+            if player is None:
+                self.send_json(401, {"result": "Unauthorized"}, seq)
+                return
+            # Single-use ticket the client hands verbatim to gs_stub on connect →
+            # gs_stub resolves player id/display name from the shared DB.
+            ticket = STORE.new_session(player.id, "match", MATCH_TICKET_TTL, _client_ip(self))
+            _log(f"  [matchmake] {player.display_name!r} (player {player.id}) region={region!r} "
+                 f"-> game server {SERVER_HOST}:{port}")
             self.send_json(200, {
-                "Ticket":         "gameticket123",
+                "Ticket":         ticket,
                 "ServerHostname": SERVER_HOST,
                 "ServerPort":     port,
                 "WebSocketPort":  WEBSOCKET_PORT,
@@ -457,13 +429,16 @@ class UberNetStub(BaseHTTPRequestHandler):
             return
 
         if "login" in self.path:
-            acct = _account_for(self)
+            player = _player_for(self)
+            if player is None:
+                self.send_json(401, {"result": "Unauthorized"}, seq)
+                return
             self.send_json(200, {
                 "Registered":    True,
-                "SessionTicket": acct["ticket"],
-                "uber_id":       acct["uber_id"],
-                "uber_name":     acct["name"],
-                "DisplayName":   acct["name"],
+                "SessionTicket": self.headers.get("X-Authorization", ""),
+                "uber_id":       str(player.id),
+                "uber_name":     player.display_name,
+                "DisplayName":   player.display_name,
                 "game":          "roids",
                 "Canceled":      False,
             }, seq)
@@ -478,24 +453,21 @@ class UberNetStub(BaseHTTPRequestHandler):
                 req = json.loads(body) if body else {}
             except Exception:
                 req = {}
-            acct = _account_for(self)
-            with _profile_lock:
-                p = _profile_for(acct["uber_id"])
-                # CustomizationData is sent as a list of {Name, Value}; the game often
-                # posts only the changed entries, so UPSERT by Name rather than replace.
-                for entry in (req.get("CustomizationData") or []):
-                    name = entry.get("Name")
-                    if name is not None:
-                        p["CustomizationData"][name] = entry.get("Value")
-                # KeyBindings / ProfileItems: replace when the game sends a non-empty set.
-                if req.get("KeyBindings"):
-                    p["KeyBindings"] = req["KeyBindings"]
-                if req.get("ProfileItems"):
-                    p["ProfileItems"] = req["ProfileItems"]
-                _save_profiles()
-                ncustom = len(p["CustomizationData"])
-            _log(f"  [profile] {acct['name']} (UberId {acct['uber_id']}) saved "
-                 f"(CustomizationData keys={ncustom})")
+            player = _player_for(self)
+            if player is None:
+                self.send_json(401, {"result": "Unauthorized"}, seq)
+                return
+            # CustomizationData is sent as a list of {Name, Value}; the game often
+            # posts only the changed entries, so UPSERT by Name rather than replace.
+            custom = {e["Name"]: e.get("Value")
+                      for e in (req.get("CustomizationData") or []) if e.get("Name") is not None}
+            # KeyBindings / ProfileItems: replace when the game sends a non-empty set.
+            STORE.update_profile(player.id, custom=custom,
+                                 keybindings=req.get("KeyBindings") or None,
+                                 items=req.get("ProfileItems") or None)
+            ncustom = len(STORE.profile(player.id)["CustomizationData"])
+            _log(f"  [profile] {player.display_name} (UberId {player.id}) saved "
+                 f"(+{len(custom)} CustomizationData, total keys={ncustom})")
             self.send_json(200, {"result": "Success"}, seq)
             return
 
@@ -540,20 +512,13 @@ class UberNetStub(BaseHTTPRequestHandler):
                 _log(f"    (gdb) continue")
                 time.sleep(DEBUG_HOLD)
                 _log(f"  [DEBUG_HOLD] Releasing UserInfo response")
-            acct = _account_for(self)
-            with _profile_lock:
-                cur = _profile_for(acct["uber_id"])["VirtualCurrency"]
-            _user = {
-                "UberName":        acct["name"],
-                "DisplayName":     acct["name"],
-                "UberId":          acct["uber_id"],
-                "VirtualCurrency": cur,
-                "TicketIsValid":   True,
-                "UserTitleData":   {},
-            }
+            player = _player_for(self)
+            if player is None:
+                self.send_json(401, {"result": "Unauthorized"}, seq)
+                return
             self.send_json(200, {
                 "result": "Success",
-                **_user,
+                **_user_info(player),
             }, seq)
             return
 
@@ -578,16 +543,17 @@ class UberNetStub(BaseHTTPRequestHandler):
                 _log(f"  [DEBUG_HOLD] Profile paused {DEBUG_HOLD}s")
                 time.sleep(DEBUG_HOLD)
                 _log(f"  [DEBUG_HOLD] Releasing Profile")
-            acct = _account_for(self)
-            with _profile_lock:
-                p = _profile_for(acct["uber_id"])
-                resp = {
-                    "result":            "Success",
-                    "ProfileItems":      list(p["ProfileItems"]),
-                    "CustomizationData": _custom_as_list(p),
-                    "KeyBindings":       list(p["KeyBindings"]),
-                }
-            self.send_json(200, resp, seq)
+            player = _player_for(self)
+            if player is None:
+                self.send_json(401, {"result": "Unauthorized"}, seq)
+                return
+            p = STORE.profile(player.id)
+            self.send_json(200, {
+                "result":            "Success",
+                "ProfileItems":      p["ProfileItems"],
+                "CustomizationData": _custom_as_list(p["CustomizationData"]),
+                "KeyBindings":       p["KeyBindings"],
+            }, seq)
             return
 
         if "GetTitleData" in self.path:

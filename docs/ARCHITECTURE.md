@@ -28,8 +28,15 @@ Binary addresses refer to `mb_debug.exe` (== patched `mb_server.exe`), image bas
 - **UberNet** was the original online backend. `ubernet_stub.py` impersonates it:
   auth (`/GC/Authenticate_v2` → `Registered:true` skips the browser flow that dies
   under Wine), regions, matchmake (hands out `ServerHostname:ServerPort` =
-  `MB_SERVER_IP`:9090), profile/currency persistence (`ubernet_profile.json`).
-  Accounts are assigned by login order (1st → Player1/UberId 1, ...).
+  `MB_SERVER_IP`:9090), profile/currency/stats persistence.
+  **Identity = SteamID64** parsed from the Steam session ticket in the Authenticate
+  body (byte 12, LE u64; `mbdata.parse_steam_ticket`, no signature check). All player
+  data lives in `$MB_DATA_DIR/moonbreakers.db` (SQLite WAL) behind `mbdata.py`, shared
+  with every gs_stub. Authenticate mints the `SessionTicket` (echoed as
+  `X-Authorization`); Matchmake mints a single-use `Ticket` that the client sends
+  verbatim as its first TCP message to gs_stub → player name/id from the DB. Two
+  clients on one box (same SteamID) get a shadow player `<sid>#2`. Design + schema:
+  `docs/design/PLAYER_DATA.md`. CLI: `python3 mbdata.py players|rename|grant|…`.
 - **gs_stub.py** is the in-match game server. The engine's client/server split is
   real: clients never simulate authority. gs_stub replicates the whole world
   (MCO, skybox, carriers, asteroids, players, ships, shots) and adjudicates

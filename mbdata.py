@@ -290,6 +290,19 @@ class Store:
         with self._lock:
             self._db.close()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self._db.close()
+        except Exception:
+            pass
+
     def now(self) -> int:
         return int(self.clock())
 

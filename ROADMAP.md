@@ -123,14 +123,17 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
 # Track B — Accounts, progression & economy (meta-game, mostly UberNet side)
 Persistent player identity and the XP / credits / He3 / upgrade loop.
 
-- ✅ **Proper player accounts.** Each login is a distinct account by order (1st→Player1/UberId 1,
-  2nd→Player2…), correlated via the SessionTicket echoed as `X-Authorization`. Profiles +
-  currency persisted per UberId. *(Future: SteamID-keyed accounts for stable LAN identity.)*
+- ✅ **Proper player accounts (SteamID-keyed, SQLite).** Identity = SteamID64 parsed from the
+  Steam ticket; one `player` row per SteamID persists across restarts/launch order. Store =
+  `mbdata.py` → `moonbreakers.db`, shared by ubernet_stub + every gs_stub. Session tokens
+  (`X-Authorization`) + single-use matchmake tickets carry identity into the match. Same-box
+  dup clients → shadow player. Design: `docs/design/PLAYER_DATA.md`. *(GUI test pending.)*
 - ✅ **Economy currencies.** Real codes RE'd: `CR` (Cred) + `H3` (He-3) — the old `UN` was never
-  read. Per-account, persistent, starting CR 50000 / H3 5000, with `_grant_currency` (earn/spend).
-- ⬜ **Match results → rewards.** On match end, `gs_stub` reports outcome/stats → `ubernet_stub`
-  awards Cred/He-3/XP via `_grant_currency` and persists. Play/win bonuses are damage-independent;
-  kill-based rewards need Track A. Scoring formula in `specs/scoring/*.json`.
+  read. Per-player, persistent, starting CR 50000 / H3 5000, atomic `STORE.grant` + ledger.
+- 🟡 **Match results → stats/rewards.** `gs_stub._record_match` (on `_declare_winner`) writes
+  match + per-player rows and rolls up matches/wins/losses (+CTF `flag_caps`) into lifetime
+  stats, surfaced as `UserTitleData`. ⬜ Rewards: pass a `rewards=` list to `match_end` once the
+  scoring formula is settled; kill/assist counters need Track A.
 - ❓ **Upgrade system — BLOCKED (lost data).** Ships reference upgrade *categories* (common,
   Magazine, missilefuel, Afterburner, FuelRegen, Laserbeam × 5 levels), but the **definitions**
   (effects + CR/H3 costs) were server-provided via TitleData `upgrades_json`, which is **lost**.
