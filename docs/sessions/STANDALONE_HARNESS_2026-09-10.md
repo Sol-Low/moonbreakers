@@ -4,8 +4,10 @@ Question: what debug/dev facilities does `mb_debug.exe` carry, and can we switch
 on? Answer: the big one is an **in-process server + 8 client views harness**
 (`roids::RoidsStandaloneGame`) that the shipped `main()` never constructs. It is now
 reachable via a one-site patch (`wdbg/patch_standalone.py` → `mb_standalone.exe`).
-**Not yet GUI-tested** — everything below is static RE; the runtime section at the end
-lists what to watch for.
+**GUI-tested to the main menu (same day):** after re-signing one manifest entry the harness
+boots, all 8 client views connect to the in-process backend, and the first view shows the
+main menu as pilot `dev-F2` with 2,000,000 Cred and the banner as MOTD. In-match behaviour
+(Play → in-process RoidsServer) is still untested — see §7.
 
 ## 1. There is no argv "mode" — and no menu
 
@@ -124,3 +126,18 @@ warnings are harmless). Watch `logs/game.log` for the banner, "Loading package �
   initializing the UberNet GameServer service") is the first suspect.
 - SteamAPI_Init still runs first (unchanged; steam_appid.txt covers it).
 - If the string-scope lookup ever asserts on an empty key, set `MB_SA_CLIENT`.
+
+## 7. First run (same day) — result
+
+1. Background launch needs the desktop's X credentials: `DISPLAY=:0`,
+   `XAUTHORITY=/run/user/1000/xauth_XUNRsy` (KDE Wayland + Xwayland), else
+   "CreateWindow failed" right after "loading resource package metadata".
+2. `/roids/standalone/catalog.json: checksum mismatch` → "Could not load item catalog" →
+   exit. The on-disk catalog is a 410-byte 2-ship file (edited 2026-05-16; the original
+   15463-byte one is gone from both installs). Manifest entries are `path: type size md5`;
+   `wdbg/fix_manifest_entry.py` re-signs the line (backs up `manifest.txt.orig`).
+3. With that: package loads (0 failed), `MasterControlObject constructed`, game phase
+   "Idle", 8× "Connecting to <UberNet>…" (the 8 views), main menu on view 1 (`dev-F2`),
+   banner text delivered as the fake backend's `motd`. No "server: got ticket" until
+   someone presses Play. Note the on-screen banner (F1/F2-F9) vs the code (F3-F9/F10).
+Next: press Play on a client view; check log for `server: got ticket`, then F10.
