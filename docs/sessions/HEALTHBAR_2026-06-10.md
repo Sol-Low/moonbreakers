@@ -530,3 +530,4 @@ If the turret bar doesn't move: winedbg-read `turret+0xf8` after a hit (turret n
   half-angle (full hemisphere over the mount) now that the mesh LOS blocks through-hull
   shots; `SHOT_REMOVE_DELAY` 0.5 → 0.1 s (the op1 detonation FX is its own particle system,
   the model can go right away). Hangar turrets keep their 110° cone.
+- 2026-09-10 GUI: torpedo SHOOT-DOWN confirmed working by the user (2-player test).
