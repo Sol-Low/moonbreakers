@@ -406,3 +406,127 @@ field pin, `MB_WAVE=0` required), `cmds_hudsrc.txt` (HUD read bp + pin), `cmds_w
 (write watchpoint + backtrace — the technique that actually worked). `gs_stub.py` gained
 `MB_WAVE=0` (instant launch; the s54 countdown breaks frame-counted debug scripts) and
 `MB_HB_BURST`; `run_game.sh` records `HEALTH|HEALTH_OFF` in the bake marker.
+
+---
+## s59 (2026-09-10) — TURRET and CARRIER health wires (static RE; implemented, needs GUI test)
+
+Same shape as the ship (server mHealth lives in the Damageable subobject at `+0x18`, the
+HUD reads the object-relative copy, the object's first snapshot field replicates it):
+
+| object  | health field | init                                   | dirty bit / encoding | HUD fraction |
+|---------|--------------|----------------------------------------|----------------------|--------------|
+| Ship    | `ship+0x3d8` | cfg float `0x42c` (= maxHealth)        | `0x80`, f32          | `FUN_00426ef0` = 0x3d8/0x42c |
+| Turret  | `turret+0xf8`| `turretSpec+4` = json `startingHealth` (heavy 10000, hangar 20000; loader `FUN_004ede40`, also byte +8 = `indestructible`) | `0x01`, **f32** (`FUN_00411510`) | `FUN_00427140` = 0xf8 / spec+4 (marker loop, `hud_icon_turret_white.png`) |
+| Carrier | `carrier+0xd4`| `carrierSpec+0xc4` = hardcoded const @`0x8f73b8` = **30,000,000** (json has no health) | `0x01`, **zigzag int** (`FUN_00411410`, stored as float(int)) | `FUN_004270c0` = 0xd4 / spec+0xc4 (marker loop, `hud_icon_carrier_white.png`) |
+
+Proof points: `Turret::Serialize FUN_0056a8b0` = `snapshot+8 = [this+0xf8]` (first field);
+`Turret::takeDamage FUN_0056ade0` `this`=Damageable(turret+0x18), `+0xe0 -= dmg` = turret+0xf8;
+Damageable vtable store `MOV [EDX+0x18],0x925f50` @0x569085. Carrier: `Serialize FUN_0040fdd0`
+= `snapshot+8 = [this+0xd4]`; dirty builder @0x40fda2 `FLD [this+0xd4]; call ftol` (integer on
+the wire); `Deserialize FUN_0040fe10`: create block `[dirty][zz team][3f pos][4f orient]` then
+`if (dirty&1) +0xd4 = (float)readSVLE()`; `takeDamage FUN_00410360` (carrier.cpp:0x17a)
+`this`=carrier+0x18, `+0xbc -= dmg`, "!LOC0172:%0% carrier is under attack!" toast; ctor
+`MOV [EDX+0x18],0x8f73c0` @0x40ed78; spec ctor `FLD [0x8f73b8]; FSTP [spec+0xc4]` @0x40eba5.
+Carrier ops: `clientProcessMessage FUN_0040ffe0` op0 = DamageInfo FX (same wire as ship op3),
+op1 = `FUN_00410890` explosion cue + FX.
+
+**gs_stub (s59):**
+- `repl_update_turret_health(nid, hp)` = `[1][nid][01][f32]`, sent from `_hit_turret` on the
+  SPEC scale (`_turret_wire_hp`: hp/TURRET_HP × spec startingHealth, `TURRET_SPEC_HP` from
+  the turret jsons) — gs_stub keeps its 1500 balance scale. Late joiners get damaged turrets'
+  current health right after each create. Indestructible (hangar) turrets never send.
+- `repl_update_carrier_health(nid, hp)` = `[1][nid][01][zigzag int]`; `CARRIER_MAX_HP` 30e6;
+  `_carrier_hp` per carrier nid (`CARRIERS` table). `repl_carrier_damage` (op0 FX) and
+  `repl_carrier_death` (op1).
+- Carrier Assault damage model (`CARRIER_DAMAGE`, on only when `GAME_MODE==0`): in the
+  secondary-fire handler, when no ship is in the ray, `_combat_hit_carrier` slab-tests the
+  shot ray against the ENEMY carrier's axis-aligned hull box (half-extents 453/787/192 +
+  120 pad) with the arming gate; hit → `_hit_carrier`: HP −= raw spec damage ×
+  `CARRIER_DMG_SCALE` (torpedo 2,000,000 → 15 hits), op0 FX + health wire broadcast; at 0 →
+  op1 explosion + `_declare_winner(attacker team)` (MCO state 4). Primary fire does not hurt
+  carriers (matches the scoring spec: only "torpedo hits carrier").
+- Match empty → `_reset_carriers()` (carriers + turrets full, win latch cleared).
+
+**GUI test:** (1) shoot a heavy (hull) turret — the bar under it should drop in 1500-HP
+proportion; hangar turrets stay full. (2) In CA, torpedo the enemy carrier from outside the
+arming range — the carrier bar should drop ~1/15 per torpedo, "carrier is under attack" may
+toast, gs_stub logs `[carrier] ... hit carrier`. 15 torpedoes → explosion + match end.
+If the turret bar doesn't move: winedbg-read `turret+0xf8` after a hit (turret nids 700+).
+
+### s59b/c/d (2026-09-10, same session) — carrier damage timing, torpedo despawn, shoot-down
+- GUI: turret bars CONFIRMED working. Carrier bar moved, but (a) the Mamba could hurt it and
+  (b) damage landed at fire time. Fixes: carrier damage only for weapon specs named
+  `torpedo*` (2,000,000 raw; rockets 225 / missiles 325 are excluded outright), and the
+  damage is applied on a **server-side ETA timer** (dist to hull box / torpedo speed).
+- ★ RE-VERIFIED: the client's `[4][shotNid]` is a LIFETIME-expiry signal only. Three
+  torpedoes with ETAs 19.6 / 15.0 / 7.7 s all produced `[4]` exactly 21 s (life+1) after
+  launch. A "damage on detonation report" attempt therefore never fired — do not retry it.
+- Client gun-hit reports on non-ship objects use the SAME burst wire on the object's nid:
+  Carrier `[2][carrierNid][00][burst]` (`Carrier::serverProcessMessage FUN_0040ff50` op0 →
+  `FUN_0042fbb0`; seen 35× in the log while strafing the hull — ignored for damage by
+  design), NetPersistentShot `[2][shotNid][00][burst]` (`FUN_005587d0` op0 → same handler).
+  Shot client ops (`FUN_00558860`): op0 = DamageInfo FX, op1 = `FUN_00558e80` destruction FX.
+- gs_stub s59d: `_hit_shot` — shot HP `TORPEDO_HP` (150) drained by reported gun bursts →
+  op1 FX broadcast + `[3][nid]` destroy + queued carrier damage cancelled. Torpedoes despawn
+  at predicted impact (`SHOT_DESPAWN_AT_ETA`): carrier hits in `_carrier_torpedo_arrives`,
+  armed ship hits via a `hitdist/speed` timer. Flags: `MB_SHOT_DESPAWN_AT_ETA`,
+  `MB_TORPEDO_SHOOTDOWN`, `MB_TORPEDO_HP`, `MB_CARRIER_HIT_AT_ETA`.
+- Not done: torpedo vs ASTEROID despawn (rock field is generated inline per client from a
+  seeded RNG with no server-side table of positions/radii — would need the rock list kept +
+  radii from the rock specs).
+- s59e: despawn-at-ETA gave only a "little poof" — `[3][nid]` alone. Shot op1 =
+  `FUN_00558e80` → `FUN_00556170` plays **shotSpec+0x134 = `impactParticleSpec`**
+  (nuke_explosion; loader `FUN_004e4fc4` maps it, +0x138 = destructionParticleSpec) + the
+  impact sound at shot+0x8c. `_detonate_shot` now sends op1 then destroys 0.5 s later, for
+  hull arrivals, armed ship arrivals and shoot-downs alike. GUI: 4 torpedoes hit + despawned
+  (28M→22M); 2 "phased through" were fired 303u/429u from the hull box (< 500u arming) —
+  the client also treats those as unarmed, consistent with the s45 observation.
+- s59f (user feedback): arming is now judged the way the client does it — armed iff
+  time-to-hull (distance to the UN-padded hull box / speed) ≥ spec `armingTime`; the 120u pad
+  is only detection slop. The old check measured to the padded face, so a launch 300–450u
+  from the envelope read "unarmed" while the true impact point was farther. Unarmed
+  arrivals now poof + despawn at ETA (`_destroy_shot`) instead of flying on; armed arrivals
+  damage + op1 nuke. Limitation stays: no client collision report exists, so the ETA timer
+  is the collision stand-in.
+- s59g (hangar-bay shots): torpedoes launched INSIDE the hull box (x≈2075 vs hull from
+  2047) got t=0 → the ETA timer fired before `_live_shots` registration → "gone before
+  reaching" → torpedo flew on. Fixes: (1) live-shot registration moved BEFORE adjudication;
+  (2) `_ray_aabb_span` (entry, exit); interior launches detonate when they arm if still
+  inside the envelope (`t = max(armDist, 1u)`), else miss. Known limitation: the hull is a
+  box (turret envelope 453/787/192), not the collision mesh — bay interiors, side gaps and
+  the interior-turret LOS ("shooting through walls") all share that root. Proper fix =
+  parse `ship_carrier_collision.papa` (Uber .papa format, PA-community parsers exist) and
+  ray-cast the mesh server-side.
+
+---
+## s60 (2026-09-10) — REAL carrier collision mesh (.papa) replaces the hull box
+
+- `collision_mesh.py` (new, numpy): parses Uber `.papa` v0.1 collision files and ray-casts
+  them. Header: `'apaP'`, u16 minor/major (0,1), u16 counts @0x08 (strings, textures, VBs,
+  IBs, materials, meshes, models), i64 offsets @0x18. VB header `i32 fmt, i32 n, i64 size,
+  i64 off` (fmt 6 = P3 N3 T3 B3 UV2, 56 B stride, position first); IB `i32 fmt(0=u16), i32 n,
+  i64 size, i64 off`; Mesh `i16 vb, i16 ib, i16 ngroups, pad, i64 groupsOff`; group
+  `i16 name, i16 mat, i32 first, i32 nprims, u8 type(2=tris)`. Model/binding matrices are
+  identity in the collision files. `ship_carrier_collision.papa` = 10476 verts / 8022 tris,
+  papa bounds X[-241,227] Y[-533,479] Z[-96,273].
+- **World scale = 2.0 exactly.** Fit of the 20 winedbg-measured turret mounts against the
+  scaled surface (exact point-triangle distance): mean 0.3u / max 1.3u at 2.00, 6u at 1.95,
+  4.4u at 2.05 (and 11–20 mounts end up inside the solid off 2.0). The carrier json has no
+  scale key and the carrier spec loader `FUN_004e7ca0` reads none — the 2x is baked in
+  client-side. Same factor presumably applies to every model (Mamba collision is ±3×±5 papa
+  units).
+- Geometry sanity: launch tubes sit in a bay 9u above the floor / 107u below the ceiling,
+  open along ±Y; the "hangar" torpedo (world 2081,-234,-34 heading +Y) now meets the bay wall
+  at 605u → arms at 5 s → detonates at 6.0 s, exactly what the client showed.
+- gs_stub: `_carrier_meshes[nid]` built at import (`CARRIER_MESH_SCALE=2.0`, path from
+  `SPECS_DIR/../../ship_carrier_collision.papa`); `_combat_hit_carrier` uses
+  `mesh.raycast` (first hull/bay-wall crossing) with the AABB kept as fallback if numpy is
+  missing; turret AI adds `mesh.segment_blocked(mount, player, skip_near=40)` after the cone
+  gate (`TURRET_LOS_MESH`) so interior/side turrets can't fire through walls. Cost ≈0.4 ms
+  per ray (vectorised Möller–Trumbore over 8k tris).
+- Not yet: asteroid meshes (`Asteroid01_collision.papa` exists; the rock field needs a
+  server-side table first), ship hulls (still a 400u sphere), the other carrier occluding.
+- s60b (GUI: "much better on all fronts"): hull turrets widened from an 80° to a 110° (s60c; 90° still missed grazing shots near the hull top/sides)
+  half-angle (full hemisphere over the mount) now that the mesh LOS blocks through-hull
+  shots; `SHOT_REMOVE_DELAY` 0.5 → 0.1 s (the op1 detonation FX is its own particle system,
+  the model can go right away). Hangar turrets keep their 110° cone.

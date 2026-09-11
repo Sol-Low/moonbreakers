@@ -104,9 +104,19 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   gs_stub sends `repl_update_ship_health` on every hit + while regenerating, and the
   create's config floats carry real maxHealth/regenRate (were AB values → 30 HP ships).
   Patch 6 is OFF. Probe: `wdbg/cmds_hp3d8.txt`. Uncommitted at end of s58.
-- ⬜ **Turret health bars don't move.** Likely wire: Turret UPDATE dirty `0x01` f32 →
-  `turret+0xf8` (ctor inits it from turretSpec+4; server mHealth is +0xe0). Plan + static
-  facts in `docs/sessions/HEALTHBAR_2026-06-10.md` §s58 "TURRETS".
+- 🟡 **Turret + carrier health bars — wires implemented s59, NEEDS GUI TEST.** Turret:
+  UPDATE dirty `0x01` f32 → `turret+0xf8` (sent on the spec scale: 10000 heavy / 20000
+  hangar). Carrier: UPDATE dirty `0x01` zigzag-int → `carrier+0xd4`, max hardcoded
+  30,000,000. Carrier Assault now has a carrier damage model: armed secondaries (torpedo
+  2,000,000 raw) that fly into the enemy hull box hurt it; death = op1 explosion +
+  `_declare_winner`. Turret bars CONFIRMED on hw; carrier bar moves. Torpedo-only, damage on
+  a server ETA timer (client `[4]` = lifetime only, re-verified). Torpedoes now despawn at
+  predicted impact and can be shot down (`[2][shotNid][00][burst]` report → op1 FX + destroy).
+  Flags `MB_TURRET_HEALTH_SYNC`, `MB_CARRIER_HEALTH_SYNC`, `MB_CARRIER_DAMAGE`,
+  `MB_CARRIER_DMG_SCALE`, `MB_SHOT_DESPAWN_AT_ETA`, `MB_TORPEDO_SHOOTDOWN`, `MB_TORPEDO_HP`.
+  s60: carrier hull is now the REAL collision mesh (`collision_mesh.py` parses the .papa,
+  world scale 2.0) for torpedo impact + turret line-of-sight. Open: asteroid meshes (rock
+  field needs a server-side table), ship hulls still spheres. Facts: HEALTHBAR doc §s59/§s60.
 - 🟡 **Primary damage tuning.** Real per-bullet dmg = `POOL_DMG[widx]` from the burst's
   weaponSpecIdx × `COMBAT_PRIMARY_SCALE=0.5` (wire's own f32 dmg is always 1.0). TTK
   mamba ≈ 2 s sustained — hot; tune the scale.

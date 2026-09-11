@@ -200,6 +200,24 @@ i.e. `turret+0xf0 == -1`) then dirty-gated: `&1` f32→+0xf8 · `&2` pos f32×3�
 `dirty&0x02`. `type` indexes `speclib->turrets[faction]`; `faction` indexes the
 team array `world+0x10c` (distinct from the carrier's `world+0xf8`). Implemented
 as `repl_create_turret()` in gs_stub.
+**Turret health (s59)** = `turret+0xf8`, init from `turretSpec+4` = json `startingHealth`
+(heavy 10000 / hangar 20000); replicated by **dirty `0x01` f32**; HUD bar under the
+turret = `FUN_00427140` = 0xf8/spec+4. `repl_update_turret_health()` (sent on the spec
+scale, gs_stub balance stays `TURRET_HP`).
+
+### Carrier wire (obj_type 3, parse `FUN_0040fe10`) — s59
+Create block `[1B dirty][zz team_idx][3f pos][4f orient]` (read while `carrier+0x9c == 0`),
+then `dirty&1` → **zigzag INT** → `carrier+0xd4` = health (stored as float). Max =
+hardcoded **30,000,000** (`0x8f73b8` → `carrierSpec+0xc4`; the json has no health).
+HUD bar = `FUN_004270c0` = 0xd4/spec+0xc4. Ops (`clientProcessMessage FUN_0040ffe0`):
+op0 = DamageInfo FX (same wire as ship op3), op1 = death explosion `FUN_00410890`.
+gs_stub: `repl_update_carrier_health()`, `repl_carrier_damage()`, `repl_carrier_death()`;
+CA damage model `_combat_hit_carrier`: torpedo path vs the **real collision mesh**
+(`collision_mesh.py` parses `media/roids/ship_carrier_collision.papa`; client renders
+every model at **2.0×** papa units; carriers at identity orientation), armed iff
+time-to-hull ≥ spec `armingTime`, damage/detonation on an ETA timer (the client's
+`[4][shotNid]` is lifetime-only, never a collision report). Turret AI uses the same
+mesh for line-of-sight (`TURRET_LOS_MESH`).
 
 ## 7. Debugging workflow
 

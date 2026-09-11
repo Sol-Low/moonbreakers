@@ -742,6 +742,92 @@ def repl_turret_orient(turret_nid, quat):
     slerps between updates, so even our ~per-volley cadence reads as a smooth swing."""
     return vle(1) + vle(turret_nid) + bytes([0x04]) + struct.pack("<4f", *quat)
 
+def repl_update_turret_health(turret_nid, hp):
+    """Turret HEALTH UPDATE — drives the HealthBar under a turret (s59, static RE).
+    Turret health = **turret+0xf8**: the ctor FUN_0056a070 inits it from turretSpec+4
+    (= json `startingHealth`, heavy 10000 / hangar 20000, loader FUN_004ede40); the server's
+    Turret::takeDamage FUN_0056ade0 (`this` = Damageable = turret+0x18, `+0xe0 -= dmg`) is the
+    same field; Turret::Serialize FUN_0056a8b0 snapshots it FIRST (snapshot+8) = dirty bit
+    **0x01**, and Turret::Deserialize FUN_0056a970 `dirty&1` reads ONE f32 into +0xf8. The HUD
+    marker loop (FUN_0041dbc0, hud_icon_turret_white.png) draws +0xf8 / spec+4 via
+    FUN_00427140. The value MUST be on the client's spec scale (see TURRET_SPEC_HP), not on
+    gs_stub's TURRET_HP balance scale. Wire: [1][tnid][0x01][f32]."""
+    return vle(1) + vle(turret_nid) + bytes([0x01]) + struct.pack("<f", float(hp))
+
+def repl_update_carrier_health(carrier_nid, hp):
+    """Carrier HEALTH UPDATE — drives the carrier HealthBar (s59, static RE of carrier.cpp).
+    Carrier health = **carrier+0xd4**: bind FUN_0040f1d0 sets it from carrierSpec+0xc4, which
+    the CarrierSpec ctor hardcodes from the constant @0x8f73b8 = **30,000,000** (the carrier
+    json has no health field; a raw torpedo is 2,000,000 -> 15 torpedoes). Carrier::takeDamage
+    FUN_00410360 (`this` = Damageable = carrier+0x18, `+0xbc -= dmg`, "carrier is under
+    attack!" toast) is the same field. Carrier::Serialize FUN_0040fdd0 snapshots +0xd4 first
+    (dirty **0x01**) and the dirty builder (0x40fda2) ftol's it: Carrier::Deserialize
+    FUN_0040fe10 `dirty&1` reads a **signed VLE INTEGER** (FUN_00411410) and stores
+    float(int) into +0xd4. HUD: FUN_004270c0 = +0xd4 / spec+0xc4 in the carrier marker loop
+    (hud_icon_carrier_white.png). Wire: [1][nid][0x01][zigzag int(hp)]."""
+    return vle(1) + vle(carrier_nid) + bytes([0x01]) + zigzag(int(max(0.0, hp)))
+
+def repl_carrier_damage(carrier_nid, dmg, impact=(0.0, 0.0, 0.0),
+                        instigator_nid=-1, weapon_idx=-1, idx2=-1):
+    """Carrier DAMAGE FX (server->client). Carrier::clientProcessMessage FUN_0040ffe0 op0 ->
+    FUN_0042f330 parses the SAME DamageInfo wire as ship op3 / turret op0 and hands it to the
+    Damageable FX slot (hit sparks). FX only; the value rides repl_update_carrier_health."""
+    p  = bytes([0x00])
+    p += vle(weapon_idx & 0xFFFFFFFF)
+    p += struct.pack("<3f", *impact)
+    p += zigzag(instigator_nid)
+    p += zigzag(idx2)
+    p += struct.pack("<f", float(dmg))
+    return repl_submsg(carrier_nid, p)
+
+def repl_carrier_death(carrier_nid):
+    """Carrier DEATH (server->client): Carrier::clientProcessMessage op1 -> FUN_00410890 =
+    the big explosion cue + FX at the hull (no payload)."""
+    return repl_submsg(carrier_nid, bytes([0x01]))
+
+def _ray_aabb_hit(origin, direction, center, half, max_range):
+    """Slab test: distance along the (normalised) ray to the first face of the axis-aligned
+    box (center, half-extents), or None if it misses / is behind / beyond max_range. The
+    carriers spawn with the identity orientation, so their hull box is axis-aligned."""
+    dlen = math.sqrt(sum(c * c for c in direction)) or 1.0
+    d = tuple(c / dlen for c in direction)
+    t0, t1 = 0.0, max_range
+    for i in range(3):
+        lo, hi = center[i] - half[i], center[i] + half[i]
+        if abs(d[i]) < 1e-9:
+            if origin[i] < lo or origin[i] > hi:
+                return None
+            continue
+        ta = (lo - origin[i]) / d[i]
+        tb = (hi - origin[i]) / d[i]
+        if ta > tb:
+            ta, tb = tb, ta
+        t0, t1 = max(t0, ta), min(t1, tb)
+        if t0 > t1:
+            return None
+    return t0
+
+def _ray_aabb_span(origin, direction, center, half, max_range):
+    """(entry, exit) distances of the ray through the box, or None. entry is 0 when the
+    origin is already inside."""
+    dlen = math.sqrt(sum(c * c for c in direction)) or 1.0
+    d = tuple(c / dlen for c in direction)
+    t0, t1 = 0.0, max_range
+    for i in range(3):
+        lo, hi = center[i] - half[i], center[i] + half[i]
+        if abs(d[i]) < 1e-9:
+            if origin[i] < lo or origin[i] > hi:
+                return None
+            continue
+        ta = (lo - origin[i]) / d[i]
+        tb = (hi - origin[i]) / d[i]
+        if ta > tb:
+            ta, tb = tb, ta
+        t0, t1 = max(t0, ta), min(t1, tb)
+        if t0 > t1:
+            return None
+    return t0, t1
+
 def _cross(a, b):
     return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
 
@@ -1414,6 +1500,53 @@ TURRET_HP = 1500.0   # s48: reasonable — turrets are tanky emplacements (susta
                      # not a one-shot). Confirmed destroy works (op1 explosion + [3][nid] remove).
 TURRET_DESTROY_WIRE = True  # on death also send repl_destroy([3][nid]) so the turret model is
                             # physically REMOVED (op1 is FX-only and leaves it standing otherwise).
+# s59: the client's turret HealthBar = turret+0xf8 / turretSpec startingHealth. gs_stub keeps
+# its own balance scale (TURRET_HP) and sends hp on the SPEC scale so the bar fraction is right.
+TURRET_HEALTH_SYNC = os.environ.get("MB_TURRET_HEALTH_SYNC", "1") != "0"
+def _load_turret_spec_hp(specs_dir=SPECS_DIR):
+    """{TURRET_TYPE_*: startingHealth} from specs/turrets/{heavy,hangar}_government.json
+    (= turretSpec+4 on the client, the HealthBar denominator). gov/pir files match."""
+    tdir = os.path.join(os.path.dirname(specs_dir), "turrets")
+    out = {TURRET_TYPE_HEAVY: 10000.0, TURRET_TYPE_HANGAR: 20000.0}
+    for ttype, fname in ((TURRET_TYPE_HEAVY, "heavy_government.json"),
+                         (TURRET_TYPE_HANGAR, "hangar_government.json")):
+        try:
+            with open(os.path.join(tdir, fname)) as f:
+                out[ttype] = float(json.load(f).get("startingHealth", out[ttype]))
+        except Exception as e:
+            print(f"[cfg] turret spec {fname}: {e} (default {out[ttype]:.0f})")
+    return out
+TURRET_SPEC_HP = _load_turret_spec_hp()
+
+# ── s59: CARRIER health (Carrier Assault). The client's carrier max is the hardcoded
+# 30,000,000 @0x8f73b8 (CarrierSpec ctor -> spec+0xc4 -> carrier+0xd4 at bind); the HUD
+# HealthBar under the carrier = +0xd4 / 30e6. A raw torpedo (2,000,000) = 1/15 of it, which is
+# the original CA pacing, so carrier damage uses the UNCAPPED weapon spec damage. Only armed
+# secondaries (torpedoes/rockets) hurt carriers: primary hitscan does not (original design —
+# the scoring spec only knows "torpedo hits carrier").
+CARRIER_MAX_HP     = 30_000_000.0
+CARRIER_DAMAGE     = os.environ.get("MB_CARRIER_DAMAGE", "1") != "0" \
+                     and GAME_MODE == MODE_CARRIER_ASSAULT      # carriers only die in CA
+CARRIER_HEALTH_SYNC = os.environ.get("MB_CARRIER_HEALTH_SYNC", "1") != "0"
+CARRIER_HULL_HALF  = (453.0, 787.0, 192.0)   # hull half-extents (turret envelope), axis-aligned
+CARRIER_HULL_PAD   = 120.0                   # detection slop around the hull box (NOT fuse distance)
+CARRIER_DMG_SCALE  = float(os.environ.get("MB_CARRIER_DMG_SCALE", "1.0"))  # tune TTK
+# s59c: apply carrier damage at the torpedo's predicted ARRIVAL (dist/speed after launch),
+# when it visibly reaches the hull, instead of at fire time. The client's [4][shotNid] is
+# only a lifetime-expiry signal (life+1s, never a collision), so the server simulates it.
+CARRIER_HIT_AT_ETA = os.environ.get("MB_CARRIER_HIT_AT_ETA", "1") != "0"
+# s59d: torpedoes DESPAWN at their predicted impact (the client never removes a shot on
+# collision — it only plays the FX and lets the model fly on; see COLLISION doc) and can be
+# SHOT DOWN: the client reports gun hits on a shot as [2][shotNid][00][burst]
+# (NetPersistentShot::serverProcessMessage FUN_005587d0 op0 -> FUN_0042fbb0, same burst
+# wire as ships/turrets/carriers). Shot op1 (clientProcessMessage FUN_00558860 ->
+# FUN_00558e80) plays the destruction FX; then [3][nid] removes the model.
+SHOT_DESPAWN_AT_ETA = os.environ.get("MB_SHOT_DESPAWN_AT_ETA", "1") != "0"
+TORPEDO_SHOOTDOWN   = os.environ.get("MB_TORPEDO_SHOOTDOWN", "1") != "0"
+TORPEDO_HP          = float(os.environ.get("MB_TORPEDO_HP", "150"))   # gun damage to kill one
+SHOT_REMOVE_DELAY   = float(os.environ.get("MB_SHOT_REMOVE_DELAY", "0.1"))  # s after the op1
+                                # detonation FX before [3][nid] removes the model (was 0.5 ->
+                                # visible lag between the explosion and the torpedo vanishing)
 
 # ── Offensive turrets (s48): server-driven. The client never simulates turret firing
 # (client = no authority), so gs_stub IS the turret AI: pick nearest ENEMY-faction player
@@ -1465,7 +1598,9 @@ TURRET_RANGE_HANGAR  = 600.0    # interior/hangar LASER engage radius — SHORT 
 # satisfy dot(dir_to_player, outward) >= TURRET_FOV_COS. (Doesn't yet occlude rocks / the OTHER
 # carrier — hull-facing is the dominant case the user reported.)
 TURRET_LOS           = True
-TURRET_FOV_DEG       = 80.0     # hull turrets: half-angle of the engage cone around the outward
+TURRET_FOV_DEG       = 110.0    # hull turrets: past the hemisphere over the mount (s60c: the real
+                                # hull mesh now blocks through-the-ship shots, so the cone no
+                                # longer has to be conservative). Half-angle around the outward
                                 # hull-face normal (can't fire back through the ship)
 TURRET_FOV_COS       = math.cos(math.radians(TURRET_FOV_DEG))
 # Interior/hangar turrets face INWARD (toward the bay/carrier center) to defend the hangar — a
@@ -1777,6 +1912,73 @@ _clients_lock = threading.Lock()
 # Shared, server-authoritative turret HP (turret nids are identical across clients).
 _turret_hp = {nid: TURRET_HP for nid in TURRETS}
 _turret_lock = threading.Lock()
+# s59: shared, server-authoritative carrier HP, keyed by carrier nid; team = index into it.
+CARRIERS = {NID_CARRIER: {"team": 0, "pos": GOV_CARRIER_POS}}
+if PIRATE_CARRIER:
+    CARRIERS[NID_CARRIER2] = {"team": 1, "pos": PIRATE_CARRIER_POS}
+_carrier_hp = {nid: CARRIER_MAX_HP for nid in CARRIERS}
+_carrier_lock = threading.Lock()
+
+# ── s60: REAL carrier collision geometry (ship_carrier_collision.papa) ──────────────────
+# The client renders/collides the carrier model at exactly 2.0x its .papa coordinates (fit:
+# all 20 turret mounts land within 1.3u of the scaled collision surface at 2.00, off it at
+# 1.95/2.05). Carriers spawn at the identity orientation, so world = papa * 2 + carrier pos.
+# Used for torpedo impact (replaces the turret-envelope AABB) and turret line-of-sight.
+CARRIER_MESH_SCALE = float(os.environ.get("MB_CARRIER_MESH_SCALE", "2.0"))
+CARRIER_MESH       = os.environ.get("MB_CARRIER_MESH", "1") != "0"
+CARRIER_COLLISION_PAPA = os.path.join(os.path.dirname(os.path.dirname(SPECS_DIR)),
+                                      "ship_carrier_collision.papa")
+TURRET_LOS_MESH    = os.environ.get("MB_TURRET_LOS_MESH", "1") != "0"  # hull occludes turrets
+TURRET_LOS_SKIP    = 40.0    # u: start the LOS ray this far off the mount (it sits on the hull)
+_carrier_meshes = {}         # carrier nid -> collision_mesh.CollisionMesh in WORLD space
+_carrier_mesh_status = "carrier collision mesh disabled (MB_CARRIER_MESH=0) -> AABB"
+if CARRIER_MESH:
+    try:
+        import collision_mesh as _cm
+        _cv, _cf = _cm.load_papa_mesh(CARRIER_COLLISION_PAPA)
+        for _nid, _c in CARRIERS.items():
+            _carrier_meshes[_nid] = _cm.CollisionMesh(_cv, _cf, CARRIER_MESH_SCALE, _c["pos"])
+        _carrier_mesh_status = (f"carrier collision mesh: {len(_cf)} tris x{CARRIER_MESH_SCALE:g} "
+                                f"for {len(_carrier_meshes)} carriers (turret LOS "
+                                f"{'on' if TURRET_LOS_MESH else 'off'})")
+    except Exception as _e:
+        _carrier_mesh_status = f"carrier collision mesh UNAVAILABLE ({_e}) -> AABB fallback"
+        _carrier_meshes = {}
+
+def _turret_wire_hp(tnid, hp):
+    """gs_stub HP (TURRET_HP scale) -> the client's spec scale (turretSpec startingHealth)."""
+    spec_max = TURRET_SPEC_HP.get(TURRETS.get(tnid, {}).get("type", TURRET_TYPE_HEAVY), 10000.0)
+    return max(0.0, hp) / TURRET_HP * spec_max
+
+def _send_turret_health(tnid, hp, conn=None):
+    """Push a turret's health to every client (or just `conn` for a late joiner)."""
+    if not TURRET_HEALTH_SYNC:
+        return
+    msg = repl_update_turret_health(tnid, _turret_wire_hp(tnid, hp))
+    if conn is not None:
+        send_msg(conn, msg)
+    else:
+        _broadcast_all(msg)
+
+def _send_carrier_health(nid, hp, conn=None):
+    if not CARRIER_HEALTH_SYNC:
+        return
+    msg = repl_update_carrier_health(nid, hp)
+    if conn is not None:
+        send_msg(conn, msg)
+    else:
+        _broadcast_all(msg)
+
+def _reset_carriers():
+    """Carriers + turrets back to full and the CA win latch cleared (match emptied)."""
+    global _match_over
+    _match_over = False
+    with _carrier_lock:
+        for nid in _carrier_hp:
+            _carrier_hp[nid] = CARRIER_MAX_HP
+    with _turret_lock:
+        for nid in _turret_hp:
+            _turret_hp[nid] = TURRET_HP
 # Current aim target per turret: nid -> victim.rship (or None=idle). Tracked so the AI loop
 # only re-sends a dirty&0x10 target UPDATE when the target actually changes (see TURRET_AIM).
 _turret_target = {}
@@ -1798,6 +2000,7 @@ _turret_firing = {}
 # the void). _live_shots gates this to shot nids so a [4][shipNid] never deletes a ship.
 _live_shots = {}                   # shot net_id -> firer ClientState (live server-spawned shots)
 _shot_spawn_t = {}                 # shot net_id -> monotonic spawn time (diag: [4] arrival delta)
+_shot_hp = {}                      # shot net_id -> remaining HP (s59d: torpedoes can be shot down)
 _live_shots_lock = threading.Lock()
 
 def _destroy_shot(nid):
@@ -1806,6 +2009,9 @@ def _destroy_shot(nid):
     with _live_shots_lock:
         firer = _live_shots.pop(nid, None)
         _shot_spawn_t.pop(nid, None)
+        _shot_hp.pop(nid, None)
+        # (s59c: _pending_carrier is NOT popped here — the lifetime [4] can beat a long ETA by
+        #  a hair; _carrier_torpedo_arrives checks liveness itself.)
     if firer is None:
         return False
     msg = repl_destroy(nid)
@@ -1816,6 +2022,35 @@ def _destroy_shot(nid):
         pass
     _broadcast_others(firer, msg)
     return True
+
+def _detonate_shot(snid):
+    """s59e: full detonation on every client — shot op1 (clientProcessMessage FUN_00558860 ->
+    FUN_00558e80 -> FUN_00556170: plays shotSpec+0x134 = `impactParticleSpec` (the torpedo's
+    nuke_explosion) + the impact sound at the shot's position) — then remove the model a
+    moment later ([3][nid] alone only gives the small removal poof)."""
+    with _live_shots_lock:
+        if snid not in _live_shots:
+            return
+    _broadcast_all(repl_submsg(snid, bytes([0x01])))
+    threading.Timer(SHOT_REMOVE_DELAY, _destroy_shot, args=(snid,)).start()
+
+def _hit_shot(snid, shooter, dmg):
+    """s59d: a client's guns hit live shot `snid`. Torpedoes have TORPEDO_HP; when it runs out:
+    op1 destruction FX on every client, cancel any queued carrier damage, remove the model."""
+    if not TORPEDO_SHOOTDOWN:
+        return
+    with _live_shots_lock:
+        if snid not in _live_shots:
+            return
+        firer = _live_shots[snid]
+        hp = _shot_hp.get(snid, TORPEDO_HP) - dmg
+        _shot_hp[snid] = hp
+        if hp > 0.0:
+            return
+        _pending_carrier.pop(snid, None)
+    _detonate_shot(snid)
+    log(f"  [combat] {shooter.name} SHOT DOWN torpedo nid={snid} (fired by {firer.name})")
+
 _used_slots = set()                # slots currently in use; reused on disconnect so two
                                    # players always get slot0+slot1 -> gov+pirate (the slot
                                    # %2 team rule broke when a monotonic counter climbed
@@ -1970,6 +2205,8 @@ def _hit_turret(tnid, attacker, dmg):
     inst = attacker.rplayer if COMBAT_ATTRIBUTION else -1
     _broadcast_all(repl_turret_damage(tnid, dmg, impact, instigator_nid=inst,
                                       weapon_idx=COMBAT_WEAPON_FX_IDX))
+    if not indestructible:
+        _send_turret_health(tnid, hp)                    # s59: moves the HealthBar under it
     if dead:
         _broadcast_all(repl_turret_death(tnid))          # op1 = explosion FX
         if TURRET_DESTROY_WIRE:
@@ -1977,6 +2214,112 @@ def _hit_turret(tnid, attacker, dmg):
     if COMBAT_DIAG:
         log(f"  [turret] {attacker.name} hit turret {tnid} -{dmg:.0f} "
             f"-> hp={max(hp,0.0):.0f}/{TURRET_HP:.0f}{' DESTROYED' if dead else ''}")
+
+_pending_carrier = {}   # shot nid -> {nid, attacker, dmg, impact, t_pred} (torpedo en route)
+
+def _combat_hit_carrier(shooter, origin, direction, dmg, arm_time, shot_nid=None, speed=None):
+    """s59 Carrier Assault: a TORPEDO whose flight path enters the ENEMY carrier's hull box.
+    Returns True if the path reaches a carrier. Ships are tested first by the caller; this
+    only runs when no ship was in the way.
+    s59f: the server mirrors the client's own rules instead of a distance guess —
+      * the torpedo ARMS `arm_time` seconds after launch (spec `armingTime`);
+      * it HITS when it reaches the hull, at ETA = distance-to-hull / speed
+        (the un-padded hull box; the pad is only detection slop, not fuse distance);
+      * armed at impact  -> damage + full detonation (op1 nuke FX) + remove;
+        unarmed at impact -> no damage, small poof + remove (it does NOT fly on).
+    The client's [4][shotNid] is a lifetime-expiry signal only (re-verified s59c), so the
+    ETA timer is the only server-side stand-in for the collision."""
+    if not (CARRIER_DAMAGE and COMBAT_ENABLED) or dmg <= 0.0:
+        return False
+    for nid, c in CARRIERS.items():
+        if c["team"] == shooter.carrier_idx:
+            continue                                     # own carrier
+        mesh = _carrier_meshes.get(nid)
+        if mesh is not None:
+            # s60: first crossing of the REAL hull (bay walls included) along the path.
+            t = mesh.raycast(origin, direction, COMBAT_MAX_RANGE)
+            if t is None:
+                continue
+            t = max(t, 1.0)                         # >0 so the ETA timer fires after registration
+        else:
+            span = _ray_aabb_span(origin, direction, c["pos"], CARRIER_HULL_HALF, COMBAT_MAX_RANGE)
+            if span is None:
+                half = tuple(h + CARRIER_HULL_PAD for h in CARRIER_HULL_HALF)
+                span = _ray_aabb_span(origin, direction, c["pos"], half, COMBAT_MAX_RANGE)
+                if span is None:
+                    continue
+            t_in, t_out = span
+            arm_dist = arm_time * speed if speed else 0.0
+            if t_in <= 0.0:
+                # launched INSIDE the envelope (no mesh): detonate when armed if still inside
+                if arm_dist < t_out:
+                    t = max(arm_dist, 1.0)
+                else:
+                    log(f"  [carrier] {shooter.name} torpedo nid={shot_nid} launched inside "
+                        f"carrier {nid} envelope, exits at {t_out:.0f}u before arming -> miss")
+                    return True
+            else:
+                t = t_in
+        dlen = math.sqrt(sum(v * v for v in direction)) or 1.0
+        impact = tuple(origin[i] + t * direction[i] / dlen for i in range(3))
+        eta = (t / speed) if speed else 0.0
+        armed = eta >= arm_time
+        if not (CARRIER_HIT_AT_ETA and shot_nid is not None and speed):
+            if armed:
+                _hit_carrier(nid, shooter, dmg * CARRIER_DMG_SCALE, impact)
+            return True
+        with _live_shots_lock:
+            _pending_carrier[shot_nid] = {"nid": nid, "attacker": shooter, "armed": armed,
+                                          "dmg": dmg * CARRIER_DMG_SCALE, "impact": impact}
+        threading.Timer(eta, _carrier_torpedo_arrives, args=(shot_nid,)).start()
+        log(f"  [carrier] {shooter.name} torpedo nid={shot_nid} -> carrier {nid} in "
+            f"{eta:.1f}s ({t:.0f}u); arms at {arm_time:.1f}s -> "
+            f"{'ARMED' if armed else 'UNARMED'} at impact")
+        return True
+    return False
+
+def _carrier_torpedo_arrives(snid):
+    """ETA timer: the torpedo reaches the carrier hull now. Armed -> damage + nuke;
+    unarmed -> poof + remove. Skipped if the shot was already torn down (shot down / firer
+    left)."""
+    with _live_shots_lock:
+        p = _pending_carrier.pop(snid, None)
+        live = snid in _live_shots
+    if p is None:
+        return
+    if not live:
+        log(f"  [carrier] torpedo nid={snid} gone before reaching the carrier -> no damage")
+        return
+    if p["armed"]:
+        _hit_carrier(p["nid"], p["attacker"], p["dmg"], p["impact"])
+        if SHOT_DESPAWN_AT_ETA:
+            _detonate_shot(snid)               # s59e: nuke FX at the hull, then remove
+    else:
+        log(f"  [carrier] torpedo nid={snid} reached carrier {p['nid']} UNARMED -> "
+            f"no damage, despawn")
+        if SHOT_DESPAWN_AT_ETA:
+            _destroy_shot(snid)                # small removal poof only
+
+def _hit_carrier(nid, attacker, dmg, impact):
+    """Apply `dmg` to carrier `nid` (shared HP), broadcast FX + the health value, and on
+    death: explosion (op1) + declare the attacker's team the winner (CA win condition)."""
+    with _carrier_lock:
+        hp = _carrier_hp.get(nid, 0.0)
+        if hp <= 0.0:
+            return
+        hp -= dmg
+        _carrier_hp[nid] = hp
+        dead = hp <= 0.0
+    inst = attacker.rplayer if COMBAT_ATTRIBUTION else -1
+    _broadcast_all(repl_carrier_damage(nid, dmg, impact, instigator_nid=inst,
+                                       weapon_idx=COMBAT_WEAPON_FX_IDX))
+    _send_carrier_health(nid, hp)
+    log(f"  [carrier] {attacker.name} hit carrier {nid} -{dmg:.0f} "
+        f"-> hp={max(hp,0.0):.0f}/{CARRIER_MAX_HP:.0f}{' DESTROYED' if dead else ''}")
+    if dead:
+        _broadcast_all(repl_carrier_death(nid))
+        if not _match_over:
+            _declare_winner(attacker.carrier_idx)
 
 def _combat_hit_turrets(shooter, total_dmg):
     """Server-side turret hit adjudication. The client does NOT report turret hits, but its
@@ -2068,6 +2411,12 @@ def _turret_ai_loop():
                     dirx = ((ppos[0]-tpos[0])/d, (ppos[1]-tpos[1])/d, (ppos[2]-tpos[2])/d)
                     if (dirx[0]*outward[0] + dirx[1]*outward[1] + dirx[2]*outward[2]) < fov_cos:
                         continue                   # outside the engage cone -> no line of sight
+                if TURRET_LOS_MESH and _carrier_meshes:
+                    # s60: the turret's own hull (real collision mesh) must not be in the way.
+                    own_nid = NID_CARRIER if fac == 0 else NID_CARRIER2
+                    mesh = _carrier_meshes.get(own_nid)
+                    if mesh is not None and mesh.segment_blocked(tpos, ppos, skip_near=TURRET_LOS_SKIP):
+                        continue                   # hull between mount and player
                 if best_d is None or d < best_d:
                     best_d, best, best_pos = d, c, ppos
             if TURRET_AIM and best is not None:
@@ -2655,6 +3004,11 @@ def handle(conn, addr):
                 f"team=1 pos={PIRATE_CARRIER_POS}: {pcar.hex()}")
             send_msg(conn, pcar)
             time.sleep(0.3)
+        # s59: a mid-match joiner's carriers are created at full health — send the real value.
+        with _carrier_lock:
+            damaged = [(n, h) for n, h in _carrier_hp.items() if h < CARRIER_MAX_HP]
+        for n, h in damaged:
+            _send_carrier_health(n, h, conn=conn)
 
         # Step 4b2: carrier turrets (obj_type=6). Spawn TURRET_OFFSETS turrets per
         # carrier, positioned relative to that carrier's world pos. faction must
@@ -2668,6 +3022,11 @@ def handle(conn, addr):
                                           faction=t["faction"], pos=t["pos"],
                                           orient=t["orient"])
                 send_msg(conn, tmsg)
+                # s59: joiner sees the turret's CURRENT health, not the spec full value.
+                with _turret_lock:
+                    thp = _turret_hp.get(tnid, TURRET_HP)
+                if 0.0 < thp < TURRET_HP and not t["indestructible"]:
+                    _send_turret_health(tnid, thp, conn=conn)
             log(f"  [repl] turrets: {len(TURRETS)} spawned "
                 f"(nid {min(TURRETS)}..{max(TURRETS)})")
             time.sleep(0.3)
@@ -3089,6 +3448,17 @@ def handle(conn, addr):
                     log(f"  [mp] relay shot nid={shot_nid} owner={cl.rplayer} "
                         f"shooter={cl.rship} to others")
 
+                if spawnable:
+                    # s45: track the live shot (the [4][shotNid] is only its lifetime expiry;
+                    # the TTL timer is the fallback for a shot that never hits anything).
+                    # s59g: registered BEFORE adjudication — an interior/short ETA timer may
+                    # fire immediately and must find the shot live.
+                    with _live_shots_lock:
+                        _live_shots[shot_nid] = cl
+                        _shot_spawn_t[shot_nid] = time.monotonic()
+                    if DESTROY_SHOTS_TTL > 0:
+                        threading.Timer(ttl, _destroy_shot, args=(shot_nid,)).start()
+
                 # ── Track A: SECONDARY damage adjudication (s39/s42) ──
                 # Server-authoritative DAMAGE only (a fire-time hitscan ray vs enemy ships);
                 # the DESPAWN is driven separately by the client's own collision report (the
@@ -3105,19 +3475,20 @@ def handle(conn, addr):
                             apply_damage(tgt, secdmg, tgt.last_pos, attacker=cl)
                             log(f"  [combat] {cl.name} secondary ARMED hit {tgt.name} "
                                 f"@ {hitdist:.0f}u")
+                            if SHOT_DESPAWN_AT_ETA and speed:
+                                # s59d/e: detonate (op1 impact FX) + remove when it arrives
+                                threading.Timer(hitdist / speed, _detonate_shot,
+                                                args=(shot_nid,)).start()
                         elif tgt is not None:
                             log(f"  [combat] {cl.name} secondary UNARMED (no dmg) {tgt.name} "
                                 f"@ {hitdist:.0f}u (< {arm_range:.0f})")
+                        elif sec and "torpedo" in sec["name"]:
+                            # s59: nothing in the way -> does the TORPEDO reach the enemy
+                            # carrier? Only bomber torpedoes (2,000,000 raw) hurt the
+                            # 30,000,000 hull — rockets/missiles never did in the original.
+                            _combat_hit_carrier(cl, pos, vel, sec["dmg"], sec["arming"],
+                                                shot_nid=shot_nid, speed=speed)
 
-                if spawnable:
-                    # s45: track the live shot so the client's [4][shotNid] detonation report
-                    # can destroy it at the REAL collision. The lifetime timer is only a
-                    # fallback for a shot that never reports (flew into empty space).
-                    with _live_shots_lock:
-                        _live_shots[shot_nid] = cl
-                        _shot_spawn_t[shot_nid] = time.monotonic()
-                    if DESTROY_SHOTS_TTL > 0:
-                        threading.Timer(ttl, _destroy_shot, args=(shot_nid,)).start()
                 shot_nid += 1
                 continue
 
@@ -3155,6 +3526,22 @@ def handle(conn, addr):
                            if prim else COMBAT_PRIMARY_DMG
                 _hit_turret(tnid, cl, bdmg)
                 continue
+            # s59d: gun hits on a live SHOT — [2][shotNid][00][burst] (NetPersistentShot::
+            # serverProcessMessage op0 -> the same FUN_0042fbb0 burst handler). Shoot-down.
+            if _tnid is not None and _tnid >= 1000 and _tturop == 0x00:
+                with _live_shots_lock:
+                    is_live = _tnid in _live_shots
+                if is_live:
+                    burst = parse_primary_burst(data, _tnid, op=0x00)
+                    bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
+                           * COMBAT_PRIMARY_SCALE if burst else 0.0
+                    if not (0.0 < bdmg <= 2000.0):
+                        prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
+                               if PER_SHIP_WEAPONS else None
+                        bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
+                               if prim else COMBAT_PRIMARY_DMG
+                    _hit_shot(_tnid, cl, bdmg)
+                    continue
 
             if COMBAT_ENABLED and len(data) >= 3 and data[0] == 0x02 and data[2] == 0x01:
                 # s42b: the burst's f32 dmg arrives as 1.0 (client leaves it for the server) —
@@ -3344,6 +3731,8 @@ def handle(conn, addr):
                 fr.state, fr.carrier, fr.drop_t = "dropped", None, time.monotonic()
         if empty and SPAWN_FLAGS:
             _reset_flags()             # fresh match next time -> flags home, score 0
+        if empty:
+            _reset_carriers()          # s59: carriers + turrets back to full for the next match
         if DESTROY_ON_DISCONNECT:
             # s42: drop the leaver's objects on the remaining clients (ship first,
             # then player — the ship references its owner).
@@ -3373,6 +3762,7 @@ def main():
 
     if SPAWN_TURRETS and TURRET_OFFENSIVE:
         threading.Thread(target=_turret_ai_loop, daemon=True).start()
+        log(f"[*] {_carrier_mesh_status}")
         log(f"[*] turret AI: {len(TURRETS)} turrets, range {TURRET_RANGE:.0f}, "
             f"{TURRET_DPS:.0f}/{TURRET_DPS_HANGAR:.0f} dps mg/laser, aim {TURRET_AIM_PERIOD}s")
 
