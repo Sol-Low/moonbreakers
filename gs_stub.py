@@ -2043,8 +2043,11 @@ def _hit_shot(snid, shooter, dmg):
         if snid not in _live_shots:
             return
         firer = _live_shots[snid]
-        hp = _shot_hp.get(snid, TORPEDO_HP) - dmg
-        _shot_hp[snid] = hp
+        prev = _shot_hp.get(snid, TORPEDO_HP)
+        if prev <= 0.0:
+            return                                   # already killed; model removal pending
+        hp = prev - dmg
+        _shot_hp[snid] = min(hp, 0.0) if hp <= 0.0 else hp
         if hp > 0.0:
             return
         _pending_carrier.pop(snid, None)
