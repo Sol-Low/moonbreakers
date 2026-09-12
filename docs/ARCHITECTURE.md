@@ -164,7 +164,22 @@ interpolation does not exist — so the server must feed it a sample every frame
 Server-authoritative; gs_stub owns HP in Python (`SHIP_HP` from the 36 ship spec
 JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 - Primary: client reports target — `[2][rship_nid][01]` → `apply_damage(victim)`.
-- Secondary: op7/shot-event → spawn torpedo (`NetPersistentShot`) + ray-sphere test.
+- Secondary: shot-event `[2][ship][02]` → spawn `NetPersistentShot` (straight line from create
+  pos/vel on every client; client `[4][nid]` = lifetime expiry only). s62: gs_stub flies it
+  (`secondary_sim.SecondarySim`, 30 Hz swept vs ship hull + shot collision radius, enemy
+  carrier mesh, live turrets) → armed (age ≥ `armingTime`) = shot op1 detonation; unarmed =
+  `[3]` fizzle. Retail damage (collision `FUN_00557710` → blast `FUN_00556700`; Ship
+  takeDamage `FUN_00533fd0`): the thing hit takes spec `damage` (torpedo 2,000,000), then
+  every enemy centre within R = `explosionRadius` takes `damage × explosionDamageMultiplier ×
+  (R−d)/R` unless a hull blocks the ray; each ship hit = `max(amount, hp ×
+  bonusDamagePercent)`; armed torpedo on a carrier hull = raw damage. Homing (shot tick
+  `FUN_00557a00`, **server-only** branch): turn ≤ `rotationRate` rad per server tick toward
+  the target, vel = heading × `desiredSpeed`; gs_stub steers and pushes shot UPDATEs
+  (create payload minus objtype; Deserialize re-applies pos/orient/vel/target). Shot spec
+  offsets: damage +0x08, rotationRate +0x90, desiredSpeed +0x94, explosionDamageMultiplier
+  +0x9c, explosionRadius +0xa0, bonusDamagePercent +0xa8; weapon spec requiresLockOn +0x31,
+  lockOnDelay +0x34, lockOnRange +0x38. Knobs: `MB_SECONDARY_SIM=0` (old fire-time ray),
+  `MB_MISSILE_TURN_HZ` (assumed 60), `MB_MISSILE_UPDATE_HZ`, `MB_SECONDARY_DIRECT_CAP`.
 - Turrets (s61): the client fires the turret's own `Simulated` rounds while `turret+0x170`
   is set (`FUN_005693c0`: along the streamed barrel orient `+0x10c`, ±0.01 rad pitch/yaw
   jitter `DAT_00925f8c`, spec `desiredSpeed`/`shotLifetime`/`shotPeriod`) and never reports
@@ -173,6 +188,28 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   aim leads linearly (t = dist / shot speed, like retail). `MB_TURRET_PROJECTILES=0` = old
   s50 dps×accuracy roll. Aim/fire origin = barrel pivot `turret+0x164` = mount pos + mount
   quat × (0, 0, 26.12) (base model `Link` point ×2 scene scale), not the mount pos (s61b).
+- Stats (s63): per-player counters on `ClientState.stats` (mbdata.SCORING_EVENTS names +
+  deaths); kill credit via `match_stats.DamageLog`. Tab table = each Player's stats block:
+  UPDATE `[1][player][0x04][12 varints]` → player+0x70..0x9c = kills, assists, carrier kills,
+  turret kills, torpedo kills, torpedo hits, (unused +0x88), flag pickups, flag kills, flag
+  retrievals, flag returns, flag captures (UI `FUN_00526d30`; client Score = Σ slot × spec
+  weight, `FUN_0047b220`). Pushed on every event and on join, both modes. MCO op1 text =
+  centre-screen toast only (`MB_SCOREBOARD_TOAST=1`).
+- Quaternions (s67): zu::Quatf = (x,y,z,w); an object's nose = local **−Y** (forward =
+  `FUN_0042cf00` negate ∘ `FUN_007a62c0` rotated +Y; turret barrels, ship guns, shots). Use
+  `engine_quat.forward/retarget/facing` — the old `quat_forward` (w,x,y,z)/+Z guess was wrong.
+- Target dummies (s66): `DummyClient` = ClientState with a null socket, fixed slots 40+ (rplayer
+  90+ / rship 91+), samples from `target_dummies.pose()` → normal relay emitter, joiner intro,
+  damage, health, respawn. Ownerless ships are invisible, so each dummy owns a remote Player.
+- Chat (s65): client → server Player msg type 2/3 `[len][text]` (serverProcessMessage
+  `0x479e90` → relay `FUN_0047a3c0`, 0.5 s rate limit, one type team-only); server → client
+  SMT_Chat = Player msg type 4 `[len][text]` on the recipient's player (lobby chat panel in
+  phase 2, HUD line otherwise). gs_stub relays with a `name:` prefix (`MB_CHAT_TEAM_TYPE`).
+- Match lifecycle (s64): phases 1 Idle · 2 Lobby · 3 Match · 4 Post-match (8 s) · 5 Match over
+  (1 s) · 6 Results submit; server-only (`RoidsWorld_Update 0x493a10`, SetPhase `FUN_00494630`
+  writes W+0x134/0x138 and dirties the MCO). Client UI reacts to edges only (HumanUI
+  `FUN_004516a0`): enter 4 = results screen, leave 5 = hide it, enter 2 = build lobby. gs_stub
+  rematch = 4 → 5 → world reset → 2 → 3 + op0/op1 (`MB_REMATCH`).
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one

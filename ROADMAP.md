@@ -43,8 +43,10 @@ authoritative game values to match**, not our current stub values.
 ### New combat mechanics (Track A)
 - ⬜ **Per-weapon-class damage model.** MG = flat; **cannons & rockets scale** (cannon by
   target size/range, rocket ∝ target's current health). We use one flat `COMBAT_PRIMARY_SCALE`.
-- ⬜ **Kill credit / assist.** Last shot = kill; death within **30 s** of your damage = credit;
-  one assist + one claimer; ramming = no credit. Blocks Track B match rewards.
+- 🟡 **Kill credit / assist.** Last shot = kill; death within **30 s** of your damage = credit;
+  one assist + one claimer; ramming = no credit. s63: `match_stats.DamageLog` (last enemy
+  player to damage within 30 s = kill, previous = assist, friendly damage never credits).
+  NEEDS GUI TEST.
 - ⬜ **Bounty system** (thresholds above; HUD yellow triangle).
 - ⬜ **Rocket remote detonation** (same button launches & detonates). ⚠ Guide IDs this as the
   "pure virtual method" crash vector: short-lived spawnable + 2 players + latency — relevant to
@@ -58,8 +60,11 @@ authoritative game values to match**, not our current stub values.
   `ship-0x428-afterburner-mult` memory; field is dual-use with launch fling).
 
 ### Scoring engine + game modes
-- ⬜ **Per-event scoring ledger** (kills/assists/turret/objective) → scoreboard + draw resolution.
-  Shared dependency for win conditions AND Track B rewards. We have only CTF capture counters.
+- 🟡 **Per-event scoring ledger** (kills/assists/turret/objective) → scoreboard + draw resolution.
+  s63: `ClientState.stats` counters (kills, deaths, assists, turret/carrier/torpedo kills,
+  torpedo hits, flag pickups/retrievals/returns/caps/carrier kills) fill the real Tab table
+  (Player stats block, dirty 0x04) in BOTH modes and `_record_match` Cred.
+  NEEDS GUI TEST. Open: draw resolution, bounty streaks.
 - ⬜ **Search & Destroy mode** (third mode): first to **70 kills**, timeout→higher score;
   kill/assist **100**, turret **50**.
 - ⬜ **Carrier Assault scoring + carrier HP**: carrier dies to **15 armed torpedoes** (torpedo-only
@@ -125,9 +130,12 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   mamba ≈ 2 s sustained — hot; tune the scale.
 - ✅ **Per-ship secondary weapons (s42).** Weapon spec jsons carry explicit `shot.poolID`;
   `SHIP_WEAPONS` maps each ship → its real secondary (pool/speed/lifetime/damage). Mamba
-  fires rockets, bombers nukes, heavies tracking missiles. 🟡 remaining: no homing behavior
-  (lock-on missiles fly dumbfire), cobra beam secondary is `Simulated` → damage-only,
-  and hits are still adjudicated hitscan-at-fire-time rather than simulating the projectile.
+  fires rockets, bombers nukes, heavies tracking missiles. 🟡 remaining: cobra beam secondary
+  is `Simulated` → damage-only. s62: secondaries are simulated projectiles
+  (`secondary_sim.py`) with retail rules — torpedoes detonate on what they reach (direct hit
+  = full spec damage), honour arming, blast with (R−d)/R falloff + hull line-of-sight; lock-on
+  missiles home server-side with course UPDATEs. NEEDS GUI TEST (esp. missile turn rate
+  `MB_MISSILE_TURN_HZ`, and whether clients glitch on shot UPDATEs).
 - 🟡 **Projectile despawn (s42).** Spent shots now destroyed via `[3][nid]` after the
   weapon's `shotLifetime` — rockets clean. BUT the nuke torpedo lingers ~15 s after its
   visual detonation (lifetime is 20 s): cap the TTL or destroy-on-detonate.
@@ -160,7 +168,11 @@ Make a session survive normal play.
 
 - ⬜ **Disconnect cleanup.** Leaver's remote ship currently freezes in the arena; destroy it.
   ❓ replicator destroy wire format unknown — research the RepObj teardown path (shared with death).
-- ⬜ **Match end → return to lobby → rematch** without restarting stubs.
+- 🟡 **Match end → return to lobby → rematch** without restarting stubs. s64: after the win
+  gs_stub runs Post-match(4) 8 s → Match over(5) 1 s → in-place world reset (ships destroyed,
+  HP/stats/flags/turrets/carrier health reset, destroyed turrets re-created) → Lobby(2)
+  `MB_REMATCH_LOBBY_SECS` → Match(3) + op0/op1 ship select. NEEDS GUI TEST (esp. whether a
+  destroyed carrier looks alive again — carriers are not re-created).
 - 🟡 **N-player (>2) support.** Stub mostly parameterized (slots, remote ids, teams);
   verify 3–4 players, tube assignment, team balance.
 - ⬜ **Reconnect handling** (client drops and rejoins mid-match).
@@ -228,7 +240,10 @@ Make a session survive normal play.
     in spawner `FUN_00460290`); per-bone barrel ORIENTATION (names encode dn/up/front/back);
     wire turrets into combat (server-side damage apply `FUN_0056ade0` + op0/op1 death + a
     serverProcessMessage for firing already exist).
-- ⬜ **Target dummies** for solo combat testing (paused — needs mouse, not RDP).
+- 🟡 **Target dummies** (s66): bot players (`TARGET_DUMMIES`, `target_dummies.py`) — per carrier
+  a parked Mamba, strafing Stingray and orbiting Rhino on the other team, 1200 u out; render,
+  move, take all weapons (homing locks too), respawn after 6 s; turrets ignore them; no kill
+  credit unless `MB_DUMMY_CREDIT=1`. `MB_DUMMIES=0` disables. NEEDS GUI TEST.
 - ⬜ **Maps / game modes.** Currently fixed. Real maps are procedural server recipes
   (`FUN_0045ccf0`: broken-moon / rock-field / broadsides); reproduce in the stub.
 - ⬜ **Ship variety pass.** Confirm all 18 ships load + per-ship stats (mostly done s10).

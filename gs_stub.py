@@ -27,6 +27,10 @@ LOG = os.environ.get("MB_GS_LOG", os.path.join(_DATA_DIR, "gs_stub.log"))
 # Used to resolve the matchmake ticket → player identity and to record match results.
 import mbdata
 import turret_ballistics
+import secondary_sim
+import match_stats
+import target_dummies
+import engine_quat
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -400,6 +404,14 @@ def _load_ship_weapons(specs_dir=SPECS_DIR):
                     "arming": float(shot.get("armingTime", 0.0)),  # s45b: seconds before the
                     #   shot arms; an impact before this phases through (no detonation/damage)
                     "explrad": float(shot.get("explosionRadius", 0.0)),
+                    "explmult": float(shot.get("explosionDamageMultiplier", 1.0)),  # s62: damage
+                    #   to ships/turrets = damage × this (torpedo 2e6 × 0.001 = 2000)
+                    "collision": shot.get("collision", ""),       # s62: shot hit radius source
+                    "dmgtype": shot.get("damageType", ""),        # "torpedo" = hurts carriers
+                    "bonus": float(shot.get("bonusDamagePercent", 0.0)),  # s62: ships take
+                    #   max(damage, current hp × this) per hit (Ship takeDamage FUN_00533fd0)
+                    "turn": float(shot.get("rotationRate", 0.0)),     # s62: homing rad/server tick
+                    "lock": bool(wd.get("requiresLockOn", False)),    # s62: fired at a lock target
                     "count": int(w.get("weaponCount", 1)) * int(w.get("shots", 1)),
                 })
             table[sid] = {"primary": slots[0],
@@ -990,13 +1002,9 @@ def parse_primary_burst(data, ship_nid, op=0x01):
         return None
 
 def quat_forward(q):
-    """Forward (local +Z) world vector from quat. Stream order assumed (w,x,y,z) since
-    the largest component (~0.918) is first. Convention is a guess -> tune via testing."""
-    w, x, y, z = q
-    fx = 2.0 * (x * z + w * y)
-    fy = 2.0 * (y * z - w * x)
-    fz = 1.0 - 2.0 * (x * x + y * y)
-    return (fx, fy, fz)
+    """World nose direction of an engine quaternion (x,y,z,w) — local -Y (s67 RE, see
+    engine_quat). The old (w,x,y,z) / +Z guess turned homing-missile updates the wrong way."""
+    return engine_quat.forward(q)
 
 def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
                        carrier_idx=0, flag=0):
@@ -1041,8 +1049,9 @@ def repl_mco_state(net_id, state, map_idx=0, game_mode=0, winner=-1,
     return vle(2) + vle(net_id) + payload
 
 def repl_mco_scoreboard(rows, header=""):
-    """Replicator type-2 MCO sub-message, OPCODE 1 = scoreboard text (the Tab/stat
-    screen). ★ RE 2026-06-21: MCO_HandleSubmsg FUN_0046e4f0 opcode-1 branch reads
+    """Replicator type-2 MCO sub-message, OPCODE 1 = text rows shown as a centre-screen TOAST
+    (s52 GUI test — NOT the Tab table; that is the Player stats block, repl_player_stats).
+    ★ RE 2026-06-21: MCO_HandleSubmsg FUN_0046e4f0 opcode-1 branch reads
       [op=1][count zigzag-svarint]
       count==0 -> [1 string]              -> FUN_00421200(W+0x104, str)  (single line)
       count>0  -> [header string][row string × count]
@@ -1060,6 +1069,17 @@ def repl_mco_scoreboard(rows, header=""):
     for r in rows:
         payload += s(r)
     return vle(2) + vle(NID_MCO) + payload
+
+def repl_player_stats(player_nid, values):
+    """roids::Player UPDATE carrying only the Tab-table stats block: [1][nid][dirty 0x04][12 plain
+    varints] -> Player::Deserialize 0x479c50 -> Player_ReadStatsBlock 0x4797e0 -> player+0x70..0x9c
+    (order: match_stats.PLAYER_STATS_ORDER). The scoreboard UI FUN_00526d30 shows them and computes
+    Score from them with the mode's scoring spec (FUN_0047b220). No name block: it is only read
+    while player+0x4b == 0 (first create)."""
+    p = vle(1) + vle(player_nid) + vle(0x04)
+    for v in values:
+        p += vle(max(0, int(v)))
+    return p
 
 # Object type IDs (createObject factory roidsworld.cpp FUN_00494ad0):
 #   0=MCO  1=Player  2=Rock  3=Carrier  4=Ship  5=Shot  6=Turret  7=Flag  8=Skybox
@@ -1403,7 +1423,8 @@ SHIP_TUBE_INDEX = 0   # which tube the local player launches from (0..11)
 # Placed as a BRACKET around the local player's launch point (all sides except toward
 # the carrier) so at least one is visible right after launch regardless of launch
 # facing — and which one the player sees tells us the launch direction. net_ids 300+.
-DUMMY_TARGETS  = True
+DUMMY_TARGETS  = False            # s66: superseded by TARGET_DUMMIES (bot players that
+                                  # render, take damage and respawn) — ownerless ships are invisible
 DUMMY_SPEC     = "LT_FTR_1_PIR"   # pirate mamba (visual enemy; same stats as gov)
 NID_DUMMY_BASE = 300
 DUMMY_RELATIVE_TO_SPAWN = True
@@ -2153,6 +2174,8 @@ def _hit_shot(snid, shooter, dmg):
         _pending_carrier.pop(snid, None)
     _detonate_shot(snid)
     log(f"  [combat] {shooter.name} SHOT DOWN torpedo nid={snid} (fired by {firer.name})")
+    _stat(shooter, "torpedo_kills")                  # s63
+    _broadcast_scoreboard()
 
 _used_slots = set()                # slots currently in use; reused on disconnect so two
                                    # players always get slot0+slot1 -> gov+pirate (the slot
@@ -2217,6 +2240,10 @@ class ClientState:
         # ship's CREATE -> client crashes on an unknown net_id. Set True after MP sync.
         self.synced = False
         self.captures = 0          # CTF: flags this player personally carried home (Tab scoreboard)
+        self.stats = {}            # s63: match counters (mbdata.SCORING_EVENTS names + "deaths")
+        self.life_gen = 0          # s64: bumped by a rematch reset; stale launch/respawn timers bail
+        self.chat_t = 0.0          # s65: last relayed chat line (retail 0.5 s rate limit)
+        self.is_dummy = False      # s66: server-side target dummy (TARGET_DUMMIES)
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
@@ -2261,6 +2288,118 @@ MP_REMOTE_SHIP_OWNERLESS = False  # s36: ownerless made the remote ship INVISIBL
                                   # to render/associate. Keep owned; if the intermittent self-sim
                                   # (ship+0x110 from owner+0x4a) needs fixing, do it via a binary
                                   # patch that forces ship+0x110=0 for remote ships, not this.
+
+# ── s66: TARGET DUMMIES — practice ships to shoot at ─────────────────────────────────────
+# Each dummy is a bot player: a ClientState with no socket whose ship-state samples come from
+# target_dummies.pose() instead of a game client. Everything built for players then works on it —
+# joiners are introduced to it (player + owned remote ship, so it renders), the 60 Hz relay
+# emitter draws it moving, guns / torpedoes / missiles (incl. homing locks) damage it, health
+# bars and the explosion play, and it respawns DUMMY_RESPAWN_SECS after dying. One group per
+# carrier, on the OTHER team, DUMMY_DISTANCE in front of that carrier (so each team has targets):
+# a parked Mamba, a strafing Stingray, an orbiting Rhino. Turrets ignore dummies; practice kills
+# give no kill credit / Cred unless MB_DUMMY_CREDIT=1. Fixed slots 40+ (remote ids 90+) so real
+# players keep slots 0/1 and their team parity.
+TARGET_DUMMIES      = os.environ.get("MB_DUMMIES", "1") != "0"
+DUMMY_CREDIT        = os.environ.get("MB_DUMMY_CREDIT", "0") != "0"
+DUMMY_DISTANCE      = float(os.environ.get("MB_DUMMY_DISTANCE", "1200"))  # u in front of carrier
+DUMMY_RESPAWN_SECS  = 6.0       # after death (> DESTROY_DELAY, so the corpse is gone first)
+DUMMY_HZ            = 15.0      # sample rate, like a client's state stream
+DUMMY_SLOT_BASE     = 40
+DUMMY_TS0           = 10.0      # sample clock anchor (keeps emitted interp times positive)
+DUMMY_LAYOUT = (                # (pattern, ship spec prefix, offset from the group anchor)
+    ("parked", "LT_FTR_1",  (0.0, -600.0, 0.0)),
+    ("strafe", "HVY_FTR_1", (0.0,    0.0, 150.0)),
+    ("orbit",  "BMR_1",     (0.0,  600.0, 0.0)),
+)
+_dummies = []
+_dummy_t0 = time.monotonic()
+
+class _NullConn:
+    """Socket stand-in for a bot player: every send is dropped."""
+    def sendall(self, data):
+        return None
+
+    def send(self, data):
+        return len(data)
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+class DummyClient(ClientState):
+    def __init__(self, idx, team, spec, pattern, anchor, toward):
+        ClientState.__init__(self, _NullConn(), ("dummy", idx))
+        with _clients_lock:
+            _used_slots.discard(self.slot)       # real players keep the low slots
+        self.slot = DUMMY_SLOT_BASE + idx
+        self.rplayer, self.rship = 10 + self.slot * 2, 11 + self.slot * 2
+        self.is_dummy = True
+        self.name = f"Target ({pattern})"
+        self.carrier_idx = team
+        self.spec = spec
+        self.max_hp = self.hp = SHIP_HP.get(spec, DEFAULT_HP)
+        self.pattern, self.anchor, self.toward = pattern, anchor, toward
+        self.synced = True
+        self.dead_t = None
+
+def _dummy_pose(d, now):
+    pos, heading = target_dummies.pose(d.pattern, d.anchor, now - _dummy_t0, toward=d.toward)
+    return pos, engine_quat.facing(heading)
+
+def _respawn_dummy(d, now):
+    """(Re)create a dummy's ship where its pattern has it now, on every synced player."""
+    pos, quat = _dummy_pose(d, now)
+    d.spawn_pos = d.last_render_pos = d.last_pos = pos
+    with d.samples_lock:
+        d.samples.clear()
+        d.samples.append((now, pos, quat))
+    d.hp, d.hp_synced, d.last_damage_t = d.max_hp, None, 0.0
+    d.ts0, d.relay_t0, d.clk_seeded = DUMMY_TS0, now, False
+    d.deployed, d.deploy_t, d.dead_t = True, now, None
+    _broadcast_others(d, _remote_ship_msg(d))
+
+def _spawn_target_dummies():
+    if not TARGET_DUMMIES:
+        return
+    now = time.monotonic()
+    groups = [(1, GOV_CARRIER_POS, (1.0, 0.0, 0.0))]           # pirate targets for gov players
+    if PIRATE_CARRIER:
+        groups.append((0, PIRATE_CARRIER_POS, (-1.0, 0.0, 0.0)))  # gov targets for pirates
+    for team, cpos, toward in groups:
+        base = tuple(cpos[i] + toward[i] * DUMMY_DISTANCE for i in range(3))
+        suffix = "_PIR" if team == 1 else "_GOV"
+        for pattern, spec, off in DUMMY_LAYOUT:
+            anchor = tuple(base[i] + off[i] for i in range(3))
+            d = DummyClient(len(_dummies), team, spec + suffix, pattern, anchor, toward)
+            with _clients_lock:
+                _clients.append(d)
+            _dummies.append(d)
+            _respawn_dummy(d, now)
+    log(f"[*] target dummies: {len(_dummies)} ("
+        + ", ".join(f"{d.name} {d.spec} team{d.carrier_idx} hp{d.max_hp:.0f}" for d in _dummies)
+        + f"), respawn {DUMMY_RESPAWN_SECS:g}s, kill credit {'on' if DUMMY_CREDIT else 'off'}")
+
+def _dummy_loop():
+    """Feed every live dummy a fresh ship-state sample at DUMMY_HZ; respawn dead ones."""
+    period = 1.0 / DUMMY_HZ
+    while True:
+        time.sleep(period)
+        now = time.monotonic()
+        for d in list(_dummies):
+            try:
+                if not d.deployed:
+                    if d.dead_t is None:
+                        d.dead_t = now
+                        log(f"  [dummy] {d.name} destroyed — respawn in {DUMMY_RESPAWN_SECS:g}s")
+                    elif now - d.dead_t >= DUMMY_RESPAWN_SECS:
+                        _respawn_dummy(d, now)
+                        log(f"  [dummy] {d.name} respawned")
+                    continue
+                pos, quat = _dummy_pose(d, now)
+                d.last_render_pos = d.last_pos = pos
+                with d.samples_lock:
+                    d.samples.append((now, pos, quat))
+            except Exception as e:
+                log(f"  [dummy] {d.name} tick failed: {e}")
 
 def _remote_ship_msg(cl):
     """Plain FLYING ship create (REMOTE ids) so OTHER clients see cl's ship — no launch
@@ -2314,6 +2453,8 @@ def _hit_turret(tnid, attacker, dmg):
     if not indestructible:
         _send_turret_health(tnid, hp)                    # s59: moves the HealthBar under it
     if dead:
+        _stat(attacker, "turret_kills")                  # s63
+        _broadcast_scoreboard()
         _broadcast_all(repl_turret_death(tnid))          # op1 = explosion FX
         if TURRET_DESTROY_WIRE:
             _broadcast_all(repl_destroy(tnid))           # [3][nid] = remove the model
@@ -2422,6 +2563,10 @@ def _hit_carrier(nid, attacker, dmg, impact):
     _send_carrier_health(nid, hp)
     log(f"  [carrier] {attacker.name} hit carrier {nid} -{dmg:.0f} "
         f"-> hp={max(hp,0.0):.0f}/{CARRIER_MAX_HP:.0f}{' DESTROYED' if dead else ''}")
+    _stat(attacker, "torpedo_hits")                     # s63: every armed torpedo on a hull
+    if dead:
+        _stat(attacker, "carrier_kills")
+    _broadcast_scoreboard()                             # CA header shows carrier health
     if dead:
         _broadcast_all(repl_carrier_death(nid))
         if not _match_over:
@@ -2484,7 +2629,8 @@ def _turret_ai_loop():
         with _clients_lock:
             players = [c for c in _clients if c.alive and c.deployed
                        and (c.last_render_pos or c.last_pos)
-                       and (now - c.deploy_t) >= TURRET_SPAWN_GRACE]   # respawn grace
+                       and (now - c.deploy_t) >= TURRET_SPAWN_GRACE     # respawn grace
+                       and not c.is_dummy]                              # s66
         if not players:
             # No targets: cease fire on any turret still firing (don't leave +0x170 stuck on).
             _turret_aim_dir.clear()
@@ -2663,7 +2809,7 @@ def _turret_round_loop():
         if len(_turret_rounds):
             with _clients_lock:
                 victims = [c for c in _clients if c.alive and c.deployed and _ship_pos(c)
-                           and (now - c.deploy_t) >= TURRET_SPAWN_GRACE]
+                           and (now - c.deploy_t) >= TURRET_SPAWN_GRACE and not c.is_dummy]
             targets = [(c, c.carrier_idx, _ship_pos(c), _ship_vel(c), _ship_hit_radius(c))
                        for c in victims]
             for c, _tnid, dmg, impact in _turret_rounds.step(dt, targets):
@@ -2682,6 +2828,298 @@ def _turret_round_loop():
                 log(f"  [turret] rounds last {now - stats_t:.0f}s: {fired} fired, {landed} hit "
                     f"({100.0 * landed / fired:.0f}%), {len(_turret_rounds)} in flight")
             stats_t, fired, landed = now, 0, 0
+
+# ── s62: SECONDARY projectile sim (torpedoes / rockets / missiles) ─────────────────────────
+# A server-spawned NetPersistentShot flies straight on every client from its create pos/vel and
+# never detonates by itself (the client's [4][shotNid] is only its lifetime expiry). The s42
+# path ray-cast ONCE at fire time against where the enemy was then (and against last_pos, the
+# aim point), so a moving ship was long gone when a 100 u/s torpedo arrived and it flew straight
+# through. Now every secondary flies the line the clients draw (secondary_sim.SecondarySim) and
+# is resolved when it actually reaches something:
+#   * an enemy ship hull (collision-hull radius + the shot's own collision radius + pad), or the
+#     enemy carrier's collision mesh;
+#   * armed (flight time >= spec armingTime) -> op1 detonation FX + damage; unarmed -> poof;
+#   * retail damage (shot.cpp FUN_00557710 -> blast FUN_00556700; Ship takeDamage FUN_00533fd0):
+#     the ship/turret it hits takes the spec damage (a torpedo's full 2,000,000), then the blast
+#     hits every enemy centre within explosionRadius R for damage × explosionDamageMultiplier ×
+#     (R - d)/R (torpedo up to 2000 in 500u, advanced 1500, rocket 225 in 100u) unless a carrier
+#     hull blocks the line; each hit on a ship is max(amount, its current hp × bonusDamagePercent);
+#   * an armed TORPEDO reaching the enemy carrier also deals its raw damage to the hull;
+#   * lock-on missiles home like the retail shot tick FUN_00557a00 (turn at most rotationRate per
+#     server tick toward the target) and the server pushes shot UPDATEs so clients draw the curve.
+SECONDARY_SIM        = os.environ.get("MB_SECONDARY_SIM", "1") != "0"   # 0 = s42 fire-time ray
+SECONDARY_SIM_HZ     = 30.0
+SECONDARY_HIT_PAD    = float(os.environ.get("MB_SECONDARY_HIT_PAD", "15"))  # u, as the turret pad
+TURRET_SPLASH_RADIUS = 20.0     # u: turret body radius around its pivot (direct hits)
+MISSILE_TURN_HZ      = float(os.environ.get("MB_MISSILE_TURN_HZ", "60"))  # retail server ticks/s
+                                # a homing shot turns rotationRate per — ASSUMED 60 (0.06 rad ->
+                                # 3.6 rad/s); lower it if tracking missiles feel inescapable
+MISSILE_UPDATE_HZ    = float(os.environ.get("MB_MISSILE_UPDATE_HZ", "15"))  # steered-shot UPDATE
+                                # rate (0 = never send: homing still decides hits, clients see a
+                                # straight flight)
+SECONDARY_DIRECT_CAP = float(os.environ.get("MB_SECONDARY_DIRECT_CAP", "0"))  # 0 = retail: a direct
+                                # torpedo hit is its full 2,000,000; >0 caps direct-hit ship damage
+BLAST_LOS_SKIP       = 5.0      # u: blast line-of-sight ray starts this far from the blast point
+_sec_sim = secondary_sim.SecondarySim()
+_sec_info = {}                  # shot nid -> {"shooter", "weapon"} for every simulated shot
+_sec_lock = threading.Lock()
+_shot_radius_cache = {}
+
+def _shot_radius(collision):
+    """World collision radius of a shot model: its _collision.papa farthest vertex × 2.0
+    (torpedo ≈ 10u, missiles/rockets ≈ 8u)."""
+    if collision not in _shot_radius_cache:
+        r = 8.0
+        try:
+            import collision_mesh as cm
+            media_root = os.path.dirname(os.path.dirname(os.path.dirname(SPECS_DIR)))
+            V, _ = cm.load_papa_mesh(media_root + collision)
+            ctr = (V.min(axis=0) + V.max(axis=0)) / 2.0
+            r = float((((V - ctr) ** 2).sum(axis=1)).max() ** 0.5) * SHIP_MESH_SCALE
+        except Exception as e:
+            log(f"  [sec] shot collision {collision!r}: {e} (radius {r:g})")
+        _shot_radius_cache[collision] = r
+    return _shot_radius_cache[collision]
+
+def repl_update_shot(net_id, spec_idx, owner_nid, shooter_nid, target_nid, pos, quat, vel,
+                     scalar=1.0):
+    """NetPersistentShot UPDATE: the create payload minus the objtype byte (UPDATE wire has none).
+    Deserialize FUN_00558480 re-applies pos (snapped when it diverged), orient, vel and target on a
+    live shot — how the retail server pushed a homing missile's new course."""
+    p = vle(1) + vle(net_id)
+    p += zigzag(owner_nid)
+    p += zigzag(shooter_nid)
+    p += zigzag(target_nid)
+    p += vle(spec_idx)
+    p += struct.pack("<3f", *pos)
+    p += struct.pack("<4f", *quat)
+    p += struct.pack("<3f", *vel)
+    p += struct.pack("<f", scalar)
+    return p
+
+def _quat_retarget(q0, fwd0, fwd1):
+    """Engine quat q0 (x,y,z,w) turned so its nose moves from unit fwd0 to unit fwd1 (s67: was a
+    (w,x,y,z) product, so steered missiles pointed nowhere near their travel)."""
+    return engine_quat.retarget(q0, fwd0, fwd1)
+
+def _secondary_target(shooter, nid):
+    """The lock target a firer named in its shot event (its own view: an enemy's rship or a turret
+    nid) as a sim key — that enemy's ClientState or ("turret", nid) — or None."""
+    if nid is None or nid < 0:
+        return None
+    if nid in TURRETS:
+        return ("turret", nid)
+    with _clients_lock:
+        return next((c for c in _clients if c is not shooter and c.rship == nid), None)
+
+def _target_nid_for(tkey, viewer):
+    """How `viewer` knows target `tkey`: its own ship is its ship_nid, another ship its rship."""
+    if tkey is None:
+        return -1
+    if isinstance(tkey, tuple):
+        return tkey[1]
+    return tkey.ship_nid if tkey is viewer else tkey.rship
+
+def _send_others_each(cl, build):
+    """_broadcast_others with a per-recipient message: build(viewer) -> framed message."""
+    if not MULTIPLAYER:
+        return
+    with _clients_lock:
+        others = [c for c in _clients if c is not cl and c.alive and c.synced]
+    for c in others:
+        try:
+            send_msg(c.conn, build(c))
+        except Exception as e:
+            log(f"  [mp] shot -> slot{c.slot} failed: {e}")
+
+def _secondary_launch(nid, shooter, sec, pos, vel, pool=0, quat=(1.0, 0.0, 0.0, 0.0),
+                      target=None):
+    """Hand a freshly spawned secondary to the flight sim (target = lock key for homing)."""
+    w = sec or {"name": "default", "dmg": COMBAT_SECONDARY_DMG, "life": DESTROY_SHOTS_TTL,
+                "arming": 0.0, "explrad": 0.0, "explmult": 1.0, "collision": "", "dmgtype": "",
+                "bonus": 0.0, "turn": 0.0, "lock": False}
+    radius = _shot_radius(w["collision"]) if w.get("collision") else 8.0
+    turn = w.get("turn", 0.0) if target is not None else 0.0
+    with _sec_lock:
+        _sec_info[nid] = {"shooter": shooter, "weapon": w, "pool": pool, "quat": quat,
+                          "fwd0": _norm(quat_forward(quat)), "target": target, "sent_t": 0.0}
+        _sec_sim.add(nid, pos, vel, w["life"], w["arming"], radius, shooter.carrier_idx,
+                     target=target, turn=turn)
+
+def _sec_locate(key):
+    """Where a homing shot steers: a live enemy ship's hull or a live turret's pivot."""
+    if isinstance(key, tuple):
+        with _turret_lock:
+            alive = _turret_hp.get(key[1], 0.0) > 0.0
+        return TURRETS[key[1]]["pivot"] if alive else None
+    return _ship_pos(key) if key.alive and key.deployed else None
+
+def _sec_targets():
+    """Everything a secondary can hit directly: deployed ships and live turrets."""
+    with _clients_lock:
+        ships = [c for c in _clients if c.alive and c.deployed and _ship_pos(c)]
+    out = [(c, c.carrier_idx, _ship_pos(c), _ship_vel(c),
+            SHIP_HIT_RADII.get(c.spec, TURRET_ROUND_HIT_RADIUS_DEFAULT) + SECONDARY_HIT_PAD)
+           for c in ships]
+    if SPAWN_TURRETS:
+        with _turret_lock:
+            live = [tnid for tnid in TURRETS if _turret_hp.get(tnid, 0.0) > 0.0]
+        out += [(("turret", tnid), TURRETS[tnid]["faction"], TURRETS[tnid]["pivot"],
+                 (0.0, 0.0, 0.0), TURRET_SPLASH_RADIUS) for tnid in live]
+    return out
+
+def _sec_carrier_hit(shot, p0, p1):
+    """First ENEMY carrier hull crossing on the step p0->p1 as (fraction, carrier nid), or None
+    (a bomber's own hull is ignored — its torpedoes launch from inside it)."""
+    seg = tuple(p1[i] - p0[i] for i in range(3))
+    L = math.sqrt(sum(v * v for v in seg))
+    if L < 1e-6:
+        return None
+    d = tuple(v / L for v in seg)
+    best = None
+    for nid, c in CARRIERS.items():
+        if c["team"] == shot.team:
+            continue
+        mesh = _carrier_meshes.get(nid)
+        if mesh is not None:
+            if not turret_ballistics.ray_aabb_enters(p0, d, mesh.bounds[0], mesh.bounds[1], L):
+                continue
+            t = mesh.raycast(p0, d, max_t=L)
+        else:
+            span = _ray_aabb_span(p0, d, c["pos"], CARRIER_HULL_HALF, L)
+            t = None if span is None else max(span[0], 0.0)
+        if t is not None and t <= L and (best is None or t / L < best[0]):
+            best = (t / L, nid)
+    return best
+
+def _turret_dmg_from_spec(tnid, spec_dmg):
+    """Spec-scale damage (against turretSpec startingHealth) -> gs_stub's TURRET_HP scale."""
+    return spec_dmg * TURRET_HP / TURRET_SPEC_HP.get(TURRETS[tnid]["type"], 10000.0)
+
+def _blast_blocked(origin, pos):
+    """A retail blast only reaches what a ray from it hits first; carrier hulls are the blockers
+    gs_stub has geometry for."""
+    return any(mesh.segment_blocked(origin, pos, skip_near=BLAST_LOS_SKIP)
+               for mesh in _carrier_meshes.values())
+
+def _secondary_resolve(kind, shot, key, point, armed):
+    """A simulated secondary reached a target ("target": a ClientState or ("turret", nid)), a
+    carrier hull ("obstacle", key = carrier nid) or the end of its life ("expire")."""
+    with _sec_lock:
+        info = _sec_info.pop(shot.nid, None)
+    if info is None or kind == "expire":
+        return                       # end of life: the TTL timer / client [4] removes the model
+    shooter, w = info["shooter"], info["weapon"]
+    turret_hit = kind == "target" and isinstance(key, tuple)
+    if kind == "obstacle":
+        what = f"carrier {key}"
+    else:
+        what = f"turret {key[1]}" if turret_hit else key.name
+    if not armed:
+        log(f"  [sec] {shooter.name} {w['name']} nid={shot.nid} reached {what} UNARMED "
+            f"({shot.age:.1f}s < {w['arming']:.1f}s) -> no damage")
+        _destroy_shot(shot.nid)
+        return
+    _detonate_shot(shot.nid)
+    ship_events = {}                 # ClientState -> [amount, ...] in retail order (hit, blast)
+    turret_hits = {}                 # tnid -> spec-scale damage
+    if turret_hit:
+        turret_hits[key[1]] = w["dmg"]
+    elif kind == "target":
+        direct = w["dmg"] if SECONDARY_DIRECT_CAP <= 0.0 else min(w["dmg"], SECONDARY_DIRECT_CAP)
+        ship_events[key] = [direct]
+    if w["explrad"] > 0.0:
+        sp = math.sqrt(sum(v * v for v in shot.vel)) or 1.0
+        origin = tuple(point[i] - shot.vel[i] / sp * shot.radius for i in range(3))
+        centre = w["dmg"] * w["explmult"]
+        with _clients_lock:
+            ships = [(c, c.carrier_idx, _ship_pos(c)) for c in _clients
+                     if c.alive and c.deployed and _ship_pos(c)]
+        for c, falloff in secondary_sim.blast_victims(origin, w["explrad"], shooter.carrier_idx,
+                                                      ships):
+            if not _blast_blocked(origin, _ship_pos(c)):
+                ship_events.setdefault(c, []).append(centre * falloff)
+        if SPAWN_TURRETS:
+            turrets = [(tnid, t["faction"], t["pivot"]) for tnid, t in TURRETS.items()]
+            for tnid, falloff in secondary_sim.blast_victims(origin, w["explrad"],
+                                                             shooter.carrier_idx, turrets):
+                if not _blast_blocked(origin, TURRETS[tnid]["pivot"]):
+                    turret_hits[tnid] = turret_hits.get(tnid, 0.0) + centre * falloff
+    dealt = []
+    for c, amounts in ship_events.items():
+        for amount in amounts:       # takeDamage per event: max(amount, current hp × bonus%)
+            dmg = max(amount, c.hp * w.get("bonus", 0.0))
+            apply_damage(c, dmg, point, attacker=shooter)
+            dealt.append(f"{c.name} -{dmg:.0f}")
+    for tnid, amount in turret_hits.items():
+        _hit_turret(tnid, shooter, _turret_dmg_from_spec(tnid, amount))
+    hull = kind == "obstacle" and w["dmgtype"] == "torpedo"
+    if hull:
+        _hit_carrier(key, shooter, w["dmg"] * CARRIER_DMG_SCALE, point)
+    log(f"  [sec] {shooter.name} {w['name']} nid={shot.nid} DETONATED on {what} after "
+        f"{shot.age:.1f}s: ships [{', '.join(dealt)}], {len(turret_hits)} turret(s)"
+        f"{' + carrier hull' if hull else ''}")
+
+def _push_shot_update(nid, pos, vel, info):
+    """Send a steered shot's new course to every client (per-recipient owner/shooter/target ids)."""
+    firer = info["shooter"]
+    sp = math.sqrt(sum(v * v for v in vel)) or 1.0
+    quat = _quat_retarget(info["quat"], info["fwd0"], tuple(v / sp for v in vel))
+    tkey = info["target"]
+
+    def build(viewer):
+        own = viewer is firer
+        return repl_update_shot(nid, info["pool"],
+                                owner_nid=firer.player_nid if own else firer.rplayer,
+                                shooter_nid=firer.ship_nid if own else firer.rship,
+                                target_nid=_target_nid_for(tkey, viewer),
+                                pos=pos, quat=quat, vel=vel)
+    try:
+        if firer.alive:
+            send_msg(firer.conn, build(firer))
+    except Exception:
+        pass
+    _send_others_each(firer, build)
+
+def _secondary_sim_loop():
+    """s62: fly every live server-spawned secondary, steer homing ones, push their new course and
+    resolve impacts (see SECONDARY_SIM)."""
+    period = 1.0 / SECONDARY_SIM_HZ
+    last = time.monotonic()
+    while True:
+        time.sleep(period)
+        now = time.monotonic()
+        dt, last = min(now - last, 0.25), now
+        with _sec_lock:
+            if not len(_sec_sim):
+                continue
+            with _live_shots_lock:
+                gone = [nid for nid in _sec_sim.shots if nid not in _live_shots]
+            for nid in gone:                     # shot down, expired or its firer left
+                _sec_sim.remove(nid)
+                _sec_info.pop(nid, None)
+        targets = _sec_targets()
+        due = []
+        with _sec_lock:
+            events = _sec_sim.step(dt, targets, obstacle=_sec_carrier_hit, locate=_sec_locate,
+                                   turn_hz=MISSILE_TURN_HZ)
+            if MISSILE_UPDATE_HZ > 0.0:
+                for nid, shot in _sec_sim.shots.items():
+                    info = _sec_info.get(nid)
+                    if shot.steered and info and now - info["sent_t"] >= 1.0 / MISSILE_UPDATE_HZ:
+                        shot.steered = False
+                        info["sent_t"] = now
+                        due.append((nid, shot.pos, shot.vel, info))
+        for nid, pos, vel, info in due:
+            try:
+                _push_shot_update(nid, pos, vel, info)
+            except Exception as e:
+                log(f"  [sec] update failed for nid={nid}: {e}")
+        for ev in events:
+            try:
+                _secondary_resolve(*ev)
+            except Exception as e:
+                log(f"  [sec] resolve failed for nid={ev[1].nid}: {e}")
 
 def _ray_sphere_hit(origin, direction, center, radius, max_range):
     """True if the ray from `origin` along `direction` passes within `radius` of `center`
@@ -2778,6 +3216,8 @@ def apply_damage(victim, dmg, impact, attacker=None):
         return
     victim.hp -= dmg
     victim.last_damage_t = time.monotonic()
+    if attacker is not None and attacker is not victim:
+        _kill_log_record(victim, attacker)       # s63: kill / assist credit
     dead = victim.hp <= 0.0
     is_self = attacker is victim
     if COMBAT_ATTRIBUTION and attacker is not None:
@@ -2800,6 +3240,7 @@ def apply_damage(victim, dmg, impact, attacker=None):
     log(f"  [combat] {'SELF-' if is_self else ''}hit {victim.name} -{dmg:.0f} "
         f"-> hp={victim.hp:.0f}/{victim.max_hp:.0f}{' DEAD' if dead else ''}")
     if dead:
+        _credit_death(victim)                    # s63: before the flag drops / HP resets
         try:
             send_msg(victim.conn, repl_death(victim.ship_nid))
         except Exception as e:
@@ -2833,8 +3274,10 @@ def apply_damage(victim, dmg, impact, attacker=None):
             victim.hp = victim.max_hp     # HP reset for the respawn (re-deploy also resets it)
             victim.hp_synced = None       # s58: the respawned ship is created at full health
         if DEATH_RESPAWN:
-            def _respawn(v):
+            def _respawn(v, gen=victim.life_gen):
                 try:
+                    if gen != v.life_gen:
+                        return                    # s64: the rematch reopens ship select itself
                     # s42c: op0 alone leaves the dead player in spectator (hardware-
                     # verified). Replay the match-start pair: op0 (team-assign) THEN
                     # op1 (localPlayerSelectShip -> createHangar) = ship-SELECT UI.
@@ -2918,20 +3361,271 @@ def _ship_pos(c):
     point, which diverges hundreds of units from the hull)."""
     return c.last_render_pos or c.last_pos
 
-def _ctf_scoreboard_msg():
-    """Build the Tab/stat scoreboard text from the live standings: header = team totals,
-    one row per connected player (its personal capture count)."""
+# ── s63: in-match stats — kill credit, per-player counters, Tab scoreboard (both modes) ─────
+# Counters live on ClientState.stats under mbdata.SCORING_EVENTS names (+ "deaths"), so the live
+# Tab score and the end-of-match Cred (_record_match) come from the same numbers and the same
+# per-mode scoring spec. Kill credit: match_stats.DamageLog (last enemy player to damage a ship
+# within 30 s of its death = kill, the one before = assist).
+SCOREBOARD_TOAST = os.environ.get("MB_SCOREBOARD_TOAST", "0") != "0"   # s52 GUI test: MCO op1 is the
+                                # centre-screen toast feed, NOT the Tab table -> off by default
+_kill_log = match_stats.DamageLog()
+_kill_log_lock = threading.Lock()
+
+def _stat(c, name, n=1):
+    if c is not None:
+        c.stats[name] = c.stats.get(name, 0) + n
+
+def _kill_log_record(victim, attacker):
+    if attacker.carrier_idx == victim.carrier_idx:
+        return                                   # no credit for friendly damage
+    with _kill_log_lock:
+        _kill_log.hit(victim, attacker, time.monotonic())
+
+def _credit_death(victim):
+    """Death + kill/assist (+ flag-carrier kill) counters for `victim` dying now."""
+    with _kill_log_lock:
+        killer, assist = _kill_log.credit(victim, time.monotonic())
+    if victim.is_dummy and not DUMMY_CREDIT:
+        return                                   # s66: practice kills don't touch stats / Cred
+    _stat(victim, "deaths")
+    _stat(killer, "kills")
+    _stat(assist, "assists")
+    if killer is not None and any(fr.state == "carried" and fr.carrier is victim
+                                  for fr in _flags_rt.values()):
+        _stat(killer, "flag_kills")
+    log(f"  [stats] {victim.name} died: kill={killer.name if killer else '-'} "
+        f"assist={assist.name if assist else '-'}")
+    _broadcast_scoreboard()
+
+def _live_score(c):
+    """Score so far from the mode's scoring spec (no play/win bonus until the match ends)."""
+    return mbdata.match_score(SCORING_SPEC, c.stats, won=False, played=False)
+
+def _scoreboard_msg():
+    """Build the Tab/stat scoreboard: header = team standings (CTF captures, CA carrier health),
+    one row per connected player with live score and K/D/A plus mode columns."""
+    ctf = GAME_MODE == MODE_CAPTURE_THE_FLAG
     with _clients_lock:
-        players = [(c.name, c.carrier_idx, c.captures) for c in _clients if c.alive]
-    header = f"GOVERNMENT {_ctf_score[0]}    -    PIRATES {_ctf_score[1]}"
-    rows = [f"{n:<16}{'GOV' if t == 0 else 'PIR'}    captures {c}"
-            for n, t, c in sorted(players, key=lambda p: (p[1], -p[2], p[0]))]
+        players = [(c.name, c.carrier_idx, dict(c.stats), _live_score(c))
+                   for c in _clients if c.alive]
+    if ctf:
+        header = f"GOVERNMENT {_ctf_score[0]}    -    PIRATES {_ctf_score[1]}"
+    else:
+        with _carrier_lock:
+            hp = {CARRIERS[nid]["team"]: _carrier_hp.get(nid, 0.0) for nid in CARRIERS}
+        pct = lambda team: max(0.0, hp.get(team, 0.0)) / CARRIER_MAX_HP * 100.0
+        header = (f"GOVERNMENT carrier {pct(0):.0f}%    -    "
+                  f"PIRATES carrier {pct(1):.0f}%")
+    rows = match_stats.scoreboard_rows(players, ctf)
     return repl_mco_scoreboard(rows or ["(waiting for players)"], header)
 
+def _send_player_stats(c):
+    """c's counters as its Player stats block: to c itself (its own player nid) and to everyone
+    else (c's remote player nid)."""
+    values = match_stats.stats_block(c.stats)
+    try:
+        if c.alive and c.synced:
+            send_msg(c.conn, repl_player_stats(c.player_nid, values))
+    except Exception as e:
+        log(f"  [stats] stats -> {c.name} failed: {e}")
+    _broadcast_others(c, repl_player_stats(c.rplayer, values))
+
 def _broadcast_scoreboard():
-    """Push the Tab scoreboard to every synced client (CTF only)."""
+    """Refresh the Tab table: every player's stats block to every synced client (+ the MCO op1
+    text toast when SCOREBOARD_TOAST)."""
+    with _clients_lock:
+        players = [c for c in _clients if c.alive]
+    for c in players:
+        _send_player_stats(c)
+    if SCOREBOARD_TOAST:
+        _broadcast_all(_scoreboard_msg())
+
+# ── s65: PLAYER CHAT ─────────────────────────────────────────────────────────────────────
+# Client -> server: Player message type 2 or 3 = [2][player][2|3][varint len][text]
+# (Player::serverProcessMessage 0x479e90 -> chat relay FUN_0047a3c0: 0.5 s per-player rate limit,
+# a team-only flag that differs between the two types, logs "chat from <name>").
+# Server -> every recipient: SMT_Chat = Player message type 4 carrying the text (FUN_00477fc0
+# asserts chatType == SMT_Chat). The client shows it in the lobby chat panel during Lobby(2),
+# otherwise as a HUD line (Player HandleMessage 0x47a760 case 4). The retail relay forwards the
+# raw text, so gs_stub prefixes the sender's name. Lines starting with "!" go to _chat_command.
+CHAT_RELAY       = os.environ.get("MB_CHAT", "1") != "0"
+CHAT_TEAM_TYPE   = int(os.environ.get("MB_CHAT_TEAM_TYPE", "2"))   # which of 2/3 is team-only —
+                                # ASSUMED 2 from the relay's argument layout; swap if team chat
+                                # reaches the enemy
+CHAT_RATE_SECS   = 0.5          # retail per-player minimum interval (0x8f4c90)
+CHAT_NAME_PREFIX = os.environ.get("MB_CHAT_NAME_PREFIX", "1") != "0"
+CHAT_MAX_LEN     = 200
+
+def parse_player_chat(data, player_nid):
+    """(chat_type, text) from a client Player chat message [2][player][2|3][varint len][text],
+    else None."""
+    try:
+        kind, off = _read_vle(data, 0)
+        nid, off = _read_vle(data, off)
+        if kind != 2 or nid != player_nid or off >= len(data) or data[off] not in (0x02, 0x03):
+            return None
+        chat_type = data[off]
+        n, off = _read_vle(data, off + 1)
+        if n > 4096 or off + n > len(data):
+            return None
+        return chat_type, data[off:off + n].decode("utf-8", "replace")
+    except Exception:
+        return None
+
+def repl_player_chat(player_nid, text):
+    """SMT_Chat (Player message type 4) to the client that owns `player_nid` locally."""
+    b = text.encode("utf-8", "replace")
+    return repl_submsg(player_nid, bytes([0x04]) + vle(len(b)) + b)
+
+def _chat_command(cl, text):
+    """Hook for "!" chat commands (map / mode voting). True = handled, don't relay."""
+    return False
+
+def _relay_chat(cl, text, team_only, now=None):
+    """Retail chat relay: rate limit, then SMT_Chat to every player (same team only for team chat)."""
+    now = time.monotonic() if now is None else now
+    text = " ".join(text.split())[:CHAT_MAX_LEN]
+    if not text:
+        return 0
+    if now - cl.chat_t < CHAT_RATE_SECS:
+        log(f"  [chat] {cl.name} rate-limited")
+        return 0
+    cl.chat_t = now
+    if text.startswith("!") and _chat_command(cl, text):
+        return 0
+    line = f"{cl.name}: {text}" if CHAT_NAME_PREFIX else text
+    if team_only:
+        line = f"[team] {line}"
+    with _clients_lock:
+        recipients = [c for c in _clients if c.alive and c.synced
+                      and (not team_only or c.carrier_idx == cl.carrier_idx)]
+    for c in recipients:
+        try:
+            send_msg(c.conn, repl_player_chat(c.player_nid, line))
+        except Exception as e:
+            log(f"  [chat] -> {c.name} failed: {e}")
+    log(f"  [chat] {'team ' if team_only else ''}from {cl.name}: {text!r} -> {len(recipients)}")
+    return len(recipients)
+
+# ── s64: MATCH RESTART — rematch without restarting the stubs ─────────────────────────────
+# Retail (RoidsWorld_Update 0x493a10, server-gated; SetPhase FUN_00494630): Post-match(4) 8 s ->
+# Match over(5) 1 s -> Results submit(6) -> UberNet new match -> Lobby(2) 120 s (FUN_00494710;
+# world torn down + rebuilt by FUN_004950c0) -> Match(3) (FUN_00494790). The client UI only reacts
+# to phase edges (HumanUI FUN_004516a0): entering 4 shows the results screen, leaving 5 hides it,
+# entering 2 builds the lobby, leaving 2/3 tears down. gs_stub drives 4 -> 5 -> [world reset in
+# place] -> 2 -> 3, then reopens every player's ship select (op0 team-assign + op1 select-ship,
+# the same pair the death respawn replays). Carriers are NOT re-created (players' team refs point
+# at them) — a destroyed carrier just gets its health back.
+REMATCH                = os.environ.get("MB_REMATCH", "1") != "0"
+REMATCH_POSTMATCH_SECS = float(os.environ.get("MB_POSTMATCH_SECS", "8"))       # retail 8
+REMATCH_MATCHOVER_SECS = float(os.environ.get("MB_MATCHOVER_SECS", "1"))       # retail 1
+REMATCH_LOBBY_SECS     = float(os.environ.get("MB_REMATCH_LOBBY_SECS", "5"))   # retail lobby 120
+_rematch_lock = threading.Lock()
+_rematch_running = False
+
+def _mco_state(state, winner=-1, timer=300.0):
+    return repl_mco_state(NID_MCO, state=state, game_mode=GAME_MODE, winner=winner,
+                          team1=TEAM1_FACTION, team2=TEAM2_FACTION, timer=timer)
+
+def _start_rematch(winner):
+    global _rematch_running
+    if not REMATCH:
+        return
+    with _rematch_lock:
+        if _rematch_running:
+            return
+        _rematch_running = True
+    threading.Thread(target=_rematch_sequence, args=(winner,), daemon=True).start()
+
+def _rematch_sequence(winner):
+    """Post-match results -> Match over -> world reset -> Lobby -> Match + ship select."""
+    global _rematch_running
+    try:
+        time.sleep(REMATCH_POSTMATCH_SECS)
+        log("  [rematch] post-match over -> MCO Match over(5)")
+        _broadcast_all(_mco_state(5, winner, REMATCH_MATCHOVER_SECS))
+        time.sleep(REMATCH_MATCHOVER_SECS)
+        _reset_world_for_rematch()
+        log(f"  [rematch] -> MCO Lobby(2) for {REMATCH_LOBBY_SECS:g}s")
+        _broadcast_all(_mco_state(2, -1, REMATCH_LOBBY_SECS))
+        time.sleep(REMATCH_LOBBY_SECS)
+        log("  [rematch] -> MCO Match(3) + ship select for every player")
+        _broadcast_all(_mco_state(3, -1, 300.0))
+        time.sleep(0.5)
+        with _clients_lock:
+            players = [c for c in _clients if c.alive and c.synced]
+        for c in players:
+            try:
+                send_msg(c.conn, repl_submsg(c.player_nid, bytes([0x00])))    # team-assign
+            except Exception as e:
+                log(f"  [rematch] op0 -> {c.name} failed: {e}")
+        time.sleep(0.3)
+        if OP1_SELECT_SHIP:
+            for c in players:
+                try:
+                    send_msg(c.conn, repl_submsg(c.player_nid, bytes([0x01])))  # ship select
+                except Exception as e:
+                    log(f"  [rematch] op1 -> {c.name} failed: {e}")
+        _broadcast_scoreboard()                  # everyone's Tab table back to zero
+    except Exception as e:
+        log(f"  [rematch] sequence failed: {e}")
+    finally:
+        with _rematch_lock:
+            _rematch_running = False
+
+def _reset_world_for_rematch():
+    """Put the shared world back to a fresh match without dropping anyone (see REMATCH)."""
+    with _clients_lock:
+        players = [c for c in _clients if c.alive]
+    # ships: anyone flying or docked in a tube loses the ship; HP and counters start over
+    for c in players:
+        c.life_gen += 1                          # cancels pending wave launches / respawns
+        if c.deployed:
+            c.deployed = False
+            try:
+                send_msg(c.conn, repl_destroy(c.ship_nid))
+            except Exception as e:
+                log(f"  [rematch] destroy own ship -> {c.name} failed: {e}")
+            _broadcast_others(c, repl_destroy(c.rship))
+        c.hp, c.hp_synced, c.last_damage_t = c.max_hp, None, 0.0
+        c.stats, c.captures = {}, 0
+        with c.samples_lock:
+            c.samples.clear()
+    # projectiles in flight
+    with _live_shots_lock:
+        shots = list(_live_shots)
+    for nid in shots:
+        _destroy_shot(nid)
+    with _sec_lock:
+        _sec_sim.shots.clear()
+        _sec_info.clear()
+    _pending_carrier.clear()
+    _turret_aim_dir.clear()
+    # turrets and carriers back to full (destroyed turrets re-created, damaged bars refilled)
+    with _turret_lock:
+        dead_turrets = sorted(t for t, hp in _turret_hp.items() if hp <= 0.0)
+        damaged_turrets = sorted(t for t, hp in _turret_hp.items() if 0.0 < hp < TURRET_HP)
+    _reset_carriers()                            # carrier + turret HP, CA win latch cleared
+    if SPAWN_TURRETS:
+        for tnid in dead_turrets:
+            t = TURRETS[tnid]
+            _broadcast_all(repl_create_turret(tnid, type_idx=t["type"], faction=t["faction"],
+                                              pos=t["pos"], orient=t["orient"]))
+        for tnid in damaged_turrets:
+            if not TURRETS[tnid]["indestructible"]:
+                _send_turret_health(tnid, TURRET_HP)
+    for nid in CARRIERS:
+        _send_carrier_health(nid, CARRIER_MAX_HP)
+    # flags home, score 0
     if SPAWN_FLAGS:
-        _broadcast_all(_ctf_scoreboard_msg())
+        _reset_flags()
+        for fr in _flags_rt.values():
+            _broadcast_all(fr.msg())
+            _broadcast_all(repl_flag_score(fr.nid, 0))
+    with _kill_log_lock:
+        _kill_log.hits.clear()
+    log(f"  [rematch] world reset: {len(players)} player(s), {len(shots)} shot(s) cleared, "
+        f"{len(dead_turrets)} turret(s) re-created, {len(damaged_turrets)} refilled")
 
 def _declare_winner(team):
     """Broadcast the match-over MCO world-state so every client shows the result.
@@ -2945,8 +3639,10 @@ def _declare_winner(team):
     _match_over = True
     log(f"  [ctf] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
     _broadcast_all(repl_mco_state(NID_MCO, state=4, game_mode=GAME_MODE, winner=team,
-                                  team1=TEAM1_FACTION, team2=TEAM2_FACTION))
+                                  team1=TEAM1_FACTION, team2=TEAM2_FACTION,
+                                  timer=REMATCH_POSTMATCH_SECS))
     _record_match(team)
+    _start_rematch(team)                         # s64: 4 -> 5 -> reset -> 2 -> 3
 
 def _load_scoring_spec():
     """Per-mode scoring table from media/roids/specs/scoring/<mode>.json (sibling of
@@ -2981,11 +3677,15 @@ def _record_match(winner_team):
         players, rewards = [], []
         for c in present:
             won = winner_team is not None and c.carrier_idx == winner_team
-            counters = {"flag_caps": c.captures} if GAME_MODE == MODE_CAPTURE_THE_FLAG else {}
+            counters = {k: v for k, v in c.stats.items() if k in mbdata.SCORING_EVENTS}
             score = mbdata.match_score(SCORING_SPEC, counters, won)
+            extra = {k: v for k, v in counters.items() if k not in ("kills", "assists")}
             players.append({"player_id": c.player_id, "team": c.carrier_idx,
                             "ship_id": c.spec, "score": score,
-                            "extra": counters or None})
+                            "kills": c.stats.get("kills", 0),
+                            "deaths": c.stats.get("deaths", 0),
+                            "assists": c.stats.get("assists", 0),
+                            "extra": extra or None})
             if score > 0:
                 rewards.append({"player_id": c.player_id, "currency": mbdata.CUR_CRED,
                                 "delta": score, "reason": "match_win" if won else "match_play"})
@@ -3005,7 +3705,7 @@ def _flag_tick(now):
         return
     with _clients_lock:
         ships = [c for c in _clients
-                 if c.alive and c.deployed and _ship_pos(c) is not None]
+                 if c.alive and c.deployed and _ship_pos(c) is not None and not c.is_dummy]
     for fr in _flags_rt.values():
         prev_state = fr.state
 
@@ -3026,6 +3726,7 @@ def _flag_tick(now):
                     # `own`'s HUD score IS this flag's +0xC8 count (see repl_flag_score).
                     fr.captures += 1
                     cr.captures += 1                     # personal tally (Tab scoreboard)
+                    _stat(cr, "flag_caps")               # s63
                     _ctf_score[own] = fr.captures        # keep the log mirror in sync
                     log(f"  [ctf] CAPTURE! team {own} ({cr.name}) -> score "
                         f"{_ctf_score[0]}-{_ctf_score[1]}")
@@ -3047,6 +3748,8 @@ def _flag_tick(now):
             for c in ships:
                 if c.carrier_idx != fr.team and _dist2(_ship_pos(c), fr.home) < FLAG_PICKUP_RADIUS**2:
                     fr.state, fr.carrier = "carried", c
+                    _stat(c, "flag_pickups")             # s63: stolen from its base
+                    _broadcast_scoreboard()
                     log(f"  [ctf] flag {fr.nid} (team {fr.team}) PICKED UP by {c.name} "
                         f"(team {c.carrier_idx})")
                     break
@@ -3059,14 +3762,19 @@ def _flag_tick(now):
                 for c in ships:
                     d2 = _dist2(_ship_pos(c), fr.pos)
                     if c.carrier_idx == fr.team and d2 < FLAG_RETURN_RADIUS**2:
-                        returned = True; break
+                        returned = c; break                  # s63: who returned it
                     if c.carrier_idx != fr.team and d2 < FLAG_PICKUP_RADIUS**2:
                         fr.state, fr.carrier, picked = "carried", c, True
+                        _stat(c, "flag_retrievals")      # s63: grabbed out of space
+                        _broadcast_scoreboard()
                         log(f"  [ctf] flag {fr.nid} re-grabbed by {c.name}")
                         break
                 if returned or (not picked and now - fr.drop_t > FLAG_RETURN_SECS):
                     fr.state, fr.carrier, fr.pos = "base", None, fr.home
                     log(f"  [ctf] flag {fr.nid} (team {fr.team}) RETURNED to base")
+                    if returned:
+                        _stat(returned, "flag_returns")  # s63 (not on the auto-return timer)
+                        _broadcast_scoreboard()
 
         # Stream the flag's position. While carried it must update every frame to
         # follow the ship; at base/dropped a single update on the transition suffices,
@@ -3477,8 +4185,7 @@ def handle(conn, addr):
             # CTF Tab/stat scoreboard: now that this client is in the Match phase its
             # scoreboard UI (W+0x104) exists — push the current standings (and refresh
             # everyone so the new player's row appears).
-            if SPAWN_FLAGS:
-                _broadcast_scoreboard()
+            _broadcast_scoreboard()
 
         # Step 8 (optional): force ship deploy via op2. Disabled — let the in-game
         # ship-select UI / user drive the launch now that the menu should appear.
@@ -3699,8 +4406,12 @@ def handle(conn, addr):
                         vel = tuple(c * speed for c in quat_forward(quat))
                 else:                           # "quat"
                     vel = tuple(c * speed for c in quat_forward(quat))
+                # s62: a lock-on weapon's target (the firer's own view: an enemy rship or a turret
+                # nid) rides the create so every client knows what the missile is chasing.
+                tkey = _secondary_target(cl, ev["target"]) if sec and sec.get("lock") else None
                 shot = repl_create_shot(shot_nid, pool, owner_nid=cl.player_nid,
-                                        shooter_nid=cl.ship_nid, target_nid=-1,
+                                        shooter_nid=cl.ship_nid,
+                                        target_nid=_target_nid_for(tkey, cl),
                                         pos=pos, quat=quat, vel=vel, scalar=1.0)
                 log(f"  [server][SEC] shot-event widx={ev['widx']} tgt={ev['target']} "
                     f"-> spawn nid={shot_nid} pool={pool} "
@@ -3714,11 +4425,16 @@ def handle(conn, addr):
                 # already globally unique (per-client 1000+slot*100 range), so reuse it as
                 # the shot's net_id everywhere. target=-1 (no lock translation; arena
                 # damage is server-authoritative and not simulated here anyway).
-                if MP_SHIPS and spawnable:
+                if MP_SHIPS and spawnable and tkey is None:
                     relay = repl_create_shot(shot_nid, pool, owner_nid=cl.rplayer,
                                              shooter_nid=cl.rship, target_nid=-1,
                                              pos=pos, quat=quat, vel=vel, scalar=1.0)
                     _broadcast_others(cl, relay)
+                elif MP_SHIPS and spawnable:            # s62: the victim knows itself as NID_SHIP
+                    _send_others_each(cl, lambda viewer: repl_create_shot(
+                        shot_nid, pool, owner_nid=cl.rplayer, shooter_nid=cl.rship,
+                        target_nid=_target_nid_for(tkey, viewer),
+                        pos=pos, quat=quat, vel=vel, scalar=1.0))
                     log(f"  [mp] relay shot nid={shot_nid} owner={cl.rplayer} "
                         f"shooter={cl.rship} to others")
 
@@ -3740,7 +4456,12 @@ def handle(conn, addr):
                 # a torpedo that reaches the target inside armingTime*speed hasn't armed -> it
                 # phases through, so no damage (matches the engine; s45b).
                 arm_range = (sec["arming"] * speed) if sec else 0.0
-                if COMBAT_ENABLED and spawnable:
+                if COMBAT_ENABLED and spawnable and SECONDARY_SIM and not COMBAT_SELF_TEST:
+                    # s62: fly it — impact, arming, splash and carrier damage are decided when the
+                    # simulated shot actually reaches something (_secondary_sim_loop).
+                    _secondary_launch(shot_nid, cl, sec, pos, vel, pool=pool, quat=quat,
+                                      target=tkey)
+                elif COMBAT_ENABLED and spawnable:
                     if COMBAT_SELF_TEST:
                         apply_damage(cl, COMBAT_TEST_DMG, pos, attacker=cl)
                     else:
@@ -3841,6 +4562,14 @@ def handle(conn, addr):
                         cl.last_diag_t = time.monotonic()
                         log(f"  [combat] {cl.name} primary hit {victim.name} "
                             f"(nid {data[1]}, hp {victim.hp:.0f}/{victim.max_hp:.0f})")
+                    continue
+
+            # s65: chat — Player message type 2/3 [2][player][2|3][len][text] -> relay SMT_Chat.
+            if CHAT_RELAY and len(data) >= 4 and data[0] == 0x02 and data[1] == cl.player_nid \
+                    and data[2] in (0x02, 0x03):
+                chat = parse_player_chat(data, cl.player_nid)
+                if chat is not None:
+                    _relay_chat(cl, chat[1], team_only=(chat[0] == CHAT_TEAM_TYPE))
                     continue
 
             # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
@@ -3946,8 +4675,10 @@ def handle(conn, addr):
                     send_msg(conn, repl_player_launch_time(cl.player_nid, secs))
                     log(f"  [server][WAVE] {cl.name!r} in tube ({picked!r}); launch in {secs:.1f}s "
                         f"(player+0x50 countdown sent)")
-                    def _wave_fire(c=cl, sp=picked):
+                    def _wave_fire(c=cl, sp=picked, gen=cl.life_gen):
                         try:
+                            if gen != c.life_gen or not c.deployed:
+                                return                   # s64: a rematch reset took the ship
                             fire_launch_tube(c.conn, c.ship_nid, sp, c.player_nid, c.spawn_pos)
                             log(f"  [server][WAVE] {c.name!r} TUBE FIRED (wave)")
                         except Exception as e:
@@ -3997,7 +4728,11 @@ def handle(conn, addr):
             if cl in _clients:
                 _clients.remove(cl)
             _used_slots.discard(cl.slot)   # free the slot for reuse
-            empty = not _clients
+            empty = not any(not c.is_dummy for c in _clients)   # s66: dummies don't count
+        with _kill_log_lock:
+            _kill_log.forget(cl)           # s63: no kill credit to / from a player who left
+        if not empty:
+            _broadcast_scoreboard()        # s63: drop the leaver's Tab row for everyone else
         # If this client was carrying a flag, hand it off: drop it where they were so
         # the state machine can return/re-grab it (else it'd stay "carried" by a ghost).
         for fr in _flags_rt.values():
@@ -4030,9 +4765,20 @@ def main():
                   MODE_CAPTURE_THE_FLAG: "Capture the Flag"}.get(GAME_MODE, f"mode {GAME_MODE}")
     log(f"[*] Game server stub listening on :{GAMESERVER_PORT}  [GAME_MODE={GAME_MODE} {_mode_name}]")
 
+    if TARGET_DUMMIES and MULTIPLAYER and MP_SHIPS and MP_INTERP_UPSAMPLE:
+        _spawn_target_dummies()
+        threading.Thread(target=_dummy_loop, daemon=True).start()
+
     if MP_INTERP_UPSAMPLE:
         threading.Thread(target=_interp_emitter, daemon=True).start()
         log(f"[*] interp upsampler @ {MP_UPSAMPLE_HZ}Hz, delay {int(INTERP_DELAY*1000)}ms")
+
+    if SECONDARY_SIM and COMBAT_ENABLED:
+        threading.Thread(target=_secondary_sim_loop, daemon=True).start()
+        log(f"[*] secondary sim: torpedoes/rockets/missiles flown @ {SECONDARY_SIM_HZ:g}Hz, "
+            f"ship hit pad +{SECONDARY_HIT_PAD:g}u, homing {MISSILE_TURN_HZ:g} ticks/s, "
+            f"course updates {MISSILE_UPDATE_HZ:g}Hz, direct cap "
+            f"{'none (retail)' if SECONDARY_DIRECT_CAP <= 0 else f'{SECONDARY_DIRECT_CAP:g}'}")
 
     if SPAWN_TURRETS and TURRET_OFFENSIVE:
         threading.Thread(target=_turret_ai_loop, daemon=True).start()
