@@ -173,17 +173,26 @@ Make a session survive normal play.
   HP/stats/flags/turrets/carrier health reset, destroyed turrets re-created) → shared Lobby(2)
   (s68: vetoes + Ready, `MB_REMATCH_LOBBY_SECS`, default 120) → Match(3) + op0/op1 ship select.
   NEEDS GUI TEST (esp. whether a destroyed carrier looks alive again — carriers are not re-created).
-- 🟡 **Map & mode voting (lobby veto).** s68: the retail lobby veto panels work — Veto = Player
+- ✅ **Map & mode voting (lobby veto).** s68: the retail lobby veto panels work — Veto = Player
   msg type 1, next mode/level + veto counts ride the MCO state, a choice rerolls at ⌈n/2⌉ vetoes,
   the shared lobby starts on >59% Ready or `MB_LOBBY_SECS` (120), the voted CA↔CTF + level is
   applied at match start, and each match end rolls a new mode + level like retail (`MB_ROTATE`,
-  `MB_VOTE_MODES`, `MB_LEVEL`). NEEDS GUI TEST (lobby image/name, veto counts, skybox/rock/flag swap).
+  `MB_VOTE_MODES`, `MB_LEVEL`). GUI-tested: veto system works (2026-09-12).
+- ⬜ **Skyboxes broken (s68 GUI test).** User report after the lobby-veto change: skyboxes are
+  broken. Symptom not yet detailed. Before s68 gs_stub always created `starcube3` once at join.
+  Now it creates the level's skybox at join (default level rock-field → `starcube4`) and a level
+  change does Skybox `[3][2]` destroy + create. Suspects:
+  - destroy/re-create of the Skybox object (never tested before; `MB_SKYBOX_SWAP=0` skips it);
+  - the non-starcube3 cubemaps / their scene lights.
+  Ruled out: spec ids — each skyboxes/*.json `id` equals its file name.
 - ⬜ **Retail level layouts.** Only the rock-field slab mirrors its retail recipe; broken-moon and
   broadsides rock fields are provisional (`LEVEL_ROCKS`). Decode `FUN_0045ce80` / `FUN_0045fb20`
   (rock batches `FUN_00460b10`: count, box half-extents, type filter, spin; carriers
   `FUN_00460290`). Carriers stay at gs_stub's positions (moving them needs a re-create).
-- ⬜ **Search and Destroy mode (1).** Client has it (LOC0396 "most kills wins"); gs_stub serves
-  CA + CTF only, so votes skip it.
+- ⬜ **Search and Destroy mode (1) — wanted, later.** Client has it (LOC0396 "Team with the most
+  kills wins", lobby image `ui_lobby_gametype_SaD.png`); gs_stub serves CA + CTF only, so votes
+  skip it (`MB_VOTE_MODES=0,2`). Needs: kill-count win condition, no flags, no carrier damage,
+  scoring spec for mode 1, then add 1 to `MB_VOTE_MODES`.
 - 🟡 **N-player (>2) support.** Stub mostly parameterized (slots, remote ids, teams);
   verify 3–4 players, tube assignment, team balance.
 - ⬜ **Reconnect handling** (client drops and rejoins mid-match).

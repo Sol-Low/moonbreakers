@@ -222,7 +222,8 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   level recipe + mode (`FUN_00495470`). Mode 1 = Search and Destroy (client-only). gs_stub:
   `lobby_vote.py` rules + a shared lobby (`_lobby_check`); the voted mode/level is applied at
   match start (CTF flags created/destroyed, Skybox destroy+create, rock field swap) and a
-  joiner mid-rebuild gets the diff (`_world_diff_msgs`).
+  joiner mid-rebuild gets the diff (`_world_diff_msgs`). **Known broken:** skyboxes since s68
+  (see ROADMAP Track C). Search and Destroy (mode 1) is not served yet.
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one
