@@ -1618,7 +1618,8 @@ FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long bef
 # centre sits right in the chase-cam's view; drop it below the ship so it stops blocking
 # the screen. Tune freely (refine to ship-local once a good magnitude is found).
 FLAG_CARRY_OFFSET   = (0.0, 0.0, -80.0)
-CTF_CAPTURE_LIMIT   = 3       # first team to this many captures wins. NOTE: the client's
+CTF_CAPTURE_LIMIT   = int(os.environ.get("MB_CTF_CAPTURE_LIMIT", "3"))   # dev knob: 1 = quick win
+                              # first team to this many captures wins. NOTE: the client's
                               # HUD team-progress meter is hard-calibrated to 10 (FUN_004959e0
                               # returns score/10.0), so at 3 the bar only fills ~30% on win —
                               # set to 10 to make the meter top out exactly at the win.
