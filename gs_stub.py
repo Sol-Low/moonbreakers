@@ -2243,6 +2243,7 @@ class ClientState:
         self.captures = 0          # CTF: flags this player personally carried home (Tab scoreboard)
         self.stats = {}            # s63: match counters (mbdata.SCORING_EVENTS names + "deaths")
         self.life_gen = 0          # s64: bumped by a rematch reset; stale launch/respawn timers bail
+        self.chat_t = 0.0          # s65: last relayed chat line (retail 0.5 s rate limit)
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
@@ -3335,6 +3336,73 @@ def _broadcast_scoreboard():
     if SCOREBOARD_TOAST:
         _broadcast_all(_scoreboard_msg())
 
+# ── s65: PLAYER CHAT ─────────────────────────────────────────────────────────────────────
+# Client -> server: Player message type 2 or 3 = [2][player][2|3][varint len][text]
+# (Player::serverProcessMessage 0x479e90 -> chat relay FUN_0047a3c0: 0.5 s per-player rate limit,
+# a team-only flag that differs between the two types, logs "chat from <name>").
+# Server -> every recipient: SMT_Chat = Player message type 4 carrying the text (FUN_00477fc0
+# asserts chatType == SMT_Chat). The client shows it in the lobby chat panel during Lobby(2),
+# otherwise as a HUD line (Player HandleMessage 0x47a760 case 4). The retail relay forwards the
+# raw text, so gs_stub prefixes the sender's name. Lines starting with "!" go to _chat_command.
+CHAT_RELAY       = os.environ.get("MB_CHAT", "1") != "0"
+CHAT_TEAM_TYPE   = int(os.environ.get("MB_CHAT_TEAM_TYPE", "2"))   # which of 2/3 is team-only —
+                                # ASSUMED 2 from the relay's argument layout; swap if team chat
+                                # reaches the enemy
+CHAT_RATE_SECS   = 0.5          # retail per-player minimum interval (0x8f4c90)
+CHAT_NAME_PREFIX = os.environ.get("MB_CHAT_NAME_PREFIX", "1") != "0"
+CHAT_MAX_LEN     = 200
+
+def parse_player_chat(data, player_nid):
+    """(chat_type, text) from a client Player chat message [2][player][2|3][varint len][text],
+    else None."""
+    try:
+        kind, off = _read_vle(data, 0)
+        nid, off = _read_vle(data, off)
+        if kind != 2 or nid != player_nid or off >= len(data) or data[off] not in (0x02, 0x03):
+            return None
+        chat_type = data[off]
+        n, off = _read_vle(data, off + 1)
+        if n > 4096 or off + n > len(data):
+            return None
+        return chat_type, data[off:off + n].decode("utf-8", "replace")
+    except Exception:
+        return None
+
+def repl_player_chat(player_nid, text):
+    """SMT_Chat (Player message type 4) to the client that owns `player_nid` locally."""
+    b = text.encode("utf-8", "replace")
+    return repl_submsg(player_nid, bytes([0x04]) + vle(len(b)) + b)
+
+def _chat_command(cl, text):
+    """Hook for "!" chat commands (map / mode voting). True = handled, don't relay."""
+    return False
+
+def _relay_chat(cl, text, team_only, now=None):
+    """Retail chat relay: rate limit, then SMT_Chat to every player (same team only for team chat)."""
+    now = time.monotonic() if now is None else now
+    text = " ".join(text.split())[:CHAT_MAX_LEN]
+    if not text:
+        return 0
+    if now - cl.chat_t < CHAT_RATE_SECS:
+        log(f"  [chat] {cl.name} rate-limited")
+        return 0
+    cl.chat_t = now
+    if text.startswith("!") and _chat_command(cl, text):
+        return 0
+    line = f"{cl.name}: {text}" if CHAT_NAME_PREFIX else text
+    if team_only:
+        line = f"[team] {line}"
+    with _clients_lock:
+        recipients = [c for c in _clients if c.alive and c.synced
+                      and (not team_only or c.carrier_idx == cl.carrier_idx)]
+    for c in recipients:
+        try:
+            send_msg(c.conn, repl_player_chat(c.player_nid, line))
+        except Exception as e:
+            log(f"  [chat] -> {c.name} failed: {e}")
+    log(f"  [chat] {'team ' if team_only else ''}from {cl.name}: {text!r} -> {len(recipients)}")
+    return len(recipients)
+
 # ── s64: MATCH RESTART — rematch without restarting the stubs ─────────────────────────────
 # Retail (RoidsWorld_Update 0x493a10, server-gated; SetPhase FUN_00494630): Post-match(4) 8 s ->
 # Match over(5) 1 s -> Results submit(6) -> UberNet new match -> Lobby(2) 120 s (FUN_00494710;
@@ -4390,6 +4458,14 @@ def handle(conn, addr):
                         cl.last_diag_t = time.monotonic()
                         log(f"  [combat] {cl.name} primary hit {victim.name} "
                             f"(nid {data[1]}, hp {victim.hp:.0f}/{victim.max_hp:.0f})")
+                    continue
+
+            # s65: chat — Player message type 2/3 [2][player][2|3][len][text] -> relay SMT_Chat.
+            if CHAT_RELAY and len(data) >= 4 and data[0] == 0x02 and data[1] == cl.player_nid \
+                    and data[2] in (0x02, 0x03):
+                chat = parse_player_chat(data, cl.player_nid)
+                if chat is not None:
+                    _relay_chat(cl, chat[1], team_only=(chat[0] == CHAT_TEAM_TYPE))
                     continue
 
             # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
