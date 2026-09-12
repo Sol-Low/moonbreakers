@@ -31,6 +31,7 @@ import secondary_sim
 import match_stats
 import target_dummies
 import engine_quat
+import lobby_vote
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -1025,7 +1026,7 @@ def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
     return p
 
 def repl_mco_state(net_id, state, map_idx=0, game_mode=0, winner=-1,
-                   team1=0, team2=0, timer=300.0):
+                   mode_vetoes=0, level_vetoes=0, timer=300.0):
     """Replicator type-2 sub-message → MasterControlObject::HandleSubMsgClient
     (MCO vtable[6] @0x46e4f0, vftable @0x902a94; the MCO is a thin replicated
     proxy whose this+0x14 → RoidsWorld 'W', where all match state actually lives).
@@ -1033,18 +1034,19 @@ def repl_mco_state(net_id, state, map_idx=0, game_mode=0, winner=-1,
     2026-06-17; supersedes the stale FUN_0042bfd0 offsets — wire is unchanged):
       [op=0]
       [state  byte → W+0x134]
-      [map    byte → W+0x120]   (map index into table (W+4)+0x138; 0 ok)
+      [map    byte → W+0x120]   s68: level list index + 1 (FUN_0046edf0(byte-1)); 0 = no level
+                                  (the lobby's "next level" panel shows a magenta box + no name)
       [GAME_MODE byte → W+0x12C] ★ gametype: 0=Carrier Assault, 2=Capture the Flag
                                   (drives scoring spec in FUN_0047c8f0 + CTF HUD)
       [winner zigzag-varint → W+0x148]   (object-nid lookup; -1 = none)
-      [team1  byte → W+0x13c]
-      [team2  byte → W+0x140]
+      [mode_vetoes  byte → W+0x13c]  s68: lobby "next match" veto count (NOT a faction byte —
+      [level_vetoes byte → W+0x140]  only the lobby panel/tally read these; lobby_vote.py)
       [float32 timer → W+0x138 (= W+0x130 base + this)]
     On state change (old!=new) fires (W+0x104)->vtable[0x2c](old,new) = client
     match/screen transition (may be skipped if W+0x104 null on client)."""
     payload = bytes([0x00, state & 0xFF, map_idx & 0xFF, game_mode & 0xFF])
     payload += zigzag(winner)
-    payload += bytes([team1 & 0xFF, team2 & 0xFF])
+    payload += bytes([mode_vetoes & 0xFF, level_vetoes & 0xFF])
     payload += struct.pack("<f", timer)
     return vle(2) + vle(net_id) + payload
 
@@ -1110,8 +1112,7 @@ NID_SHIP    = 5   # Ship (local player's flyable ship)
 NID_CARRIER2 = 4  # second (pirate) Carrier, team_idx 1
 
 # ★2026-06-03 s15: spawn the enemy PIRATE carrier (team 1). The carrier's faction
-# comes from world+0xf8[team_idx]; the MCO state's team2 byte (+0x128) sets team-2's
-# faction (government=0, pirates=1 per the adjacent faction strings @0x915810/1c).
+# comes from world+0xf8[team_idx] (government=0, pirates=1 per the faction strings @0x915810/1c).
 PIRATE_CARRIER     = True
 # Carriers face off on OPPOSITE horizontal sides at the SAME height. +Z is "up" in
 # this game (pirate carrier at (0,0,3000) rendered "way above"), so we separate the
@@ -1126,11 +1127,8 @@ CARRIER_SEPARATION = 5000.0   # s48: proper match spacing — far enough that en
                               # launch point. Was 1000 for close-range combat confirmation.
 GOV_CARRIER_POS    = (-CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 0, left
 PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
-# Faction-slot mapping is INVERTED vs the MCO byte order (observed 2026-06-04 s17):
-# the MCO team1 byte drives world+0xf8[1] and team2 drives world+0xf8[0]. The player's
-# carrier is team_idx 0 (= world+0xf8[0]), so slot 0 must be government. Hence team2=gov.
-TEAM1_FACTION      = 1   # MCO team1 byte -> world+0xf8[1] = enemy carrier (+X) = pirates
-TEAM2_FACTION      = 0   # MCO team2 byte -> world+0xf8[0] = player carrier (-X) = government
+# s68: the two MCO bytes once taken for team factions (s17 "TEAM1/TEAM2_FACTION") are the lobby
+# veto counts W+0x13c/W+0x140 — nothing but the lobby panel and the veto tally reads them.
 
 # ★2026-06-04 s16: replicate an asteroid field (obj_type=2 Rock). The real maps
 # place rocks via server-side "factory" routines (rock-field/broken-moon/broadsides,
@@ -1550,8 +1548,8 @@ TURRET_SPEC_HP = _load_turret_spec_hp()
 # secondaries (torpedoes/rockets) hurt carriers: primary hitscan does not (original design —
 # the scoring spec only knows "torpedo hits carrier").
 CARRIER_MAX_HP     = 30_000_000.0
-CARRIER_DAMAGE     = os.environ.get("MB_CARRIER_DAMAGE", "1") != "0" \
-                     and GAME_MODE == MODE_CARRIER_ASSAULT      # carriers only die in CA
+CARRIER_DAMAGE     = os.environ.get("MB_CARRIER_DAMAGE", "1") != "0"   # carriers only die in CA
+                                                                    # (mode checked at use — s68 votes)
 CARRIER_HEALTH_SYNC = os.environ.get("MB_CARRIER_HEALTH_SYNC", "1") != "0"
 CARRIER_HULL_HALF  = (453.0, 787.0, 192.0)   # hull half-extents (turret envelope), axis-aligned
 CARRIER_HULL_PAD   = 120.0                   # detection slop around the hull box (NOT fuse distance)
@@ -2244,6 +2242,8 @@ class ClientState:
         self.life_gen = 0          # s64: bumped by a rematch reset; stale launch/respawn timers bail
         self.chat_t = 0.0          # s65: last relayed chat line (retail 0.5 s rate limit)
         self.is_dummy = False      # s66: server-side target dummy (TARGET_DUMMIES)
+        self.ready = False         # s68: pressed Ready in the shared lobby
+        self.in_match = False      # s68: past the lobby (sent Match(3) + ship select)
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
@@ -2476,7 +2476,7 @@ def _combat_hit_carrier(shooter, origin, direction, dmg, arm_time, shot_nid=None
         unarmed at impact -> no damage, small poof + remove (it does NOT fly on).
     The client's [4][shotNid] is a lifetime-expiry signal only (re-verified s59c), so the
     ETA timer is the only server-side stand-in for the collision."""
-    if not (CARRIER_DAMAGE and COMBAT_ENABLED) or dmg <= 0.0:
+    if not (CARRIER_DAMAGE and GAME_MODE == MODE_CARRIER_ASSAULT and COMBAT_ENABLED) or dmg <= 0.0:
         return False
     for nid, c in CARRIERS.items():
         if c["team"] == shooter.carrier_idx:
@@ -2550,6 +2550,8 @@ def _carrier_torpedo_arrives(snid):
 def _hit_carrier(nid, attacker, dmg, impact):
     """Apply `dmg` to carrier `nid` (shared HP), broadcast FX + the health value, and on
     death: explosion (op1) + declare the attacker's team the winner (CA win condition)."""
+    if not (CARRIER_DAMAGE and GAME_MODE == MODE_CARRIER_ASSAULT):
+        return                                   # s68: carriers only take damage in Carrier Assault
     with _carrier_lock:
         hp = _carrier_hp.get(nid, 0.0)
         if hp <= 0.0:
@@ -3507,6 +3509,361 @@ def _relay_chat(cl, text, team_only, now=None):
     log(f"  [chat] {'team ' if team_only else ''}from {cl.name}: {text!r} -> {len(recipients)}")
     return len(recipients)
 
+# ── s68: LOBBY VETO — "next match / next level" voting in the lobby (lobby_vote.py) ──────────────
+# The retail lobby shows the next game mode and level with a Veto button each. gs_stub now runs a
+# shared, retail-shaped lobby: players veto (Player message type 1 [kind]); a veto count reaching
+# lobby_vote.needed() rerolls that choice; the match starts when MORE than 59% of the humans in the
+# lobby pressed Ready or the lobby timer runs out. Only then is the world switched to the voted
+# mode (CTF flags created/destroyed, scoring, carrier damage) and level (skybox + asteroid layout),
+# and everyone goes to ship select. A player joining a match already running still lands in the
+# lobby and joins on Ready (vetoes are ignored until the next lobby). After a rematch the next
+# lobby rolls a fresh mode + level like retail (MB_ROTATE=0 keeps them unless vetoed).
+LOBBY_VOTE   = os.environ.get("MB_LOBBY_VOTE", "1") != "0"
+LOBBY_SECS   = float(os.environ.get("MB_LOBBY_SECS", str(lobby_vote.LOBBY_SECS)))
+VOTE_MODES   = tuple(int(m) for m in os.environ.get("MB_VOTE_MODES", "0,2").split(",") if m.strip())
+                                # modes a veto can pick (Search and Destroy=1 exists in the client, not in gs_stub)
+ROTATE_ON_REMATCH = os.environ.get("MB_ROTATE", "1") != "0"
+LEVEL_SWAP   = os.environ.get("MB_LEVEL_SWAP", "1") != "0"   # rebuild skybox + rocks for the new level
+SKYBOX_SWAP  = os.environ.get("MB_SKYBOX_SWAP", "1") != "0"  # re-create the Skybox (destroy+create)
+PHASE_LOBBY, PHASE_MATCH, PHASE_POST = 2, 3, 4
+SPECS_ROOT = os.path.dirname(SPECS_DIR.rstrip("/"))
+_RETAIL_LEVELS = (             # levels.json order — used only if the specs can't be read
+    {"key": "broken-moon", "name": "Broken Moon", "skybox": "starcube3", "texture": ""},
+    {"key": "rock-field",  "name": "Rock Field",  "skybox": "starcube4", "texture": ""},
+    {"key": "broadsides",  "name": "Broadsides",  "skybox": "starcube2", "texture": ""},
+)
+
+def _load_levels():
+    try:
+        levels = lobby_vote.load_levels(SPECS_ROOT)
+        if levels:
+            return levels
+    except Exception as e:
+        log(f"  [lobby] level specs unavailable ({e}); using the retail list")
+    return [dict(lv) for lv in _RETAIL_LEVELS]
+
+LEVELS = _load_levels()
+INITIAL_LEVEL = lobby_vote.level_index(LEVELS, os.environ.get("MB_LEVEL", "rock-field"))
+# Per-level asteroid field for the generator below. rock-field = the pre-s68 layout (unchanged);
+# broken-moon / broadsides are PROVISIONAL shapes (a tighter, taller cluster with more moons / a
+# long flat lane) until their retail recipes (FUN_0045ce80 / FUN_0045fb20) are decoded.
+LEVEL_ROCKS = {
+    "rock-field":  {"seed": ASTEROID_SEED, "count": ASTEROID_COUNT, "extent": ASTEROID_EXTENT,
+                    "moons": MOON_COUNT, "moon_distance": MOON_DISTANCE},
+    "broken-moon": {"seed": 2201, "count": 140, "extent": (4500.0, 4500.0, 1800.0),
+                    "moons": 4, "moon_distance": 3800.0},
+    "broadsides":  {"seed": 3301, "count": 220, "extent": (7000.0, 2600.0, 450.0),
+                    "moons": 1, "moon_distance": 7500.0},
+}
+
+_lobby_lock = threading.RLock()      # phase, deadline, _vote (take before _clients_lock, never after)
+_world_lock = threading.Lock()       # _built + the broadcasts that change it
+_phase = PHASE_LOBBY
+_lobby_deadline = None               # monotonic; set when the first human reaches the lobby
+_lobby_sent = None                   # last (counts, mode, level) pushed to the lobby
+_vote = lobby_vote.LobbyVote(VOTE_MODES or (GAME_MODE,), len(LEVELS), GAME_MODE, INITIAL_LEVEL)
+_built = (GAME_MODE, INITIAL_LEVEL)  # the mode + level the clients' world objects are built for
+
+def _mode_name(mode):
+    return lobby_vote.MODE_NAMES.get(mode, f"mode {mode}")
+
+def _level_name(idx):
+    return LEVELS[idx]["name"] if 0 <= idx < len(LEVELS) else f"level {idx}"
+
+def _rock_layout(level_idx):
+    """[(nid, create msg)] for a level's asteroid field: a wide asteroid slab kept clear of both
+    carriers' launch zones plus a few large moons placed separately. Deterministic per level, so
+    every client and every reconnect agree (and a level swap can destroy exactly these nids)."""
+    if not ASTEROID_FIELD:
+        return []
+    key = LEVELS[level_idx]["key"] if 0 <= level_idx < len(LEVELS) else ""
+    p = LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"])
+    rng = random.Random(p["seed"])
+    ex, ey, ez = p["extent"]
+    bubble2 = ASTEROID_CLEAR_BUBBLE * ASTEROID_CLEAR_BUBBLE
+
+    def _clear(px, py, pz):
+        for cx, cy, cz in (GOV_CARRIER_POS, PIRATE_CARRIER_POS):
+            dx, dy, dz = px - cx, py - cy, pz - cz
+            if dx*dx + dy*dy + dz*dz < bubble2:
+                return False
+        return True
+
+    def _rand_quat():
+        q = [rng.gauss(0, 1) for _ in range(4)]
+        qn = math.sqrt(sum(c*c for c in q)) or 1.0
+        return tuple(c/qn for c in q)
+
+    def _spin(mx):
+        return tuple(rng.uniform(-mx, mx) for _ in range(3))
+
+    out, nid = [], NID_ROCK_BASE
+    for _ in range(p["count"]):          # asteroid slab (specSel 1..6)
+        rx, ry, rz = rng.uniform(-ex, ex), rng.uniform(-ey, ey), rng.uniform(-ez, ez)
+        if not _clear(rx, ry, rz):
+            continue
+        out.append((nid, repl_create_rock(nid, spec_sel=rng.randint(1, 6), pos=(rx, ry, rz),
+                                          quat=_rand_quat(), scale=_spin(ASTEROID_SPIN_MAX))))
+        nid += 1
+    for _ in range(p["moons"]):          # large moons (specSel 0), far out
+        for _try in range(20):
+            ang = rng.uniform(0, 2 * math.pi)
+            dist = p["moon_distance"] * rng.uniform(0.8, 1.2)
+            mx, my, mz = math.cos(ang) * dist, math.sin(ang) * dist, rng.uniform(-ez, ez)
+            if _clear(mx, my, mz):
+                break
+        out.append((nid, repl_create_rock(nid, spec_sel=0, pos=(mx, my, mz), quat=_rand_quat(),
+                                          scale=_spin(MOON_SPIN_MAX))))
+        nid += 1
+    return out
+
+def _world_diff_msgs(old, new):
+    """Messages that turn a world built for (mode, level) `old` into `new`."""
+    (old_mode, old_level), (new_mode, new_level) = old, new
+    old_flags = old_mode == MODE_CAPTURE_THE_FLAG
+    new_flags = new_mode == MODE_CAPTURE_THE_FLAG
+    msgs = []
+    if old_flags and not new_flags:
+        msgs += [repl_destroy(fnid) for fnid in sorted(FLAGS)]
+    if new_level != old_level:
+        if SKYBOX_SWAP:
+            msgs += [repl_destroy(NID_SKYBOX),
+                     repl_create_skybox(NID_SKYBOX, LEVELS[new_level]["skybox"] or "starcube3")]
+        msgs += [repl_destroy(nid) for nid, _ in _rock_layout(old_level)]
+        msgs += [m for _, m in _rock_layout(new_level)]
+    if new_flags and not old_flags:
+        msgs += [repl_create_flag(fnid, team=FLAGS[fnid]["team"], pos=FLAGS[fnid]["pos"])
+                 for fnid in sorted(FLAGS)]
+    return msgs
+
+def _apply_vote_to_world(mode, level):
+    """Match start: switch the shared world to the voted mode + level on every client."""
+    global _built, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
+    with _world_lock:
+        old = _built
+        new = (mode, level if LEVEL_SWAP else old[1])
+        if new == old:
+            return
+        if mode != GAME_MODE:
+            GAME_MODE = mode
+            SPAWN_FLAGS = mode == MODE_CAPTURE_THE_FLAG
+            SCORING_SPEC = _load_scoring_spec()
+            _reset_flags()
+        msgs = _world_diff_msgs(old, new)
+        _built = new
+        for m in msgs:
+            _broadcast_all(m)
+    log(f"  [lobby] world: {_mode_name(old[0])} on {_level_name(old[1])} -> "
+        f"{_mode_name(new[0])} on {_level_name(new[1])} ({len(msgs)} msgs)")
+
+def _mco_state(state, winner=-1, timer=300.0):
+    """MCO world-state carrying the lobby's next mode + level and their veto counts."""
+    with _lobby_lock:
+        mode, level = _vote.mode, _vote.wire_level()
+        mode_vetoes, level_vetoes = _vote.counts()
+    return repl_mco_state(NID_MCO, state=state, map_idx=level, game_mode=mode, winner=winner,
+                          mode_vetoes=mode_vetoes, level_vetoes=level_vetoes, timer=timer)
+
+def _lobby_humans():
+    """Real players currently in the lobby screen (call without _clients_lock held)."""
+    with _clients_lock:
+        return [c for c in _clients
+                if c.alive and c.synced and not c.is_dummy and not c.in_match]
+
+def _send_safe(c, msg, what):
+    try:
+        send_msg(c.conn, msg)
+    except Exception as e:
+        log(f"  [lobby] {what} -> {c.name} failed: {e}")
+
+def _chat_notice(players, text):
+    for c in players:
+        _send_safe(c, repl_player_chat(c.player_nid, text), "notice")
+
+def _lobby_timer():
+    with _lobby_lock:
+        if _phase != PHASE_LOBBY or _lobby_deadline is None:
+            return LOBBY_SECS
+        return max(0.0, _lobby_deadline - time.monotonic())
+
+def _lobby_join_timer():
+    """Countdown for a joiner's Lobby(2) state; the first human to arrive starts the lobby timer."""
+    global _lobby_deadline
+    with _lobby_lock:
+        if _phase != PHASE_LOBBY:
+            return 300.0                          # a match is running: Ready joins it
+        now = time.monotonic()
+        if _lobby_deadline is None:
+            _lobby_deadline = now + LOBBY_SECS
+        return max(0.0, _lobby_deadline - now)
+
+def _broadcast_lobby_state():
+    msg = _mco_state(2, -1, _lobby_timer())
+    for c in _lobby_humans():
+        _send_safe(c, msg, "Lobby(2)")
+
+def _announce_vote_changes(changes):
+    if not changes:
+        return
+    lines = []
+    for kind, old, new in changes:
+        if kind == lobby_vote.VETO_MODE:
+            lines.append(f"Veto passed: the next match is now {_mode_name(new)}"
+                         if new != old else f"Veto passed, but {_mode_name(new)} is the only mode here")
+        else:
+            lines.append(f"Veto passed: the next level is now {_level_name(new)}"
+                         if new != old else f"Veto passed, but {_level_name(new)} is the only level")
+    players = _lobby_humans()
+    for line in lines:
+        log(f"  [vote] {line}")
+        _chat_notice(players, line)
+
+def _enter_match(players):
+    """Lobby -> ship select for `players`: Match(3), op0 team-assign, op1 select-ship (the pair that
+    brings up the hangar — the pre-s68 READY path and the rematch used the same sequence)."""
+    players = [c for c in players if c.alive]
+    if not players:
+        return
+    time.sleep(0.2)
+    state = _mco_state(3, -1, 300.0)
+    for c in players:
+        _send_safe(c, state, "Match(3)")
+    # Re-fire op0 AFTER entering Match so localPlayerTeamAssigned runs in the hangar context, then op1
+    # = HumanUI::localPlayerSelectShip -> createHangar (the ship-select UI). The player's pick sends
+    # [2][1][0] -> the spawn handler in handle().
+    time.sleep(0.5)
+    for c in players:
+        _send_safe(c, repl_submsg(c.player_nid, bytes([0x00])), "op0 team-assign")
+    if OP1_SELECT_SHIP:
+        time.sleep(0.3)
+        for c in players:
+            _send_safe(c, repl_submsg(c.player_nid, bytes([0x01])), "op1 select-ship")
+    if OP2_AFTER_MATCH:
+        time.sleep(0.8)
+        for c in players:
+            _send_safe(c, repl_submsg(c.player_nid, player_deploy_ship(
+                spec_idx=0, owner_nid=c.player_nid, carrier_idx=c.carrier_idx)), "op2 deploy")
+    if SHIP_SPAWN:
+        time.sleep(0.8)
+        for c in players:
+            _send_safe(c, repl_create_ship(c.ship_nid, spec_name=c.spec, owner_nid=c.player_nid,
+                                           ship_state=SHIP_STATE), "ship spawn")
+    log(f"  [lobby] -> Match(3) + ship select for {', '.join(c.name for c in players)}")
+    _broadcast_scoreboard()
+
+def _lobby_check(now=None):
+    """One lobby tick (FUN_004939b0/FUN_00493760): drop leavers' vetoes, push changed counts,
+    start the match on the ready share or the timer."""
+    global _phase, _lobby_deadline, _lobby_sent
+    now = time.monotonic() if now is None else now
+    start, push, changes = None, False, []
+    with _lobby_lock:
+        if _phase != PHASE_LOBBY:
+            return
+        humans = _lobby_humans()
+        if not humans:
+            _lobby_deadline = None
+            return
+        if _lobby_deadline is None:
+            _lobby_deadline = now + LOBBY_SECS
+        changes = _vote.tally(set(humans)) if LOBBY_VOTE else []
+        ready = sum(1 for c in humans if c.ready)
+        if lobby_vote.should_start(ready, len(humans), now, _lobby_deadline):
+            _phase, _lobby_deadline = PHASE_MATCH, None
+            for c in humans:
+                c.in_match, c.ready = True, False
+            start = (humans, _vote.mode, _vote.level, ready)
+        else:
+            view = (_vote.counts(), _vote.mode, _vote.level)
+            push = view != _lobby_sent
+            _lobby_sent = view
+    _announce_vote_changes(changes)
+    if push:
+        _broadcast_lobby_state()
+    if start:
+        humans, mode, level, ready = start
+        log(f"  [lobby] starting {_mode_name(mode)} on {_level_name(level)} "
+            f"({ready}/{len(humans)} ready)")
+        _apply_vote_to_world(mode, level)
+        _enter_match(humans)
+
+def _lobby_loop():
+    while True:
+        time.sleep(0.25)
+        try:
+            _lobby_check()
+        except Exception as e:
+            log(f"  [lobby] tick failed: {e}")
+
+def _lobby_veto(cl, kind):
+    """Player message type 1: cl vetoes the next match (kind 0) or level (kind 1)."""
+    if cl.is_dummy:
+        return
+    what = "match" if kind == lobby_vote.VETO_MODE else "level"
+    if not LOBBY_VOTE:
+        log(f"  [vote] {cl.name} vetoed the next {what} (voting disabled, MB_LOBBY_VOTE=0)")
+        return
+    with _lobby_lock:
+        ok = _phase == PHASE_LOBBY and not cl.in_match
+        changes = _vote.veto(cl, kind, set(_lobby_humans())) if ok else []
+        counts = _vote.counts()
+    if not ok:
+        log(f"  [vote] {cl.name} vetoed the next {what} — ignored, a match is running")
+        _chat_notice([cl], "Vetoes count in the lobby before a match starts.")
+        return
+    log(f"  [vote] {cl.name} vetoed the next {what} -> vetoes match {counts[0]} / level {counts[1]}")
+    _announce_vote_changes(changes)
+    _lobby_check()
+
+def _player_ready(cl, on):
+    """Player message type 4 [on]: Ready in the lobby, or join a match already running."""
+    if cl.is_dummy:
+        return
+    join = False
+    with _lobby_lock:
+        if cl.in_match:
+            return
+        phase = _phase
+        if phase == PHASE_LOBBY:
+            cl.ready = bool(on)
+        elif phase == PHASE_MATCH and on:
+            cl.in_match = join = True
+    if phase == PHASE_LOBBY:
+        log(f"  [lobby] {cl.name} {'READY' if on else 'not ready'}")
+        _lobby_check()
+    elif join:
+        log(f"  [lobby] {cl.name} READY -> joining the running match")
+        _enter_match([cl])
+    else:
+        log(f"  [lobby] {cl.name} READY ignored (post-match)")
+
+def _begin_lobby(secs, rotate):
+    """Lobby start (FUN_00494710): everyone back to the lobby screen with a fresh vote."""
+    global _phase, _lobby_deadline, _lobby_sent
+    with _lobby_lock:
+        _phase = PHASE_LOBBY
+        _lobby_deadline = time.monotonic() + secs
+        if rotate and LOBBY_VOTE:
+            _vote.rotate()
+        else:
+            _vote.clear()
+        with _clients_lock:
+            for c in _clients:
+                c.in_match, c.ready = False, False
+        _lobby_sent = (_vote.counts(), _vote.mode, _vote.level)
+        mode, level = _vote.mode, _vote.level
+    log(f"  [lobby] -> Lobby(2) for {secs:g}s: next {_mode_name(mode)} on {_level_name(level)}")
+    _broadcast_all(_mco_state(2, -1, secs))
+
+def _lobby_reset_empty():
+    """The last real player left: an empty server waits in the lobby with no vetoes."""
+    global _phase, _lobby_deadline
+    with _lobby_lock:
+        if _phase == PHASE_MATCH:
+            _phase = PHASE_LOBBY
+        _lobby_deadline = None
+        _vote.clear()
+
 # ── s64: MATCH RESTART — rematch without restarting the stubs ─────────────────────────────
 # Retail (RoidsWorld_Update 0x493a10, server-gated; SetPhase FUN_00494630): Post-match(4) 8 s ->
 # Match over(5) 1 s -> Results submit(6) -> UberNet new match -> Lobby(2) 120 s (FUN_00494710;
@@ -3519,13 +3876,10 @@ def _relay_chat(cl, text, team_only, now=None):
 REMATCH                = os.environ.get("MB_REMATCH", "1") != "0"
 REMATCH_POSTMATCH_SECS = float(os.environ.get("MB_POSTMATCH_SECS", "8"))       # retail 8
 REMATCH_MATCHOVER_SECS = float(os.environ.get("MB_MATCHOVER_SECS", "1"))       # retail 1
-REMATCH_LOBBY_SECS     = float(os.environ.get("MB_REMATCH_LOBBY_SECS", "5"))   # retail lobby 120
+REMATCH_LOBBY_SECS     = float(os.environ.get("MB_REMATCH_LOBBY_SECS", str(LOBBY_SECS)))
+                                # s68: a real lobby (vetoes + Ready); was a 5 s hop
 _rematch_lock = threading.Lock()
 _rematch_running = False
-
-def _mco_state(state, winner=-1, timer=300.0):
-    return repl_mco_state(NID_MCO, state=state, game_mode=GAME_MODE, winner=winner,
-                          team1=TEAM1_FACTION, team2=TEAM2_FACTION, timer=timer)
 
 def _start_rematch(winner):
     global _rematch_running
@@ -3546,27 +3900,9 @@ def _rematch_sequence(winner):
         _broadcast_all(_mco_state(5, winner, REMATCH_MATCHOVER_SECS))
         time.sleep(REMATCH_MATCHOVER_SECS)
         _reset_world_for_rematch()
-        log(f"  [rematch] -> MCO Lobby(2) for {REMATCH_LOBBY_SECS:g}s")
-        _broadcast_all(_mco_state(2, -1, REMATCH_LOBBY_SECS))
-        time.sleep(REMATCH_LOBBY_SECS)
-        log("  [rematch] -> MCO Match(3) + ship select for every player")
-        _broadcast_all(_mco_state(3, -1, 300.0))
-        time.sleep(0.5)
-        with _clients_lock:
-            players = [c for c in _clients if c.alive and c.synced]
-        for c in players:
-            try:
-                send_msg(c.conn, repl_submsg(c.player_nid, bytes([0x00])))    # team-assign
-            except Exception as e:
-                log(f"  [rematch] op0 -> {c.name} failed: {e}")
-        time.sleep(0.3)
-        if OP1_SELECT_SHIP:
-            for c in players:
-                try:
-                    send_msg(c.conn, repl_submsg(c.player_nid, bytes([0x01])))  # ship select
-                except Exception as e:
-                    log(f"  [rematch] op1 -> {c.name} failed: {e}")
-        _broadcast_scoreboard()                  # everyone's Tab table back to zero
+        # s68: the shared lobby takes it from here — vetoes, Ready, the lobby timer — then applies
+        # the voted mode/level and sends every player to ship select (_lobby_check).
+        _begin_lobby(REMATCH_LOBBY_SECS, rotate=ROTATE_ON_REMATCH)
     except Exception as e:
         log(f"  [rematch] sequence failed: {e}")
     finally:
@@ -3635,12 +3971,13 @@ def _declare_winner(team):
     'Post-match wrapup' with the winner already in W+0x148; we mirror that: state=4 +
     winner=team (svarint -> world+0x10c[team]). The MCO state-change fires the client's
     match-end UI transition (W+0x104 vtable[0x2c])."""
-    global _match_over
+    global _match_over, _phase
     _match_over = True
+    if REMATCH:
+        with _lobby_lock:
+            _phase = PHASE_POST                  # s68: no Ready/veto until the next lobby
     log(f"  [ctf] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
-    _broadcast_all(repl_mco_state(NID_MCO, state=4, game_mode=GAME_MODE, winner=team,
-                                  team1=TEAM1_FACTION, team2=TEAM2_FACTION,
-                                  timer=REMATCH_POSTMATCH_SECS))
+    _broadcast_all(_mco_state(4, team, REMATCH_POSTMATCH_SECS))
     _record_match(team)
     _start_rematch(team)                         # s64: 4 -> 5 -> reset -> 2 -> 3
 
@@ -3958,7 +4295,9 @@ def handle(conn, addr):
         # Skybox lookup key = the json "id" ("starcube3"), NOT the path — the spec
         # registry (FUN_004eef80) is keyed by id; sending the path silently fails the
         # resolve -> no cubemap + no scene lights (black + very dark). 2026-06-04.
-        sky_msg = repl_create_skybox(NID_SKYBOX, "starcube3")
+        with _world_lock:
+            built_at_join = _built               # s68: the voted mode + level this world is built for
+        sky_msg = repl_create_skybox(NID_SKYBOX, LEVELS[built_at_join[1]]["skybox"] or "starcube3")
         log(f"  [repl] creating Skybox net_id={NID_SKYBOX}: {sky_msg.hex()}")
         send_msg(conn, sky_msg)
 
@@ -3979,7 +4318,7 @@ def handle(conn, addr):
             time.sleep(0.3)
 
         # Step 4b: enemy PIRATE carrier (team 1) at an offset position. team_idx=1
-        # indexes world+0xf8[1]; faction comes from the MCO team2 byte set below.
+        # indexes world+0xf8[1] (the pirate faction).
         if PIRATE_CARRIER:
             pcar = repl_create_carrier(NID_CARRIER2, team_idx=1, pos=PIRATE_CARRIER_POS)
             log(f"  [repl] creating PIRATE Carrier net_id={NID_CARRIER2} "
@@ -4016,7 +4355,7 @@ def handle(conn, addr):
         # Step 4b3: CTF flags (obj_type=7) — one He3 payload per carrier, team byte
         # picks the gov/pir model. Only in Capture-the-Flag mode (SPAWN_FLAGS gates on
         # GAME_MODE). Spawned AFTER the carriers so world+0x10c[team] is populated.
-        if SPAWN_FLAGS:
+        if built_at_join[0] == MODE_CAPTURE_THE_FLAG:
             for fnid in sorted(FLAGS):
                 f = FLAGS[fnid]
                 fmsg = repl_create_flag(fnid, team=f["team"], pos=f["pos"])
@@ -4039,62 +4378,11 @@ def handle(conn, addr):
         # Deterministic RNG so the layout is stable across reconnects; rocks are kept
         # clear of both carriers' launch zones.
         if ASTEROID_FIELD:
-            rng = random.Random(ASTEROID_SEED)
-            ex, ey, ez = ASTEROID_EXTENT
-            bubble2 = ASTEROID_CLEAR_BUBBLE * ASTEROID_CLEAR_BUBBLE
-            nid = NID_ROCK_BASE
-
-            def _clear(px, py, pz):
-                # outside the clear bubble of BOTH carriers?
-                for cx, cy, cz in (GOV_CARRIER_POS, PIRATE_CARRIER_POS):
-                    dx, dy, dz = px - cx, py - cy, pz - cz
-                    if dx*dx + dy*dy + dz*dz < bubble2:
-                        return False
-                return True
-
-            def _rand_quat():
-                q = [rng.gauss(0, 1) for _ in range(4)]
-                qn = math.sqrt(sum(c*c for c in q)) or 1.0
-                return tuple(c/qn for c in q)
-
-            def _spin(mx):
-                return tuple(rng.uniform(-mx, mx) for _ in range(3))
-
-            # --- asteroid slab (specSel 1..6, type-mixed like FUN_00460d30) ---
-            ast = 0
-            for _ in range(ASTEROID_COUNT):
-                rx = rng.uniform(-ex, ex)
-                ry = rng.uniform(-ey, ey)
-                rz = rng.uniform(-ez, ez)
-                if not _clear(rx, ry, rz):
-                    continue
-                rock = repl_create_rock(nid, spec_sel=rng.randint(1, 6),
-                                        pos=(rx, ry, rz), quat=_rand_quat(),
-                                        scale=_spin(ASTEROID_SPIN_MAX))
+            rocks = _rock_layout(built_at_join[1])
+            for _rnid, rock in rocks:
                 send_msg(conn, rock)
-                nid += 1
-                ast += 1
-
-            # --- a few large moons, placed separately and far (the map "features") ---
-            moons = 0
-            for _ in range(MOON_COUNT):
-                for _try in range(20):
-                    ang = rng.uniform(0, 2 * math.pi)
-                    dist = MOON_DISTANCE * rng.uniform(0.8, 1.2)
-                    mx = math.cos(ang) * dist          # horizontal plane = X/Y (Z up)
-                    my = math.sin(ang) * dist
-                    mz = rng.uniform(-ez, ez)          # modest vertical spread
-                    if _clear(mx, my, mz):
-                        break
-                rock = repl_create_rock(nid, spec_sel=0,  # moon (LARGE default spec)
-                                        pos=(mx, my, mz), quat=_rand_quat(),
-                                        scale=_spin(MOON_SPIN_MAX))
-                send_msg(conn, rock)
-                nid += 1
-                moons += 1
-
-            log(f"  [repl] rock-field: {ast} asteroids + {moons} moons "
-                f"(nid {NID_ROCK_BASE}..{nid-1}) slab={ASTEROID_EXTENT}")
+            log(f"  [repl] {_level_name(built_at_join[1])} rocks: {len(rocks)} "
+                f"(nid {NID_ROCK_BASE}..{NID_ROCK_BASE + len(rocks) - 1})")
             time.sleep(0.3)
 
         # Step 4d: target dummies — enemy-visual Ships parked in the arena so we can
@@ -4157,8 +4445,12 @@ def handle(conn, addr):
         # s51: this client now knows every existing remote ship/player -> it is safe to
         # receive relayed updates. Set AFTER the introduction (and unconditionally, so a
         # single-client / MULTIPLAYER-off run still gets shared-world _broadcast_all FX).
-        with _clients_lock:
-            cl.synced = True
+        with _world_lock:
+            with _clients_lock:
+                cl.synced = True
+            if _built != built_at_join:          # s68: a vote rebuilt the world while this client joined
+                for m in _world_diff_msgs(built_at_join, _built):
+                    send_msg(conn, m)
 
         # Step 7: MCO world-state. The HumanUI screen state machine expects the
         # phase progression Idle->Lobby->Match (each transition fires
@@ -4166,20 +4458,17 @@ def handle(conn, addr):
         # to Match skips the lobby/ship-select UI creation, so step through Lobby(2)
         # first, then Match(3). Watch logs for "Creating lobby"/"Creating hangar".
         if LOBBY_FIRST:
-            lobby_msg = repl_mco_state(NID_MCO, state=2, game_mode=GAME_MODE,
-                                       team1=TEAM1_FACTION, team2=TEAM2_FACTION,
-                                       timer=300.0)
-            log(f"  [repl] MCO state=Lobby(2) teams={TEAM1_FACTION}/{TEAM2_FACTION}: {lobby_msg.hex()}")
+            lobby_msg = _mco_state(2, -1, _lobby_join_timer())
+            log(f"  [repl] MCO state=Lobby(2) next {_mode_name(_vote.mode)} on "
+                f"{_level_name(_vote.level)}: {lobby_msg.hex()}")
             send_msg(conn, lobby_msg)
             time.sleep(0.6)
         # The lobby UI (with ship-select) lives in the LOBBY phase. Sending Match(3)
         # tears it down and snaps to the spectator view. STAY in Lobby so the menu
         # stays up and the user can pick a ship. Re-enable SEND_MATCH once deploy works.
         if SEND_MATCH:
-            state_msg = repl_mco_state(NID_MCO, state=3, game_mode=GAME_MODE,
-                                       team1=TEAM1_FACTION, team2=TEAM2_FACTION,
-                                       timer=300.0)
-            log(f"  [repl] MCO state=Match(3) teams={TEAM1_FACTION}/{TEAM2_FACTION}: {state_msg.hex()}")
+            state_msg = _mco_state(3, -1, 300.0)
+            log(f"  [repl] MCO state=Match(3): {state_msg.hex()}")
             send_msg(conn, state_msg)
             time.sleep(0.3)
             # CTF Tab/stat scoreboard: now that this client is in the Match phase its
@@ -4564,6 +4853,11 @@ def handle(conn, addr):
                             f"(nid {data[1]}, hp {victim.hp:.0f}/{victim.max_hp:.0f})")
                     continue
 
+            # s68: lobby veto — Player message type 1 [2][player][1][kind] (Player::sendVeto 0x477b90)
+            if len(data) >= 4 and data[0] == 0x02 and data[1] == cl.player_nid and data[2] == 0x01:
+                _lobby_veto(cl, data[3])
+                continue
+
             # s65: chat — Player message type 2/3 [2][player][2|3][len][text] -> relay SMT_Chat.
             if CHAT_RELAY and len(data) >= 4 and data[0] == 0x02 and data[1] == cl.player_nid \
                     and data[2] in (0x02, 0x03):
@@ -4572,49 +4866,10 @@ def handle(conn, addr):
                     _relay_chat(cl, chat[1], team_only=(chat[0] == CHAT_TEAM_TYPE))
                     continue
 
-            # READY pressed: [2][1][4][1]. 1/1 ready = majority -> start the match.
-            if data[:3] == bytes([0x02, cl.player_nid, 0x04]) and not match_started:
-                match_started = True
-                log("  [server] READY received -> starting match (MCO state=Match(3))")
-                time.sleep(0.2)
-                send_msg(conn, repl_mco_state(NID_MCO, state=3, game_mode=GAME_MODE,
-                                              team1=TEAM1_FACTION, team2=TEAM2_FACTION,
-                                              timer=300.0))
-                # Re-fire op0 (local + team-assigned) AFTER entering Match so
-                # localPlayerTeamAssigned runs in the hangar context and brings up the
-                # ship-SELECT UI. Then the user picks -> localPlayerSelectShip ->
-                # client sends [2][1][0] -> we spawn the ship (handler below) -> launch.
-                time.sleep(0.5)
-                ta = repl_submsg(cl.player_nid, bytes([0x00]))
-                log(f"  [server] op0 team-assign: {ta.hex()}")
-                send_msg(conn, ta)
-                # ★2026-06-02 s2: op1 = Player::HandleSubMsgClient case 1 ->
-                # HumanUI vtable[0x38] = HumanUI::localPlayerSelectShip()
-                # (FUN_004510e0, logs that string) -> createHangar (FUN_00451e20)
-                # = THE in-match ship-select hangar. gs_stub never sent op1 before,
-                # so the hangar never appeared (carrier-in-void). Wire = [2][1][1].
-                if OP1_SELECT_SHIP:
-                    time.sleep(0.3)
-                    sel = repl_submsg(cl.player_nid, bytes([0x01]))
-                    log(f"  [server] op1 SELECT-SHIP (-> localPlayerSelectShip/createHangar): {sel.hex()}")
-                    send_msg(conn, sel)
-                # NOTE: no forced ship here (OP2_AFTER_MATCH/SHIP_SPAWN off) — the
-                # natural ship-select drives the deploy via the [2][1][0] handler.
-                if OP2_AFTER_MATCH:
-                    time.sleep(0.8)
-                    dep = repl_submsg(cl.player_nid, player_deploy_ship(
-                        spec_idx=0, owner_nid=cl.player_nid, carrier_idx=cl.carrier_idx))
-                    log(f"  [server][DEPLOY] proactive op2 native deploy "
-                        f"-> {dep.hex()}")
-                    send_msg(conn, dep)
-                if SHIP_SPAWN:
-                    time.sleep(0.8)
-                    ship = repl_create_ship(cl.ship_nid, spec_name=cl.spec,
-                                            owner_nid=cl.player_nid,
-                                            ship_state=SHIP_STATE)
-                    log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
-                        f"({cl.spec!r}) state={SHIP_STATE}: {ship.hex()}")
-                    send_msg(conn, ship)
+            # READY pressed: [2][1][4][on]. s68: counts toward the shared lobby start (ready share
+            # > 0.59 or the lobby timer), or joins a match that is already running.
+            if data[:3] == bytes([0x02, cl.player_nid, 0x04]):
+                _player_ready(cl, data[3] if len(data) > 3 else 1)
 
             # Ship spawn request: [2][1][0][shiptype...]. Player picked a ship in
             # the hangar -> respond with op2 NATIVE deploy (engine's own
@@ -4742,6 +4997,7 @@ def handle(conn, addr):
             _reset_flags()             # fresh match next time -> flags home, score 0
         if empty:
             _reset_carriers()          # s59: carriers + turrets back to full for the next match
+            _lobby_reset_empty()       # s68: next arrival starts a fresh lobby
         if DESTROY_ON_DISCONNECT:
             # s42: drop the leaver's objects on the remaining clients (ship first,
             # then player — the ship references its owner).
@@ -4761,9 +5017,13 @@ def main():
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", GAMESERVER_PORT))
     s.listen(5)
-    _mode_name = {MODE_CARRIER_ASSAULT: "Carrier Assault",
-                  MODE_CAPTURE_THE_FLAG: "Capture the Flag"}.get(GAME_MODE, f"mode {GAME_MODE}")
-    log(f"[*] Game server stub listening on :{GAMESERVER_PORT}  [GAME_MODE={GAME_MODE} {_mode_name}]")
+    log(f"[*] Game server stub listening on :{GAMESERVER_PORT}  "
+        f"[GAME_MODE={GAME_MODE} {_mode_name(GAME_MODE)}, level {_level_name(INITIAL_LEVEL)}]")
+    threading.Thread(target=_lobby_loop, daemon=True).start()
+    log(f"[*] lobby: {LOBBY_SECS:g}s, starts when >{lobby_vote.READY_FRACTION:g} ready; vetoes "
+        f"{'on' if LOBBY_VOTE else 'off'} (modes {', '.join(_mode_name(m) for m in _vote.modes)}; "
+        f"levels {', '.join(lv['name'] for lv in LEVELS)}), rotate after a match "
+        f"{'on' if ROTATE_ON_REMATCH else 'off'}")
 
     if TARGET_DUMMIES and MULTIPLAYER and MP_SHIPS and MP_INTERP_UPSAMPLE:
         _spawn_target_dummies()

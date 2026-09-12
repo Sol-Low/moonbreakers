@@ -209,7 +209,20 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   (1 s) · 6 Results submit; server-only (`RoidsWorld_Update 0x493a10`, SetPhase `FUN_00494630`
   writes W+0x134/0x138 and dirties the MCO). Client UI reacts to edges only (HumanUI
   `FUN_004516a0`): enter 4 = results screen, leave 5 = hide it, enter 2 = build lobby. gs_stub
-  rematch = 4 → 5 → world reset → 2 → 3 + op0/op1 (`MB_REMATCH`).
+  rematch = 4 → 5 → world reset → shared lobby 2 → 3 + op0/op1 (`MB_REMATCH`).
+- Lobby veto (s68): the lobby's two panels = `Lobby::VetoDetailPanel` `FUN_00468ce0` ("The next
+  match/level is going to be … n/m of players needed to Veto"). MCO world-state bytes
+  W+0x13c / W+0x140 are the **match / level veto counts** — not faction ids (only the panel and
+  the tally read them); map byte = level index **+ 1** (0 = no level → magenta image, no name).
+  Veto button → Player msg type 1 `[kind]` (0 match, 1 level; `FUN_00477b90`). Retail server:
+  sets player+0xb8/+0xb9 in phase 2 only; a count ≥ needed (`FUN_00495800`: n < 3 → n, else
+  ⌈n/2⌉, the client computes the same from its player list) rerolls — mode `FUN_00495400`, level
+  `FUN_00495370`, random ≠ current — and clears the flags; lobby start `FUN_00494710` rerolls both;
+  the match starts on ready share > 0.59 or the 120 s timer, then the world is built from the
+  level recipe + mode (`FUN_00495470`). Mode 1 = Search and Destroy (client-only). gs_stub:
+  `lobby_vote.py` rules + a shared lobby (`_lobby_check`); the voted mode/level is applied at
+  match start (CTF flags created/destroyed, Skybox destroy+create, rock field swap) and a
+  joiner mid-rebuild gets the diff (`_world_diff_msgs`).
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one
