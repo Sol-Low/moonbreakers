@@ -285,6 +285,18 @@ MIGRATIONS = [
     );
     CREATE INDEX session_player ON session(player_id, kind);
     """,
+    # v2 — owned store items (s70: a ship upgrade = ObjectName SHIPUPGRADE_n + Annotation
+    # "<ship><suffix>_<n>", see upgrades.py)
+    """
+    CREATE TABLE item (
+      player_id   INTEGER NOT NULL REFERENCES player(id) ON DELETE CASCADE,
+      object_name TEXT    NOT NULL,
+      annotation  TEXT    NOT NULL DEFAULT '',
+      unit_id     TEXT    NOT NULL,
+      acquired_at INTEGER NOT NULL,
+      PRIMARY KEY (player_id, object_name, annotation)
+    );
+    """,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -757,6 +769,40 @@ class Store:
         rows = self._q("SELECT p.*, s.value AS v FROM stat s JOIN player p ON p.id=s.player_id "
                        "WHERE s.name=? ORDER BY s.value DESC, p.id LIMIT ?", (stat, n))
         return [(self._player(r), r["v"]) for r in rows]
+
+    # -- owned store items (s70) ---------------------------------------------------------
+    def items(self, player_id: int) -> list[dict]:
+        """Owned catalog items as the client's inventory entries {ObjectName, Annotation, ItemUnitId}."""
+        return [{"ObjectName": r["object_name"], "Annotation": r["annotation"],
+                 "ItemUnitId": r["unit_id"]}
+                for r in self._q("SELECT * FROM item WHERE player_id=? "
+                                 "ORDER BY acquired_at, object_name, annotation", (player_id,))]
+
+    def buy_item(self, player_id: int, object_name: str, annotation: str = "", *,
+                 currency: str = CUR_CRED, price: int = 0, requires: Optional[tuple] = None,
+                 reason: Optional[str] = None) -> dict:
+        """Atomically charge `price` and grant one item. `requires` = (object_name, annotation) the
+        player must already own. Raises NotFound, InsufficientFunds, or MbDataError (bad currency,
+        already owned, missing prerequisite); nothing changes on failure. Returns the new inventory
+        entry."""
+        if currency not in CURRENCIES:
+            raise MbDataError(f"bad currency {currency!r}")
+        owned = "SELECT 1 FROM item WHERE player_id=? AND object_name=? AND annotation=?"
+        with self._tx() as db:
+            if not db.execute("SELECT 1 FROM player WHERE id=?", (player_id,)).fetchone():
+                raise NotFound(f"player {player_id}")
+            if db.execute(owned, (player_id, object_name, annotation)).fetchone():
+                raise MbDataError(f"already owned: {object_name} {annotation}")
+            if requires and not db.execute(owned, (player_id, *requires)).fetchone():
+                raise MbDataError(f"requires {requires[0]} {requires[1]}")
+            if price:
+                self._grant(db, player_id, currency, -int(price),
+                            reason or f"purchase:{annotation or object_name}", None)
+            n = db.execute("SELECT COUNT(*) FROM item WHERE player_id=?", (player_id,)).fetchone()[0]
+            unit = f"item-{player_id}-{n + 1:05d}"
+            db.execute("INSERT INTO item (player_id, object_name, annotation, unit_id, acquired_at) "
+                       "VALUES (?,?,?,?,?)", (player_id, object_name, annotation, unit, self.now()))
+        return {"ObjectName": object_name, "Annotation": annotation, "ItemUnitId": unit}
 
     # -- ship progression --------------------------------------------------------------
     def ship_progress(self, player_id: int) -> dict:

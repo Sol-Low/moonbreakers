@@ -227,6 +227,31 @@ _CATALOG = [
     for sid, cls, dname in _SHIPS
 ]
 
+# ── s70: ship upgrades in the store (upgrades.py) ─────────────────────────────────
+# The client owns level n of an upgrade when its inventory has ObjectName "SHIPUPGRADE_n" with
+# Annotation "<ship><suffix>_<n>". The upgrades panel buys through CreateCart_V2 ->
+# InitiatePurchase (provider "Title" = in-game currency) -> CompletePurchase; one price per level.
+import upgrades
+UPGRADE_PRICES = tuple(int(p) for p in os.environ.get(
+    "MB_UPGRADE_PRICES", ",".join(str(p) for p in upgrades.DEFAULT_PRICES)).split(","))
+_ORDINAL = {1: "1st", 2: "2nd", 3: "3rd", 4: "4th", 5: "5th"}
+_CATALOG += [
+    {
+        "ObjectName": upgrades.item_name(lv),
+        "DisplayName": f"!LOC{165 + lv:04d}:{_ORDINAL[lv]} level ship upgrade",   # LOC0166..0170
+        "ClassName": "ShipUpgrade",
+        "Description": "",
+        "VCAmount": {"CR": upgrades.price(lv, UPGRADE_PRICES)},
+        "IsFree": False,
+        "CatalogVersion": "2",
+    }
+    for lv in range(1, upgrades.MAX_LEVEL + 1)
+]
+_CATALOG_BY_NAME = {c["ObjectName"]: c for c in _CATALOG}
+_ORDERS = {}                  # OrderId -> {"player": id, "lines": [...], "total": int, "state": str}
+_ORDERS_LOCK = threading.Lock()
+_ORDER_SEQ = [0]
+
 # ── Accounts & persistence (mbdata.py / SQLite) ───────────────────────────────────
 # Identity = the SteamID64 parsed from the Steam session ticket the client posts to
 # /GC/Authenticate_v2 (mbdata.parse_steam_ticket; no signature check — LAN trust).
@@ -320,6 +345,30 @@ def _user_info(player) -> dict:
         "TicketIsValid":   True,
         "UserTitleData":   {k: str(v) for k, v in STORE.stats(player.id).items()},
     }
+
+def _cart_line(player_id: int, item: dict) -> dict:
+    """One CreateCart_V2 item -> {name, annotation, price, requires}. Raises upgrades.PurchaseError
+    for an upgrade that can't be bought (already owned, out of order, bad name)."""
+    name, note = str(item.get("Name", "")), str(item.get("Annotation") or "")
+    level = upgrades.item_level(name)
+    if level is None:                      # not an upgrade (ships are free and already owned)
+        return {"name": name, "annotation": note, "price": 0, "requires": None}
+    owned = [i["Annotation"] for i in STORE.items(player_id) if upgrades.item_level(i["ObjectName"])]
+    ship, bit, note_level = upgrades.check_purchase(owned, note)
+    if note_level != level:
+        raise upgrades.PurchaseError(f"{name} does not match {note}")
+    requires = None
+    if level > 1:
+        requires = (upgrades.item_name(level - 1), upgrades.annotation(ship, bit, level - 1))
+    return {"name": name, "annotation": note, "price": upgrades.price(level, UPGRADE_PRICES),
+            "requires": requires}
+
+
+def _catalog_entry(name: str, price: int) -> dict:
+    return _CATALOG_BY_NAME.get(name) or {
+        "ObjectName": name, "DisplayName": name, "ClassName": "", "Description": "",
+        "IsFree": price == 0, "CatalogVersion": "2"}
+
 
 def _custom_as_list(custom: dict) -> list:
     return [{"Name": n, "Value": v} for n, v in custom.items()]
@@ -475,18 +524,84 @@ class UberNetStub(BaseHTTPRequestHandler):
             self.send_json(200, {"result": "Success"}, seq)
             return
 
-        if "CreateCart_V2" in self.path:
-            req = json.loads(body) if body else {}
-            items = req.get("Items", [])
-            granted = [
-                {"ObjectName": it["Name"], "ItemUnitId": f"cart-{i+1:03d}", "Annotation": ""}
-                for i, it in enumerate(items)
-            ]
-            self.send_json(200, {"result": "Success", "Contents": granted}, seq)
+        if any(k in self.path for k in ("CreateCart_V2", "InitiatePurchase", "CompletePurchase")):
+            self._store_post(body, seq)
             return
 
         _log(f"  [UNHANDLED POST #{seq:04d}] {self.path}")
         self.send_json(200, {"result": "Success", "notifications": []}, seq)
+
+    def _store_post(self, body: bytes, seq: int):
+        """s70 store flow: CreateCart_V2 -> InitiatePurchase -> CompletePurchase (client parsers
+        FUN_00753350 / FUN_007543f0 / FUN_00754af0). Cred is charged at CompletePurchase."""
+        player = _player_for(self)
+        if player is None:
+            self.send_json(401, {"result": "Unauthorized"}, seq)
+            return
+        try:
+            req = json.loads(body) if body else {}
+        except Exception:
+            req = {}
+        if "CreateCart_V2" in self.path:
+            try:
+                lines = [_cart_line(player.id, it) for it in req.get("Items", [])]
+            except upgrades.PurchaseError as e:
+                _log(f"  [store] {player.display_name}: cart refused — {e}")
+                self.send_json(400, {"result": "PurchaseNotAllowed", "Message": str(e)}, seq)
+                return
+            total = sum(line["price"] for line in lines)
+            with _ORDERS_LOCK:
+                _ORDER_SEQ[0] += 1
+                oid = f"order-{player.id}-{_ORDER_SEQ[0]}"
+                _ORDERS[oid] = {"player": player.id, "lines": lines, "total": total, "state": "cart"}
+            _log(f"  [store] {player.display_name}: cart {oid} "
+                 f"{[(l['name'], l['annotation']) for l in lines]} = {total} CR")
+            self.send_json(200, {
+                "result": "Success",
+                "OrderId": oid,
+                "Contents": [_catalog_entry(l["name"], l["price"]) for l in lines],
+                "PaymentOptions": [{"ProviderName": "Title", "Currency": "CR", "Price": total}],
+                "VirtualCurrency": STORE.balances(player.id),
+            }, seq)
+            return
+        oid = str(req.get("OrderId", ""))
+        with _ORDERS_LOCK:
+            order = _ORDERS.get(oid)
+            if order is not None and order["player"] != player.id:
+                order = None
+            if order is not None and "CompletePurchase" in self.path:
+                _ORDERS.pop(oid, None)
+        if order is None:
+            _log(f"  [store] {player.display_name}: unknown order {oid!r}")
+            self.send_json(400, {"result": "OrderNotFound", "OrderId": oid}, seq)
+            return
+        if "InitiatePurchase" in self.path:
+            order["state"] = "initiated"
+            _log(f"  [store] {player.display_name}: initiate {oid} via "
+                 f"{req.get('ProviderName')!r} {req.get('Currency')!r}")
+            self.send_json(200, {
+                "result": "Success",
+                "OrderId": oid,
+                "Purchase": {"OrderId": oid, "ProviderName": req.get("ProviderName", "Title"),
+                             "Currency": req.get("Currency", "CR"), "Price": order["total"]},
+            }, seq)
+            return
+        granted = []
+        try:
+            for line in order["lines"]:
+                granted.append(STORE.buy_item(player.id, line["name"], line["annotation"],
+                                              price=line["price"], requires=line["requires"]))
+        except mbdata.MbDataError as e:
+            _log(f"  [store] {player.display_name}: complete {oid} failed — {e}")
+            self.send_json(400, {"result": "PurchaseFailed", "Message": str(e), "OrderId": oid,
+                                 "VirtualCurrency": STORE.balances(player.id), "Items": granted},
+                           seq)
+            return
+        bal = STORE.balances(player.id)
+        _log(f"  [store] {player.display_name}: bought {[g['Annotation'] or g['ObjectName'] for g in granted]}"
+             f" for {order['total']} CR -> {bal}")
+        self.send_json(200, {"result": "Success", "OrderId": oid, "VirtualCurrency": bal,
+                             "Items": granted}, seq)
 
     # ── GET ────────────────────────────────────────────────────────────────────
 
@@ -539,7 +654,10 @@ class UberNetStub(BaseHTTPRequestHandler):
                 _log(f"  [DEBUG_HOLD] UserInventory paused {DEBUG_HOLD}s")
                 time.sleep(DEBUG_HOLD)
                 _log(f"  [DEBUG_HOLD] Releasing UserInventory")
-            self.send_json(200, {"result": "Success", "Inventory": _INVENTORY, "Catalog": _CATALOG}, seq)
+            player = _player_for(self)
+            owned = STORE.items(player.id) if player is not None else []   # s70: bought upgrades
+            self.send_json(200, {"result": "Success", "Inventory": _INVENTORY + owned,
+                                 "Catalog": _CATALOG}, seq)
             return
 
         if "Profile" in self.path and "Update" not in self.path:

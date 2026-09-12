@@ -158,6 +158,49 @@ class UberNetHttp(unittest.TestCase):
         finally:
             s.close()
 
+    def test_upgrade_purchase(self):
+        tok = self.auth()["SessionTicket"]
+        st, u = call("GET", "/GC/UserInfo", token=tok)
+        cred = u["VirtualCurrency"]["CR"]
+
+        st, cat = call("GET", "/GameClient/PurchasableItems?catalogVersion=2", token=tok)
+        prices = {c["ObjectName"]: c.get("VCAmount") for c in cat["Catalog"]}
+        self.assertEqual(prices["SHIPUPGRADE_1"], {"CR": 1000})
+        self.assertEqual(prices["SHIPUPGRADE_5"], {"CR": 15000})
+
+        cart = {"Items": [{"Name": "SHIPUPGRADE_1", "Quantity": 1, "Annotation": "LT_FTR_1_ENG_1"}],
+                "CatalogVersion": "2"}
+        st, c = call("POST", "/GameClient/CreateCart_V2", cart, token=tok)
+        self.assertEqual(st, 200)
+        self.assertEqual(c["Contents"][0]["ObjectName"], "SHIPUPGRADE_1")
+        self.assertEqual(c["PaymentOptions"], [{"ProviderName": "Title", "Currency": "CR",
+                                                "Price": 1000}])
+        oid = c["OrderId"]
+        st, i = call("POST", "/GameClient/InitiatePurchase",
+                     {"OrderId": oid, "ProviderName": "Title", "Currency": "CR"}, token=tok)
+        self.assertEqual((st, i["result"]), (200, "Success"))
+        self.assertIn("Purchase", i)
+        st, done = call("POST", "/GameClient/CompletePurchase", {"OrderId": oid}, token=tok)
+        self.assertEqual(st, 200)
+        self.assertEqual([(g["ObjectName"], g["Annotation"]) for g in done["Items"]],
+                         [("SHIPUPGRADE_1", "LT_FTR_1_ENG_1")])
+        self.assertEqual(done["VirtualCurrency"]["CR"], cred - 1000)
+
+        st, inv = call("GET", "/GC/UserInventory?CatalogVersion=2", token=tok)
+        self.assertIn("LT_FTR_1_ENG_1", [x["Annotation"] for x in inv["Inventory"]])
+        self.assertIn("LT_FTR_1", [x["ObjectName"] for x in inv["Inventory"]])     # ships still there
+
+        # out of order, already owned, and a replayed order are all refused without charging
+        for note, level in (("LT_FTR_1_ENG_3", 3), ("LT_FTR_1_ENG_1", 1)):
+            st, bad = call("POST", "/GameClient/CreateCart_V2",
+                           {"Items": [{"Name": f"SHIPUPGRADE_{level}", "Quantity": 1,
+                                       "Annotation": note}]}, token=tok)
+            self.assertEqual((st, bad["result"]), (400, "PurchaseNotAllowed"), note)
+        st, again = call("POST", "/GameClient/CompletePurchase", {"OrderId": oid}, token=tok)
+        self.assertEqual(st, 400)
+        self.assertEqual(call("GET", "/GC/UserInfo", token=tok)[1]["VirtualCurrency"]["CR"],
+                         cred - 1000)
+
 
 if __name__ == "__main__":
     unittest.main()

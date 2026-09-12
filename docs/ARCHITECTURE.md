@@ -237,6 +237,19 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   that target). S&D scores with `scoring/default.json`
   (`FUN_0047c8f0`). gs_stub: `_match_clock_check` (`MB_MATCH_SECS`, 0 = off), `MB_SAD_KILL_LIMIT`;
   one gs_stub per region — CA :9090, S&D :9093, CTF :9092.
+- Ship upgrades + store (s70, `upgrades.py`): the upgrade table is client-side (`FUN_008e1260` →
+  10 × 0x84 at 0xa04390: stat bit, name, suffix `_ENG _BOOST _FUELTANK _FUELPUMP _SHIELD
+  _SHIELDREGEN _MAG _MISSFUEL _TORPFUEL _Laserbeam`, UI icon). A ship's categories = spec
+  `config.upgrades` (`FUN_004e9f10`, case-insensitive; `common` = bits 0x5F). Config float i =
+  mult(bit) × spec (`FUN_00532c60`); mult = 1 + Σ bonus over owned levels (.data 0x9f9cd8 =
+  .01 .02 .02 .03 .04). Owned = inventory `{ObjectName: SHIPUPGRADE_n, Annotation:
+  <ship><suffix>_<n>}` (`FUN_007701e0`). Store wire: CreateCart_V2 `{Items:[{Name,Quantity,
+  Annotation}],CatalogVersion}` → `{OrderId, Contents:[catalog items], PaymentOptions:[{Currency,
+  ProviderName,Price}], VirtualCurrency}` (`FUN_00753350`; `Title2` is renamed `Title`, unknown
+  providers are dropped) → InitiatePurchase `{OrderId,ProviderName,Currency}` → `{Purchase}`
+  (`FUN_007543f0`) → CompletePurchase `{OrderId}` → `{VirtualCurrency, Items:[inventory items]}`
+  (`FUN_00754af0`). Catalog item: ObjectName, DisplayName, ClassName, Description, DropDate,
+  Expiration, VCAmount / Prices (`{currency: amount}`), IsFree, ValidUsageCount (`FUN_00726280`).
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one

@@ -155,11 +155,18 @@ Persistent player identity and the XP / credits / He3 / upgrade loop.
   match + per-player rows and rolls up matches/wins/losses (+CTF `flag_caps`) into lifetime
   stats, surfaced as `UserTitleData`. ⬜ Rewards: pass a `rewards=` list to `match_end` once the
   scoring formula is settled; kill/assist counters need Track A.
-- ❓ **Upgrade system — BLOCKED (lost data).** Ships reference upgrade *categories* (common,
-  Magazine, missilefuel, Afterburner, FuelRegen, Laserbeam × 5 levels), but the **definitions**
-  (effects + CR/H3 costs) were server-provided via TitleData `upgrades_json`, which is **lost**.
-  Requires reconstruction: RE the `upgrades_json` parser schema → author definitions → wire
-  purchase→ownership→apply-to-stats (`SHIP_CFG`). **Parked** until we choose to invest.
+- 🟡 **Ship upgrades (s70).** Not lost after all: the definitions are compiled into the client
+  (`FUN_008e1260`: Engine, Boost, Fuel Tank, Fuel Pump, Shielding, Shield Regen, Magazine, Missile
+  Fuel, Torpedo Fuel, Beam Range; every owned level adds 1/2/2/3/4 % to its stat, `FUN_00532a30`).
+  Ownership = inventory item `SHIPUPGRADE_n` with Annotation `<ship><suffix>_<n>`; the upgrades
+  panel buys via CreateCart_V2 → InitiatePurchase (provider `Title`) → CompletePurchase.
+  Implemented: `upgrades.py` rules, `mbdata` item table + atomic `buy_item`, ubernet_stub catalog /
+  inventory / purchase flow (`MB_UPGRADE_PRICES`, default 1000/2500/5000/10000/15000 Cred — only
+  level 5 = 15000 is known, from a 2012 screenshot), gs_stub applies the owner's levels to every Ship
+  CREATE plus server HP/regen (`MB_SHIP_UPGRADES`). NEEDS GUI TEST (panel prices + owned levels,
+  a purchase goes through, stats turn green, the ship is faster). Open: whether the missile /
+  torpedo / beam mults change range or reload (server secondary sim unchanged); He-3 Cred boosts
+  not built.
 - ⬜ **Unlocks / store.** Ships + items gated by progression. `_CATALOG` / `_INVENTORY` exist as
   static lists; wire purchase (spend currency → grant item) + ownership checks.
 
