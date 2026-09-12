@@ -27,6 +27,7 @@ LOG = os.environ.get("MB_GS_LOG", os.path.join(_DATA_DIR, "gs_stub.log"))
 # Used to resolve the matchmake ticket → player identity and to record match results.
 import mbdata
 import turret_ballistics
+import secondary_sim
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -400,6 +401,10 @@ def _load_ship_weapons(specs_dir=SPECS_DIR):
                     "arming": float(shot.get("armingTime", 0.0)),  # s45b: seconds before the
                     #   shot arms; an impact before this phases through (no detonation/damage)
                     "explrad": float(shot.get("explosionRadius", 0.0)),
+                    "explmult": float(shot.get("explosionDamageMultiplier", 1.0)),  # s62: damage
+                    #   to ships/turrets = damage × this (torpedo 2e6 × 0.001 = 2000)
+                    "collision": shot.get("collision", ""),       # s62: shot hit radius source
+                    "dmgtype": shot.get("damageType", ""),        # "torpedo" = hurts carriers
                     "count": int(w.get("weaponCount", 1)) * int(w.get("shots", 1)),
                 })
             table[sid] = {"primary": slots[0],
@@ -2683,6 +2688,153 @@ def _turret_round_loop():
                     f"({100.0 * landed / fired:.0f}%), {len(_turret_rounds)} in flight")
             stats_t, fired, landed = now, 0, 0
 
+# ── s62: SECONDARY projectile sim (torpedoes / rockets / missiles) ─────────────────────────
+# A server-spawned NetPersistentShot flies straight on every client from its create pos/vel and
+# never detonates by itself (the client's [4][shotNid] is only its lifetime expiry). The s42
+# path ray-cast ONCE at fire time against where the enemy was then (and against last_pos, the
+# aim point), so a moving ship was long gone when a 100 u/s torpedo arrived and it flew straight
+# through. Now every secondary flies the line the clients draw (secondary_sim.SecondarySim) and
+# is resolved when it actually reaches something:
+#   * an enemy ship hull (collision-hull radius + the shot's own collision radius + pad), or the
+#     enemy carrier's collision mesh;
+#   * armed (flight time >= spec armingTime) -> op1 detonation FX + damage; unarmed -> poof;
+#   * ships/turrets take spec damage × explosionDamageMultiplier if enemy and inside
+#     explosionRadius (torpedo 2e6 × 0.001 = 2000 in 500u, advanced × 0.00075 = 1500, rocket 225
+#     in 100u); no radius (tracking missiles) = spec damage to the ship hit only;
+#   * an armed TORPEDO reaching the enemy carrier also deals its raw damage to the hull.
+SECONDARY_SIM        = os.environ.get("MB_SECONDARY_SIM", "1") != "0"   # 0 = s42 fire-time ray
+SECONDARY_SIM_HZ     = 30.0
+SECONDARY_HIT_PAD    = float(os.environ.get("MB_SECONDARY_HIT_PAD", "15"))  # u, as the turret pad
+TURRET_SPLASH_RADIUS = 20.0     # u: turret body counted inside a blast out to this far
+_sec_sim = secondary_sim.SecondarySim()
+_sec_info = {}                  # shot nid -> {"shooter", "weapon"} for every simulated shot
+_sec_lock = threading.Lock()
+_shot_radius_cache = {}
+
+def _shot_radius(collision):
+    """World collision radius of a shot model: its _collision.papa farthest vertex × 2.0
+    (torpedo ≈ 10u, missiles/rockets ≈ 8u)."""
+    if collision not in _shot_radius_cache:
+        r = 8.0
+        try:
+            import collision_mesh as cm
+            media_root = os.path.dirname(os.path.dirname(os.path.dirname(SPECS_DIR)))
+            V, _ = cm.load_papa_mesh(media_root + collision)
+            ctr = (V.min(axis=0) + V.max(axis=0)) / 2.0
+            r = float((((V - ctr) ** 2).sum(axis=1)).max() ** 0.5) * SHIP_MESH_SCALE
+        except Exception as e:
+            log(f"  [sec] shot collision {collision!r}: {e} (radius {r:g})")
+        _shot_radius_cache[collision] = r
+    return _shot_radius_cache[collision]
+
+def _secondary_launch(nid, shooter, sec, pos, vel):
+    """Hand a freshly spawned secondary to the flight sim."""
+    w = sec or {"name": "default", "dmg": COMBAT_SECONDARY_DMG, "life": DESTROY_SHOTS_TTL,
+                "arming": 0.0, "explrad": 0.0, "explmult": 1.0, "collision": "", "dmgtype": ""}
+    radius = _shot_radius(w["collision"]) if w.get("collision") else 8.0
+    with _sec_lock:
+        _sec_info[nid] = {"shooter": shooter, "weapon": w}
+        _sec_sim.add(nid, pos, vel, w["life"], w["arming"], radius, shooter.carrier_idx)
+
+def _sec_carrier_hit(shot, p0, p1):
+    """First ENEMY carrier hull crossing on the step p0->p1 as (fraction, carrier nid), or None
+    (a bomber's own hull is ignored — its torpedoes launch from inside it)."""
+    seg = tuple(p1[i] - p0[i] for i in range(3))
+    L = math.sqrt(sum(v * v for v in seg))
+    if L < 1e-6:
+        return None
+    d = tuple(v / L for v in seg)
+    best = None
+    for nid, c in CARRIERS.items():
+        if c["team"] == shot.team:
+            continue
+        mesh = _carrier_meshes.get(nid)
+        if mesh is not None:
+            if not turret_ballistics.ray_aabb_enters(p0, d, mesh.bounds[0], mesh.bounds[1], L):
+                continue
+            t = mesh.raycast(p0, d, max_t=L)
+        else:
+            span = _ray_aabb_span(p0, d, c["pos"], CARRIER_HULL_HALF, L)
+            t = None if span is None else max(span[0], 0.0)
+        if t is not None and t <= L and (best is None or t / L < best[0]):
+            best = (t / L, nid)
+    return best
+
+def _turret_dmg_from_spec(tnid, spec_dmg):
+    """Spec-scale damage (against turretSpec startingHealth) -> gs_stub's TURRET_HP scale."""
+    return spec_dmg * TURRET_HP / TURRET_SPEC_HP.get(TURRETS[tnid]["type"], 10000.0)
+
+def _secondary_resolve(kind, shot, key, point, armed):
+    """A simulated secondary reached a ship ("ship", key = ClientState), a carrier hull
+    ("obstacle", key = carrier nid) or the end of its life ("expire")."""
+    with _sec_lock:
+        info = _sec_info.pop(shot.nid, None)
+    if info is None or kind == "expire":
+        return                       # end of life: the TTL timer / client [4] removes the model
+    shooter, w = info["shooter"], info["weapon"]
+    what = key.name if kind == "ship" else f"carrier {key}"
+    if not armed:
+        log(f"  [sec] {shooter.name} {w['name']} nid={shot.nid} reached {what} UNARMED "
+            f"({shot.age:.1f}s < {w['arming']:.1f}s) -> no damage")
+        _destroy_shot(shot.nid)
+        return
+    _detonate_shot(shot.nid)
+    ship_dmg = min(w["dmg"] * (w["explmult"] if w["explrad"] > 0.0 else 1.0),
+                   COMBAT_SECONDARY_DMG_CAP)
+    victims = [key] if kind == "ship" else []
+    hit_turrets = []
+    if w["explrad"] > 0.0:
+        with _clients_lock:
+            ships = [(c, c.carrier_idx, _ship_pos(c),
+                      SHIP_HIT_RADII.get(c.spec, TURRET_ROUND_HIT_RADIUS_DEFAULT))
+                     for c in _clients if c.alive and c.deployed and _ship_pos(c)]
+        for c in secondary_sim.splash_victims(point, w["explrad"], shooter.carrier_idx, ships):
+            if c not in victims:
+                victims.append(c)
+        if SPAWN_TURRETS:
+            turrets = [(tnid, t["faction"], t["pos"], TURRET_SPLASH_RADIUS)
+                       for tnid, t in TURRETS.items()]
+            hit_turrets = secondary_sim.splash_victims(point, w["explrad"], shooter.carrier_idx,
+                                                       turrets)
+    for c in victims:
+        apply_damage(c, ship_dmg, point, attacker=shooter)
+    for tnid in hit_turrets:
+        _hit_turret(tnid, shooter, _turret_dmg_from_spec(tnid, ship_dmg))
+    if kind == "obstacle" and w["dmgtype"] == "torpedo":
+        _hit_carrier(key, shooter, w["dmg"] * CARRIER_DMG_SCALE, point)
+    log(f"  [sec] {shooter.name} {w['name']} nid={shot.nid} DETONATED on {what} after "
+        f"{shot.age:.1f}s: {len(victims)} ship(s) -{ship_dmg:.0f}, {len(hit_turrets)} turret(s)"
+        f"{' + carrier hull' if kind == 'obstacle' and w['dmgtype'] == 'torpedo' else ''}")
+
+def _secondary_sim_loop():
+    """s62: fly every live server-spawned secondary and resolve its impacts (see SECONDARY_SIM)."""
+    period = 1.0 / SECONDARY_SIM_HZ
+    last = time.monotonic()
+    while True:
+        time.sleep(period)
+        now = time.monotonic()
+        dt, last = min(now - last, 0.25), now
+        with _sec_lock:
+            if not len(_sec_sim):
+                continue
+            with _live_shots_lock:
+                gone = [nid for nid in _sec_sim.shots if nid not in _live_shots]
+            for nid in gone:                     # shot down, expired or its firer left
+                _sec_sim.remove(nid)
+                _sec_info.pop(nid, None)
+        with _clients_lock:
+            ships = [c for c in _clients if c.alive and c.deployed and _ship_pos(c)]
+        targets = [(c, c.carrier_idx, _ship_pos(c), _ship_vel(c),
+                    SHIP_HIT_RADII.get(c.spec, TURRET_ROUND_HIT_RADIUS_DEFAULT) + SECONDARY_HIT_PAD)
+                   for c in ships]
+        with _sec_lock:
+            events = _sec_sim.step(dt, targets, obstacle=_sec_carrier_hit)
+        for ev in events:
+            try:
+                _secondary_resolve(*ev)
+            except Exception as e:
+                log(f"  [sec] resolve failed for nid={ev[1].nid}: {e}")
+
 def _ray_sphere_hit(origin, direction, center, radius, max_range):
     """True if the ray from `origin` along `direction` passes within `radius` of `center`
     within `max_range`. Cheap projection test (NOT a full per-tick projectile sim) — good
@@ -3740,7 +3892,11 @@ def handle(conn, addr):
                 # a torpedo that reaches the target inside armingTime*speed hasn't armed -> it
                 # phases through, so no damage (matches the engine; s45b).
                 arm_range = (sec["arming"] * speed) if sec else 0.0
-                if COMBAT_ENABLED and spawnable:
+                if COMBAT_ENABLED and spawnable and SECONDARY_SIM and not COMBAT_SELF_TEST:
+                    # s62: fly it — impact, arming, splash and carrier damage are decided when the
+                    # simulated shot actually reaches something (_secondary_sim_loop).
+                    _secondary_launch(shot_nid, cl, sec, pos, vel)
+                elif COMBAT_ENABLED and spawnable:
                     if COMBAT_SELF_TEST:
                         apply_damage(cl, COMBAT_TEST_DMG, pos, attacker=cl)
                     else:
@@ -4033,6 +4189,11 @@ def main():
     if MP_INTERP_UPSAMPLE:
         threading.Thread(target=_interp_emitter, daemon=True).start()
         log(f"[*] interp upsampler @ {MP_UPSAMPLE_HZ}Hz, delay {int(INTERP_DELAY*1000)}ms")
+
+    if SECONDARY_SIM and COMBAT_ENABLED:
+        threading.Thread(target=_secondary_sim_loop, daemon=True).start()
+        log(f"[*] secondary sim: torpedoes/rockets/missiles flown @ {SECONDARY_SIM_HZ:g}Hz, "
+            f"ship hit pad +{SECONDARY_HIT_PAD:g}u")
 
     if SPAWN_TURRETS and TURRET_OFFENSIVE:
         threading.Thread(target=_turret_ai_loop, daemon=True).start()
