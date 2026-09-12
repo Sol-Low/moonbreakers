@@ -165,6 +165,14 @@ Server-authoritative; gs_stub owns HP in Python (`SHIP_HP` from the 36 ship spec
 JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 - Primary: client reports target — `[2][rship_nid][01]` → `apply_damage(victim)`.
 - Secondary: op7/shot-event → spawn torpedo (`NetPersistentShot`) + ray-sphere test.
+- Turrets (s61): the client fires the turret's own `Simulated` rounds while `turret+0x170`
+  is set (`FUN_005693c0`: along the streamed barrel orient `+0x10c`, ±0.01 rad pitch/yaw
+  jitter `DAT_00925f8c`, spec `desiredSpeed`/`shotLifetime`/`shotPeriod`) and never reports
+  hits. gs_stub re-fires the same rounds (`turret_ballistics.RoundSim`, 30 Hz swept-sphere vs
+  ship collision-hull radius ×2.0 + pad, clipped at carrier hulls) and damages on contact;
+  aim leads linearly (t = dist / shot speed, like retail). `MB_TURRET_PROJECTILES=0` = old
+  s50 dps×accuracy roll. Aim/fire origin = barrel pivot `turret+0x164` = mount pos + mount
+  quat × (0, 0, 26.12) (base model `Link` point ×2 scene scale), not the mount pos (s61b).
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one

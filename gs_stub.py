@@ -26,6 +26,7 @@ LOG = os.environ.get("MB_GS_LOG", os.path.join(_DATA_DIR, "gs_stub.log"))
 # Shared player DB (same file ubernet_stub writes; SQLite WAL = multi-process safe).
 # Used to resolve the matchmake ticket → player identity and to record match results.
 import mbdata
+import turret_ballistics
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -1643,6 +1644,96 @@ TURRET_SHOT_POOL_LASER = 12     # heavy_beam_cannon (hangar/laser) (Simulated ->
 TURRET_SHOT_SPEED    = 1200.0   # projectile speed (world units/s)
 TURRET_SHOT_TTL      = 3.0      # despawn the turret shot after this many seconds
 NID_TURRET_SHOT_BASE = 5000     # turret-shot net_ids 5000.. (clear of shots 1000.., turrets 700..)
+# ── s61: turret PROJECTILES — server-simulated rounds instead of a damage roll ───────────────
+# The s50 path rolled dps × distance-accuracy every TURRET_DMG_PERIOD, so a turret hit you no
+# matter where its bullets went. RE of the client fire block (FUN_005693c0, runs while
+# turret+0x170=1): every shotPeriod each round leaves the pivot along the streamed barrel orient
+# (+0x10c), jittered uniform ±0.01 rad pitch/yaw (DAT_00925f8c via FUN_00411060), at the weapon's
+# desiredSpeed for shotLifetime. Those rounds are client-local Simulated shots (unspawnable, never
+# report a hit), so gs_stub fires the same rounds (turret_ballistics.RoundSim) and damages a ship
+# only when one reaches its hull. Aim leads the target like the retail server AI (t = distance /
+# shot speed; FUN_00570a20 = weapon spec+0x94 speed) — the client's bullets fly down that barrel,
+# so the rounds you see coming are the ones the server simulates, and jinking dodges them.
+TURRET_PROJECTILES   = os.environ.get("MB_TURRET_PROJECTILES", "1") != "0"  # 0 = s50 damage roll
+TURRET_LEAD          = os.environ.get("MB_TURRET_LEAD", "1") != "0"         # 0 = aim at current pos
+TURRET_ROUND_HZ      = 30.0     # round integration rate (swept hit test, so no tunnelling)
+TURRET_VEL_WINDOW    = 0.2      # s of ship state samples behind the lead/sweep velocity estimate
+TURRET_HIT_FLUSH     = 0.25     # s: coalesce a victim's round hits into one op3 (no HUD spam)
+SHIP_MESH_SCALE      = float(os.environ.get("MB_SHIP_MESH_SCALE", "2.0"))  # papa -> world: the client
+                                # draws every model at 2.0x (measured on the carrier, s60)
+TURRET_ROUND_HIT_PAD = float(os.environ.get("MB_TURRET_ROUND_HIT_PAD", "15"))  # u on top of the
+                                # hull radius: our ship pos trails the client by ~1 state packet
+TURRET_ROUND_HIT_RADIUS_DEFAULT = 12.0   # hull radius (u) for a ship spec without a collision mesh
+
+def _load_turret_weapons(specs_dir=SPECS_DIR):
+    """{TURRET_TYPE_*: {speed, life, period, count}} from the weaponSpec each turret spec mounts
+    (heavy -> heavy_cannon_turret MG 500 u/s, 5 s, 0.4 s ×2; hangar -> heavy_beam_cannon 2000 u/s,
+    0.3 s, 0.5 s ×2). gov/pir weapon numbers match."""
+    media_root = os.path.dirname(os.path.dirname(os.path.dirname(specs_dir)))  # .../media
+    tdir = os.path.join(os.path.dirname(specs_dir), "turrets")
+    out = {TURRET_TYPE_HEAVY: {"speed": 500.0, "life": 5.0, "period": 0.4, "count": 2},
+           TURRET_TYPE_HANGAR: {"speed": 2000.0, "life": 0.3, "period": 0.5, "count": 2}}
+    for ttype, fname in ((TURRET_TYPE_HEAVY, "heavy_government.json"),
+                         (TURRET_TYPE_HANGAR, "hangar_government.json")):
+        try:
+            with open(os.path.join(tdir, fname)) as f:
+                mount = json.load(f)["weapons"][0]
+            with open(media_root + mount["weaponSpec"]) as f:
+                wd = json.load(f)
+            out[ttype] = {"speed": float(wd["shot"]["desiredSpeed"]),
+                          "life": float(wd["shotLifetime"]),
+                          "period": float(wd["shotPeriod"]),
+                          "count": int(mount.get("weaponCount", 1))}
+        except Exception as e:
+            print(f"[cfg] turret weapon {fname}: {e} (default)")
+    return out
+TURRET_WEAPONS = _load_turret_weapons()
+
+def _load_ship_hit_radii(specs_dir=SPECS_DIR):
+    """{config.ID: hull radius (world u)} from each ship spec's collision .papa: the farthest vertex
+    from the mesh's box centre × SHIP_MESH_SCALE (mamba ≈ 5.1 papa u, timberwolf ≈ 8.5)."""
+    media_root = os.path.dirname(os.path.dirname(os.path.dirname(specs_dir)))
+    out = {}
+    try:
+        import collision_mesh as cm
+    except Exception as e:
+        print(f"[cfg] ship hull radii unavailable ({e}) -> {TURRET_ROUND_HIT_RADIUS_DEFAULT:g}u")
+        return out
+    cache = {}
+    for sf in glob.glob(os.path.join(specs_dir, "*_government.json")) \
+            + glob.glob(os.path.join(specs_dir, "*_pirates.json")):
+        try:
+            with open(sf) as f:
+                d = json.load(f)
+            sid, coll = d.get("config", {}).get("ID"), d.get("collision")
+            if not sid or not coll:
+                continue
+            if coll not in cache:
+                V, _ = cm.load_papa_mesh(media_root + coll)
+                ctr = (V.min(axis=0) + V.max(axis=0)) / 2.0
+                cache[coll] = float((((V - ctr) ** 2).sum(axis=1)).max() ** 0.5)
+            out[sid] = cache[coll] * SHIP_MESH_SCALE
+        except Exception as e:
+            print(f"[cfg] ship hull {os.path.basename(sf)}: {e}")
+    print(f"[cfg] loaded hull radii for {len(out)} ships")
+    return out
+SHIP_HIT_RADII = _load_ship_hit_radii()
+
+# s61b: the barrel PIVOT the client aims and fires from is NOT the mount position. Turret tick
+# FUN_005693c0 sets +0x164 = +0x158 (mount pos) + rotate(+0xfc mount orient, turretSpec+0xa0),
+# and turretSpec+0xa0 (loader FUN_004ede40) = the base model's "Link" attach point × model
+# matrix × the 2.0 scene scale: Turret_Base_Govt/Pirate.papa Link (-0.014, 13.06, -0.005)
+# through the Y-up->Z-up axis swap = (0.005, 0.014, 13.06) × 2. Same ×2 check on the carrier:
+# bone turret_45_-5_5_pt_hangar (131.923 - 7.773, -169.711, -15.019) × 2 = (248.30, -339.42,
+# -30.04) = CARRIER_TURRETS_GOV[0]. Aiming from the mount put every barrel ~26u "above" its
+# target along the mount's up axis, so the client's rounds flew over the ship.
+TURRET_PIVOT_LOCAL = ((0.010, 0.028, 26.120) if os.environ.get("MB_TURRET_PIVOT", "1") != "0"
+                      else (0.0, 0.0, 0.0))
+
+def _turret_pivot(pos, orient):
+    """World barrel pivot (client turret+0x164) for a mount at `pos` with mount quat `orient`."""
+    off = _qrot(orient, TURRET_PIVOT_LOCAL)
+    return (pos[0] + off[0], pos[1] + off[1], pos[2] + off[2])
 
 def _turret_world_up(ox, oz):
     """Per-turret up reference for _aim_quat's roll constraint. The 4 side-mounted turrets sit on
@@ -1687,6 +1778,7 @@ def _build_turret_registry():
         for (ox, oy, oz), q in zip(offs, oris):
             hangar = _turret_is_hangar(oy)
             reg[nid] = {"pos": (cx + ox, cy + oy, cz + oz), "faction": faction, "orient": q,
+                        "pivot": _turret_pivot((cx + ox, cy + oy, cz + oz), q),
                         "world_up": _turret_world_up(ox, oz),
                         "type": TURRET_TYPE_HANGAR if hangar else TURRET_TYPE_HEAVY,
                         "indestructible": hangar,
@@ -1989,6 +2081,10 @@ _turret_target = {}
 # Current fire state per turret: nid -> bool. Edge-triggered so we only send a +0x170 UPDATE when
 # firing actually starts/stops (target acquired / lost), not every volley (see TURRET_FIRE).
 _turret_firing = {}
+# s61: barrel direction each engaged turret's rounds fly along (set by the AI loop, lead included;
+# absent = not firing) and when its weapon is next ready (TURRET_PROJECTILES).
+_turret_aim_dir = {}
+_turret_next_fire = {}
 
 # ── s45 client-driven shot despawn ───────────────────────────────────────────────
 # A server-spawned NetPersistentShot (torpedo/rocket) doesn't simulate its own flight on
@@ -2391,6 +2487,7 @@ def _turret_ai_loop():
                        and (now - c.deploy_t) >= TURRET_SPAWN_GRACE]   # respawn grace
         if not players:
             # No targets: cease fire on any turret still firing (don't leave +0x170 stuck on).
+            _turret_aim_dir.clear()
             if TURRET_FIRE:
                 for tnid in list(_turret_firing):
                     if _turret_firing.get(tnid):
@@ -2403,7 +2500,7 @@ def _turret_ai_loop():
             with _turret_lock:
                 if _turret_hp.get(tnid, 0.0) <= 0.0:
                     continue                       # destroyed turret doesn't fire
-            tpos, fac = t["pos"], t["faction"]
+            tpos, fac = t["pivot"], t["faction"]   # s61b: aim/range/LOS from the barrel pivot
             best = None
             best_d = None
             outward = t.get("outward")
@@ -2429,11 +2526,24 @@ def _turret_ai_loop():
                         continue                   # hull between mount and player
                 if best_d is None or d < best_d:
                     best_d, best, best_pos = d, c, ppos
+            aim_pos = None
+            if best is not None:
+                aim_pos = best_pos
+                if TURRET_LEAD:
+                    # s61: lead the target like the retail AI. The client's own rounds fly down
+                    # this barrel, so the visible bullets go where the simulated ones do.
+                    aim_pos = turret_ballistics.lead_point(tpos, best_pos, _ship_vel(best),
+                                                           TURRET_WEAPONS[t["type"]]["speed"])
+            aim_dir = turret_ballistics.direction(tpos, aim_pos) if aim_pos is not None else None
+            if aim_dir is None:
+                _turret_aim_dir.pop(tnid, None)
+            else:
+                _turret_aim_dir[tnid] = aim_dir
             if TURRET_AIM and best is not None:
                 # Swing the model to face the victim by streaming its orientation (+0x10c) every
                 # tick (fast => smooth track; world-space => broadcast; client slerps between).
                 _broadcast_all(repl_turret_orient(
-                    tnid, _aim_quat(tpos, best_pos, world_up=t.get("world_up"))))
+                    tnid, _aim_quat(tpos, aim_pos, world_up=t.get("world_up"))))
                 if TURRET_AIM_TARGET:   # also set the target ref (per-recipient) — full fire state
                     cur_key = best.rship
                     if _turret_target.get(tnid) != cur_key:
@@ -2449,7 +2559,7 @@ def _turret_ai_loop():
                     _broadcast_all(repl_turret_fireflag(tnid, want))
             if best is None:
                 continue
-            if do_damage:                          # server-auth damage, scaled by accuracy
+            if do_damage and not TURRET_PROJECTILES:   # s50 fallback: damage roll × accuracy
                 acc = _turret_accuracy(best_d, trange)
                 dmg = t["dps"] * dmg_dt * acc
                 apply_damage(best, dmg, best_pos, attacker=None)
@@ -2482,6 +2592,96 @@ def _turret_ai_loop():
                                 lambda n=snid: _broadcast_all(repl_destroy(n))).start()
         if do_damage:
             last_dmg_t = now
+
+# ── s61: turret projectile sim (see TURRET_PROJECTILES) ──────────────────────────────────
+_turret_rounds = turret_ballistics.RoundSim()   # owned by _turret_round_loop only
+
+def _ship_vel(c):
+    """World velocity of c's ship from its recent state samples (lead + the swept hit test)."""
+    with c.samples_lock:
+        samples = list(c.samples)
+    return turret_ballistics.estimate_velocity(samples, TURRET_VEL_WINDOW)
+
+def _ship_hit_radius(c):
+    """Turret-round hit sphere for c's ship: its collision hull radius + TURRET_ROUND_HIT_PAD."""
+    return SHIP_HIT_RADII.get(c.spec, TURRET_ROUND_HIT_RADIUS_DEFAULT) + TURRET_ROUND_HIT_PAD
+
+def _round_reach(t, aim_dir, reach):
+    """Clip a volley's flight at the first carrier hull along the barrel, so rounds don't pass
+    through ships (own hull: start past the mount, which sits on it)."""
+    if not (TURRET_LOS_MESH and _carrier_meshes):
+        return reach
+    tpos = t["pivot"]
+    own = NID_CARRIER if t["faction"] == 0 else NID_CARRIER2
+    for nid, mesh in _carrier_meshes.items():
+        skip = TURRET_LOS_SKIP if nid == own else 0.0
+        if skip >= reach:
+            continue
+        origin = tuple(tpos[i] + aim_dir[i] * skip for i in range(3))
+        if not turret_ballistics.ray_aabb_enters(origin, aim_dir, mesh.bounds[0], mesh.bounds[1],
+                                                 reach - skip):
+            continue
+        hit = mesh.raycast(origin, aim_dir, max_t=reach - skip)
+        if hit is not None:
+            reach = skip + hit
+    return reach
+
+def _turret_round_loop():
+    """s61: fire and fly turret rounds. Every engaged turret (aim in _turret_aim_dir) fires its
+    weapon's `count` rounds each shotPeriod along its barrel; rounds fly at spec speed until they
+    reach an enemy ship's hull sphere (-> damage at the impact point), a carrier hull, or their
+    range. A victim's hits are coalesced into one apply_damage per TURRET_HIT_FLUSH."""
+    period = 1.0 / TURRET_ROUND_HZ
+    last = time.monotonic()
+    pending = {}                        # victim -> [dmg, impact, rounds]
+    last_flush = stats_t = last
+    fired = landed = 0
+    while True:
+        time.sleep(period)
+        now = time.monotonic()
+        dt, last = min(now - last, 0.25), now
+        if not (COMBAT_ENABLED and SPAWN_TURRETS and TURRET_OFFENSIVE and TURRET_PROJECTILES):
+            _turret_rounds.clear()
+            pending.clear()
+            continue
+        for tnid, aim_dir in list(_turret_aim_dir.items()):
+            with _turret_lock:
+                if _turret_hp.get(tnid, 0.0) <= 0.0:
+                    continue
+            ready = _turret_next_fire.get(tnid, 0.0)
+            if now < ready:
+                continue
+            t = TURRETS[tnid]
+            w = TURRET_WEAPONS[t["type"]]
+            # weapon cooldown: hold the cadence while firing continuously, restart it after idle
+            _turret_next_fire[tnid] = (ready if now - ready < w["period"] else now) + w["period"]
+            reach = _round_reach(t, aim_dir, w["speed"] * w["life"])
+            dmg = t["dps"] * w["period"] / max(1, w["count"])    # t["dps"] if every round lands
+            _turret_rounds.fire(t["pivot"], aim_dir, w["speed"], reach, dmg, t["faction"], tnid,
+                                w["count"])
+            fired += w["count"]
+        if len(_turret_rounds):
+            with _clients_lock:
+                victims = [c for c in _clients if c.alive and c.deployed and _ship_pos(c)
+                           and (now - c.deploy_t) >= TURRET_SPAWN_GRACE]
+            targets = [(c, c.carrier_idx, _ship_pos(c), _ship_vel(c), _ship_hit_radius(c))
+                       for c in victims]
+            for c, _tnid, dmg, impact in _turret_rounds.step(dt, targets):
+                hit = pending.setdefault(c, [0.0, impact, 0])
+                hit[0] += dmg
+                hit[1] = impact
+                hit[2] += 1
+                landed += 1
+        if pending and now - last_flush >= TURRET_HIT_FLUSH:
+            for c, (dmg, impact, n) in pending.items():
+                apply_damage(c, dmg, impact, attacker=None)
+            pending.clear()
+            last_flush = now
+        if COMBAT_DIAG and now - stats_t >= 5.0:
+            if fired:
+                log(f"  [turret] rounds last {now - stats_t:.0f}s: {fired} fired, {landed} hit "
+                    f"({100.0 * landed / fired:.0f}%), {len(_turret_rounds)} in flight")
+            stats_t, fired, landed = now, 0, 0
 
 def _ray_sphere_hit(origin, direction, center, radius, max_range):
     """True if the ray from `origin` along `direction` passes within `radius` of `center`
@@ -3836,6 +4036,15 @@ def main():
 
     if SPAWN_TURRETS and TURRET_OFFENSIVE:
         threading.Thread(target=_turret_ai_loop, daemon=True).start()
+        if TURRET_PROJECTILES:
+            threading.Thread(target=_turret_round_loop, daemon=True).start()
+            log("[*] turret rounds: projectiles @ %gHz, lead %s, %s; hull radii for %d ships +%gu"
+                % (TURRET_ROUND_HZ, "on" if TURRET_LEAD else "off",
+                   ", ".join("%s %gu/s x%d every %gs reach %gu"
+                             % ("mg" if k == TURRET_TYPE_HEAVY else "laser", w["speed"],
+                                w["count"], w["period"], w["speed"] * w["life"])
+                             for k, w in TURRET_WEAPONS.items()),
+                   len(SHIP_HIT_RADII), TURRET_ROUND_HIT_PAD))
         log(f"[*] {_carrier_mesh_status}")
         log(f"[*] turret AI: {len(TURRETS)} turrets, range {TURRET_RANGE:.0f}, "
             f"{TURRET_DPS:.0f}/{TURRET_DPS_HANGAR:.0f} dps mg/laser, aim {TURRET_AIM_PERIOD}s")

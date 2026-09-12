@@ -72,7 +72,10 @@ authoritative game values to match**, not our current stub values.
 
 ### Turret behavior (Track E)
 - ⬜ **Target priority**: rockets/missiles **>** players **>** torpedoes (rockets = deliberate bait).
-- ⬜ **Lead only on linear motion** (non-linear flight = ~95% safe — the core dodge mechanic).
+- 🟡 **Lead only on linear motion** (non-linear flight = ~95% safe — the core dodge mechanic).
+  s61: turret rounds are server-simulated projectiles (`turret_ballistics.py`) aimed with a
+  one-step linear lead; damage only on a real hit. NEEDS GUI TEST (hit rate, balance via
+  `TURRET_DPS`/`MB_TURRET_ROUND_HIT_PAD`).
 - Layout confirm: 16 MG turrets (3×4 faces + 2×2 sides) + 4 interior **beam** turrets (anti-spawn-camp);
   reinforces the open per-bone TYPE work. Turrets don't respawn once destroyed.
 
