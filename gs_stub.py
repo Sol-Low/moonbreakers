@@ -30,6 +30,7 @@ import turret_ballistics
 import secondary_sim
 import match_stats
 import target_dummies
+import engine_quat
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -1001,13 +1002,9 @@ def parse_primary_burst(data, ship_nid, op=0x01):
         return None
 
 def quat_forward(q):
-    """Forward (local +Z) world vector from quat. Stream order assumed (w,x,y,z) since
-    the largest component (~0.918) is first. Convention is a guess -> tune via testing."""
-    w, x, y, z = q
-    fx = 2.0 * (x * z + w * y)
-    fy = 2.0 * (y * z - w * x)
-    fz = 1.0 - 2.0 * (x * x + y * y)
-    return (fx, fy, fz)
+    """World nose direction of an engine quaternion (x,y,z,w) — local -Y (s67 RE, see
+    engine_quat). The old (w,x,y,z) / +Z guess turned homing-missile updates the wrong way."""
+    return engine_quat.forward(q)
 
 def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
                        carrier_idx=0, flag=0):
@@ -2346,7 +2343,7 @@ class DummyClient(ClientState):
 
 def _dummy_pose(d, now):
     pos, heading = target_dummies.pose(d.pattern, d.anchor, now - _dummy_t0, toward=d.toward)
-    return pos, _quat_retarget((1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 1.0), heading)
+    return pos, engine_quat.facing(heading)
 
 def _respawn_dummy(d, now):
     """(Re)create a dummy's ship where its pattern has it now, on every synced player."""
@@ -2901,20 +2898,9 @@ def repl_update_shot(net_id, spec_idx, owner_nid, shooter_nid, target_nid, pos, 
     return p
 
 def _quat_retarget(q0, fwd0, fwd1):
-    """Shot quat q0 ((w,x,y,z), the order quat_forward reads) turned so its forward moves from unit
-    fwd0 to unit fwd1: rotation(fwd0 -> fwd1) ⊗ q0."""
-    axis = _cross(fwd0, fwd1)
-    n = math.sqrt(sum(v * v for v in axis))
-    if n < 1e-9:
-        return q0
-    half = math.acos(max(-1.0, min(1.0, sum(fwd0[i] * fwd1[i] for i in range(3))))) / 2.0
-    k = math.sin(half) / n
-    rw, rx, ry, rz = math.cos(half), axis[0] * k, axis[1] * k, axis[2] * k
-    w, x, y, z = q0
-    return (rw * w - rx * x - ry * y - rz * z,
-            rw * x + rx * w + ry * z - rz * y,
-            rw * y - rx * z + ry * w + rz * x,
-            rw * z + rx * y - ry * x + rz * w)
+    """Engine quat q0 (x,y,z,w) turned so its nose moves from unit fwd0 to unit fwd1 (s67: was a
+    (w,x,y,z) product, so steered missiles pointed nowhere near their travel)."""
+    return engine_quat.retarget(q0, fwd0, fwd1)
 
 def _secondary_target(shooter, nid):
     """The lock target a firer named in its shot event (its own view: an enemy's rship or a turret

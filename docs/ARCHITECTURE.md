@@ -195,6 +195,9 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   retrievals, flag returns, flag captures (UI `FUN_00526d30`; client Score = Σ slot × spec
   weight, `FUN_0047b220`). Pushed on every event and on join, both modes. MCO op1 text =
   centre-screen toast only (`MB_SCOREBOARD_TOAST=1`).
+- Quaternions (s67): zu::Quatf = (x,y,z,w); an object's nose = local **−Y** (forward =
+  `FUN_0042cf00` negate ∘ `FUN_007a62c0` rotated +Y; turret barrels, ship guns, shots). Use
+  `engine_quat.forward/retarget/facing` — the old `quat_forward` (w,x,y,z)/+Z guess was wrong.
 - Target dummies (s66): `DummyClient` = ClientState with a null socket, fixed slots 40+ (rplayer
   90+ / rship 91+), samples from `target_dummies.pose()` → normal relay emitter, joiner intro,
   damage, health, respawn. Ownerless ships are invisible, so each dummy owns a remote Player.
