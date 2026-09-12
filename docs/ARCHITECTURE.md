@@ -171,7 +171,8 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   hits. gs_stub re-fires the same rounds (`turret_ballistics.RoundSim`, 30 Hz swept-sphere vs
   ship collision-hull radius ×2.0 + pad, clipped at carrier hulls) and damages on contact;
   aim leads linearly (t = dist / shot speed, like retail). `MB_TURRET_PROJECTILES=0` = old
-  s50 dps×accuracy roll.
+  s50 dps×accuracy roll. Aim/fire origin = barrel pivot `turret+0x164` = mount pos + mount
+  quat × (0, 0, 26.12) (base model `Link` point ×2 scene scale), not the mount pos (s61b).
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one

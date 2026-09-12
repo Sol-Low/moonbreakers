@@ -1719,6 +1719,22 @@ def _load_ship_hit_radii(specs_dir=SPECS_DIR):
     return out
 SHIP_HIT_RADII = _load_ship_hit_radii()
 
+# s61b: the barrel PIVOT the client aims and fires from is NOT the mount position. Turret tick
+# FUN_005693c0 sets +0x164 = +0x158 (mount pos) + rotate(+0xfc mount orient, turretSpec+0xa0),
+# and turretSpec+0xa0 (loader FUN_004ede40) = the base model's "Link" attach point × model
+# matrix × the 2.0 scene scale: Turret_Base_Govt/Pirate.papa Link (-0.014, 13.06, -0.005)
+# through the Y-up->Z-up axis swap = (0.005, 0.014, 13.06) × 2. Same ×2 check on the carrier:
+# bone turret_45_-5_5_pt_hangar (131.923 - 7.773, -169.711, -15.019) × 2 = (248.30, -339.42,
+# -30.04) = CARRIER_TURRETS_GOV[0]. Aiming from the mount put every barrel ~26u "above" its
+# target along the mount's up axis, so the client's rounds flew over the ship.
+TURRET_PIVOT_LOCAL = ((0.010, 0.028, 26.120) if os.environ.get("MB_TURRET_PIVOT", "1") != "0"
+                      else (0.0, 0.0, 0.0))
+
+def _turret_pivot(pos, orient):
+    """World barrel pivot (client turret+0x164) for a mount at `pos` with mount quat `orient`."""
+    off = _qrot(orient, TURRET_PIVOT_LOCAL)
+    return (pos[0] + off[0], pos[1] + off[1], pos[2] + off[2])
+
 def _turret_world_up(ox, oz):
     """Per-turret up reference for _aim_quat's roll constraint. The 4 side-mounted turrets sit on
     the vertical side walls (|X|≈450, Z≈0); their base-plate up is the wall normal (±X), not world
@@ -1762,6 +1778,7 @@ def _build_turret_registry():
         for (ox, oy, oz), q in zip(offs, oris):
             hangar = _turret_is_hangar(oy)
             reg[nid] = {"pos": (cx + ox, cy + oy, cz + oz), "faction": faction, "orient": q,
+                        "pivot": _turret_pivot((cx + ox, cy + oy, cz + oz), q),
                         "world_up": _turret_world_up(ox, oz),
                         "type": TURRET_TYPE_HANGAR if hangar else TURRET_TYPE_HEAVY,
                         "indestructible": hangar,
@@ -2483,7 +2500,7 @@ def _turret_ai_loop():
             with _turret_lock:
                 if _turret_hp.get(tnid, 0.0) <= 0.0:
                     continue                       # destroyed turret doesn't fire
-            tpos, fac = t["pos"], t["faction"]
+            tpos, fac = t["pivot"], t["faction"]   # s61b: aim/range/LOS from the barrel pivot
             best = None
             best_d = None
             outward = t.get("outward")
@@ -2594,7 +2611,7 @@ def _round_reach(t, aim_dir, reach):
     through ships (own hull: start past the mount, which sits on it)."""
     if not (TURRET_LOS_MESH and _carrier_meshes):
         return reach
-    tpos = t["pos"]
+    tpos = t["pivot"]
     own = NID_CARRIER if t["faction"] == 0 else NID_CARRIER2
     for nid, mesh in _carrier_meshes.items():
         skip = TURRET_LOS_SKIP if nid == own else 0.0
@@ -2640,7 +2657,7 @@ def _turret_round_loop():
             _turret_next_fire[tnid] = (ready if now - ready < w["period"] else now) + w["period"]
             reach = _round_reach(t, aim_dir, w["speed"] * w["life"])
             dmg = t["dps"] * w["period"] / max(1, w["count"])    # t["dps"] if every round lands
-            _turret_rounds.fire(t["pos"], aim_dir, w["speed"], reach, dmg, t["faction"], tnid,
+            _turret_rounds.fire(t["pivot"], aim_dir, w["speed"], reach, dmg, t["faction"], tnid,
                                 w["count"])
             fired += w["count"]
         if len(_turret_rounds):
