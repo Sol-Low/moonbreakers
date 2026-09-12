@@ -363,6 +363,34 @@ class Matches(unittest.TestCase):
         self.assertIsNone(self.s._one("SELECT ended_at FROM match WHERE id=?", (mid,))[0])
 
 
+class MatchScore(unittest.TestCase):
+    # Verbatim from media/roids/specs/scoring/capture_the_flag.json
+    CTF = {"xpBase": 100.0, "xpPerShipKill": 0.5, "xpPerShipKillAssist": 0.5,
+           "xpPerTurretKill": 0.25, "xpPerFlagPickup": 1.5, "xpPerFlagKill": 0.75,
+           "xpPerFlagRetrivial": 1.0, "xpPerFlagReturn": 0.25, "xpPerFlagCapture": 2.0,
+           "xpBonusForPlaying": 5.0, "xpBonusForWinning": 5.0, "xpBonusPerMinuteRemaining": 0.0}
+    CA = {"xpBase": 100.0, "xpPerShipKill": 0.25, "xpPerCarrierKill": 3.0,
+          "xpPerTurretKill": 1.5, "xpPerTorpedoKill": 1.0, "xpPerTorpedoSuccess": 2.0,
+          "xpBonusForPlaying": 5.0, "xpBonusForWinning": 5.0, "xpBonusPerMinuteRemaining": 1.0}
+
+    def test_ctf_one_capture_win(self):
+        self.assertEqual(mbdata.match_score(self.CTF, {"flag_caps": 1}, won=True), 1200)
+
+    def test_ctf_loss_with_events(self):
+        s = mbdata.match_score(self.CTF, {"kills": 2, "flag_returns": 4, "bogus": 9}, won=False)
+        self.assertEqual(s, 100 * (5 + 2 * 0.5 + 4 * 0.25))
+
+    def test_ca_win_with_time_bonus(self):
+        s = mbdata.match_score(self.CA, {"carrier_kills": 1, "torpedo_hits": 3}, won=True,
+                               minutes_remaining=2.5)
+        self.assertEqual(s, 100 * (5 + 5 + 2.5 + 3 + 6))
+        # Losers get no time bonus; missing keys count as 0.
+        self.assertEqual(mbdata.match_score(self.CA, {}, won=False, minutes_remaining=9), 500)
+
+    def test_empty_spec(self):
+        self.assertEqual(mbdata.match_score({}, {"kills": 5}, won=True), 0)
+
+
 class ShipProgress(unittest.TestCase):
     def test_roundtrip(self):
         s = mem_store(); p = s.player_for_steam(SID)

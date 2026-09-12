@@ -124,6 +124,44 @@ def parse_steam_ticket(ticket_hex: str) -> Optional[SteamTicket]:
     return SteamTicket(steam_id=str(steam_id), gen_time=gen, app_id=app_id)
 
 
+# ── Match scoring (media/roids/specs/scoring/<mode>.json) ────────────────────────
+# The original scoring spec is a table of per-event multipliers on `xpBase` (100).
+# The community guide's bounty figures (250/500/1000 Cred at 500/800/1500 score) are
+# exactly xpBounty/xpThreshold × xpBase, so Cred earned == match score in these units.
+SCORING_EVENTS = {           # counter name -> spec key
+    "kills":            "xpPerShipKill",
+    "assists":          "xpPerShipKillAssist",
+    "carrier_kills":    "xpPerCarrierKill",
+    "turret_kills":     "xpPerTurretKill",
+    "torpedo_kills":    "xpPerTorpedoKill",
+    "torpedo_hits":     "xpPerTorpedoSuccess",
+    "flag_pickups":     "xpPerFlagPickup",
+    "flag_kills":       "xpPerFlagKill",
+    "flag_retrievals":  "xpPerFlagRetrivial",   # sic (spec spelling)
+    "flag_returns":     "xpPerFlagReturn",
+    "flag_caps":        "xpPerFlagCapture",
+}
+
+
+def match_score(scoring: dict, counters: dict, won: bool, played: bool = True,
+                minutes_remaining: float = 0.0) -> int:
+    """Score (= Cred) for one player from a scoring spec dict and event counters.
+    Unknown counters are ignored; missing spec keys count as 0. High-value-target
+    bounties (per-life streaks) are not modelled here."""
+    base = float(scoring.get("xpBase", 100.0))
+    total = 0.0
+    for name, key in SCORING_EVENTS.items():
+        n = counters.get(name, 0) or 0
+        if n:
+            total += float(scoring.get(key, 0.0)) * float(n)
+    if played:
+        total += float(scoring.get("xpBonusForPlaying", 0.0))
+    if won:
+        total += float(scoring.get("xpBonusForWinning", 0.0))
+        total += float(scoring.get("xpBonusPerMinuteRemaining", 0.0)) * max(0.0, minutes_remaining)
+    return int(round(base * total))
+
+
 # ── Rows ─────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class Player:

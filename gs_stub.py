@@ -2396,11 +2396,28 @@ def _declare_winner(team):
                                   team1=TEAM1_FACTION, team2=TEAM2_FACTION))
     _record_match(team)
 
+def _load_scoring_spec():
+    """Per-mode scoring table from media/roids/specs/scoring/<mode>.json (sibling of
+    the ships spec dir). Multipliers on xpBase=100; Cred earned == score."""
+    name = {MODE_CARRIER_ASSAULT: "carrier_assault",
+            MODE_CAPTURE_THE_FLAG: "capture_the_flag"}.get(GAME_MODE, "default")
+    path = os.path.join(os.path.dirname(SPECS_DIR.rstrip("/")), "scoring", f"{name}.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        log(f"  [stats] scoring spec {path} unavailable ({e}); using built-in defaults")
+        return {"xpBase": 100.0, "xpBonusForPlaying": 5.0, "xpBonusForWinning": 5.0,
+                "xpPerFlagCapture": 2.0, "xpPerShipKill": 1.0}
+
+SCORING_SPEC = _load_scoring_spec()
+
 def _record_match(winner_team):
-    """Persist the match outcome for every identified player (matches/wins/losses +
-    CTF captures roll up into lifetime stats). No currency rewards yet — the scoring
-    formula is still open (ROADMAP Track B); add a `rewards=` list here when it lands.
-    Never lets a DB problem disturb the match-end wire."""
+    """Persist the match outcome for every identified player and pay Cred = match
+    score per the mode's scoring spec (play + win bonuses, flag captures; kill/assist/
+    turret/torpedo counters are 0 until Track A tracks them). Rolls matches/wins/
+    losses/score (+flag_caps) into lifetime stats. Never lets a DB problem disturb
+    the match-end wire."""
     try:
         with _clients_lock:
             present = [c for c in _clients if c.player_id is not None]
@@ -2409,11 +2426,20 @@ def _record_match(winner_team):
         mode = {MODE_CARRIER_ASSAULT: "CA", MODE_CAPTURE_THE_FLAG: "CTF"}.get(
             GAME_MODE, str(GAME_MODE))
         mid = STORE.match_start(mode)
-        STORE.match_end(mid, winner_team, players=[
-            {"player_id": c.player_id, "team": c.carrier_idx, "ship_id": c.spec,
-             "extra": ({"flag_caps": c.captures}
-                       if GAME_MODE == MODE_CAPTURE_THE_FLAG else None)}
-            for c in present])
+        players, rewards = [], []
+        for c in present:
+            won = winner_team is not None and c.carrier_idx == winner_team
+            counters = {"flag_caps": c.captures} if GAME_MODE == MODE_CAPTURE_THE_FLAG else {}
+            score = mbdata.match_score(SCORING_SPEC, counters, won)
+            players.append({"player_id": c.player_id, "team": c.carrier_idx,
+                            "ship_id": c.spec, "score": score,
+                            "extra": counters or None})
+            if score > 0:
+                rewards.append({"player_id": c.player_id, "currency": mbdata.CUR_CRED,
+                                "delta": score, "reason": "match_win" if won else "match_play"})
+            log(f"  [stats] {c.name}: {'WIN' if won else 'loss'} counters={counters} "
+                f"-> score/Cred +{score}")
+        STORE.match_end(mid, winner_team, players=players, rewards=rewards)
         log(f"  [stats] match {mid} ({mode}) recorded for {len(present)} player(s), "
             f"winner team {winner_team}")
     except Exception as e:
