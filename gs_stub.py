@@ -3536,6 +3536,9 @@ VOTE_MODES   = tuple(int(m) for m in os.environ.get("MB_VOTE_MODES", "0,1,2").sp
 ROTATE_ON_REMATCH = os.environ.get("MB_ROTATE", "1") != "0"
 LEVEL_SWAP   = os.environ.get("MB_LEVEL_SWAP", "1") != "0"   # rebuild skybox + rocks for the new level
 SKYBOX_SWAP  = os.environ.get("MB_SKYBOX_SWAP", "1") != "0"  # re-create the Skybox (destroy+create)
+SKYBOX_GAP   = float(os.environ.get("MB_SKYBOX_GAP", "1.0"))  # s69: seconds from destroy to create
+NID_SKYBOX_BASE = 900          # s69: a rebuilt level's Skybox gets a fresh net_id 900, 901, ... 999
+_sky_nid = NID_SKYBOX          # net_id of the Skybox every synced client has (guarded by _world_lock)
 PHASE_LOBBY, PHASE_MATCH, PHASE_POST = 2, 3, 4
 SPECS_ROOT = os.path.dirname(SPECS_DIR.rstrip("/"))
 _RETAIL_LEVELS = (             # levels.json order — used only if the specs can't be read
@@ -3628,30 +3631,49 @@ def _rock_layout(level_idx):
         nid += 1
     return out
 
-def _world_diff_msgs(old, new):
-    """Messages that turn a world built for (mode, level) `old` into `new`."""
+def _next_sky_nid(nid):
+    """A fresh Skybox net_id for a rebuilt level: 900, 901, ... 999, then 900 again."""
+    if nid == NID_SKYBOX:
+        return NID_SKYBOX_BASE
+    return NID_SKYBOX_BASE + (nid - NID_SKYBOX_BASE + 1) % 100
+
+def _world_diff_msgs(old, new, old_sky=NID_SKYBOX, new_sky=NID_SKYBOX):
+    """Messages that turn a world built for (mode, level) `old` into `new`. When the Skybox net_id
+    changes, the old Skybox is destroyed FIRST and the new level's Skybox is created LAST.
+    s69: re-creating nid 2 right after destroying it left clients with a black sky (GUI test: only
+    the client that went through the swap). Retail never did that: each match builds a new level
+    object whose Skybox gets a fresh net_id (FUN_0045ccf0 -> FUN_0055b140 with id -1), and the old
+    level (and its Skybox) died at lobby start, a whole lobby earlier."""
     (old_mode, old_level), (new_mode, new_level) = old, new
     old_flags = old_mode == MODE_CAPTURE_THE_FLAG
     new_flags = new_mode == MODE_CAPTURE_THE_FLAG
-    msgs = []
+    swap_sky = new_sky != old_sky
+    msgs = [repl_destroy(old_sky)] if swap_sky else []
     if old_flags and not new_flags:
         msgs += [repl_destroy(fnid) for fnid in sorted(FLAGS)]
     if new_level != old_level:
-        if SKYBOX_SWAP:
-            msgs += [repl_destroy(NID_SKYBOX),
-                     repl_create_skybox(NID_SKYBOX, LEVELS[new_level]["skybox"] or "starcube3")]
         msgs += [repl_destroy(nid) for nid, _ in _rock_layout(old_level)]
         msgs += [m for _, m in _rock_layout(new_level)]
     if new_flags and not old_flags:
         msgs += [repl_create_flag(fnid, team=FLAGS[fnid]["team"], pos=FLAGS[fnid]["pos"])
                  for fnid in sorted(FLAGS)]
+    if swap_sky:
+        msgs.append(repl_create_skybox(new_sky, LEVELS[new_level]["skybox"] or "starcube3"))
     return msgs
+
+def _send_world_diff(send, msgs, sky_swapped):
+    """Send a world diff; a swapped Skybox's create (always last) goes SKYBOX_GAP s after the rest."""
+    for m in (msgs[:-1] if sky_swapped else msgs):
+        send(m)
+    if sky_swapped:
+        time.sleep(SKYBOX_GAP)
+        send(msgs[-1])
 
 def _apply_vote_to_world(mode, level):
     """Match start: switch the shared world to the voted mode + level on every client."""
-    global _built, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
+    global _built, _sky_nid, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
     with _world_lock:
-        old = _built
+        old, old_sky = _built, _sky_nid
         new = (mode, level if LEVEL_SWAP else old[1])
         if new == old:
             return
@@ -3660,12 +3682,14 @@ def _apply_vote_to_world(mode, level):
             SPAWN_FLAGS = mode == MODE_CAPTURE_THE_FLAG
             SCORING_SPEC = _load_scoring_spec()
             _reset_flags()
-        msgs = _world_diff_msgs(old, new)
-        _built = new
-        for m in msgs:
-            _broadcast_all(m)
+        new_sky = _next_sky_nid(old_sky) if SKYBOX_SWAP and new[1] != old[1] else old_sky
+        msgs = _world_diff_msgs(old, new, old_sky, new_sky)
+        _built, _sky_nid = new, new_sky
+        # still under _world_lock: a joiner's catch-up waits until the Skybox create went out
+        _send_world_diff(_broadcast_all, msgs, new_sky != old_sky)
+    sky = f", skybox nid {old_sky} -> {new_sky}" if new_sky != old_sky else ""
     log(f"  [lobby] world: {_mode_name(old[0])} on {_level_name(old[1])} -> "
-        f"{_mode_name(new[0])} on {_level_name(new[1])} ({len(msgs)} msgs)")
+        f"{_mode_name(new[0])} on {_level_name(new[1])} ({len(msgs)} msgs{sky})")
 
 def _mco_state(state, winner=-1, timer=300.0):
     """MCO world-state carrying the lobby's next mode + level and their veto counts."""
@@ -4363,8 +4387,9 @@ def handle(conn, addr):
         # resolve -> no cubemap + no scene lights (black + very dark). 2026-06-04.
         with _world_lock:
             built_at_join = _built               # s68: the voted mode + level this world is built for
-        sky_msg = repl_create_skybox(NID_SKYBOX, LEVELS[built_at_join[1]]["skybox"] or "starcube3")
-        log(f"  [repl] creating Skybox net_id={NID_SKYBOX}: {sky_msg.hex()}")
+            sky_at_join = _sky_nid               # s69: the current Skybox's net_id
+        sky_msg = repl_create_skybox(sky_at_join, LEVELS[built_at_join[1]]["skybox"] or "starcube3")
+        log(f"  [repl] creating Skybox net_id={sky_at_join}: {sky_msg.hex()}")
         send_msg(conn, sky_msg)
 
         # ---- CORRECTED ORDER 2026-05-30 (so the ship-select menu can populate) ----
@@ -4514,9 +4539,10 @@ def handle(conn, addr):
         with _world_lock:
             with _clients_lock:
                 cl.synced = True
-            if _built != built_at_join:          # s68: a vote rebuilt the world while this client joined
-                for m in _world_diff_msgs(built_at_join, _built):
-                    send_msg(conn, m)
+            if (_built, _sky_nid) != (built_at_join, sky_at_join):   # s68: rebuilt during the join
+                _send_world_diff(lambda m: send_msg(conn, m),
+                                 _world_diff_msgs(built_at_join, _built, sky_at_join, _sky_nid),
+                                 _sky_nid != sky_at_join)
 
         # Step 7: MCO world-state. The HumanUI screen state machine expects the
         # phase progression Idle->Lobby->Match (each transition fires

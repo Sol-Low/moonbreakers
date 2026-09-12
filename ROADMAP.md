@@ -178,10 +178,13 @@ Make a session survive normal play.
   the shared lobby starts on >59% Ready or `MB_LOBBY_SECS` (120), the voted CA↔CTF + level is
   applied at match start, and each match end rolls a new mode + level like retail (`MB_ROTATE`,
   `MB_VOTE_MODES`, `MB_LEVEL`). GUI-tested: veto system works (2026-09-12).
-- ✅ **Skyboxes (s68 GUI report).** Reported broken right after the lobby-veto change, then
-  working again in the next GUI session (2026-09-12) with no code change. If it recurs, suspects:
-  the Skybox destroy + create on a level swap (`MB_SKYBOX_SWAP=0` skips it) or the per-level
-  cubemaps (rock-field → `starcube4`).
+- 🟡 **Skyboxes after a level change (s68 report, s69 fix).** Black sky on every client that went
+  through a level swap; a client that (re)joined afterwards was fine (s69 GUI test: one of two
+  clients black after the rotation to Broadsides). Cause: gs_stub destroyed Skybox nid 2 and
+  re-created nid 2 in the same burst. Retail gives each level's Skybox a fresh net_id
+  (`FUN_0045ccf0` → `FUN_0055b140`, id −1) and kills the old level at lobby start. Fix: the rebuilt
+  Skybox gets nid 900, 901, … and is created `MB_SKYBOX_GAP` (1 s) after the destroy. NEEDS GUI
+  TEST (play past a level rotation with two clients).
 - ⬜ **Retail level layouts.** Only the rock-field slab mirrors its retail recipe; broken-moon and
   broadsides rock fields are provisional (`LEVEL_ROCKS`). Decode `FUN_0045ce80` / `FUN_0045fb20`
   (rock batches `FUN_00460b10`: count, box half-extents, type filter, spin; carriers

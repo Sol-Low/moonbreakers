@@ -92,7 +92,7 @@ Routing of submsgs: on a pure client, `[2][nid][op]` goes to the object's
 **clientProcessMessage** (Ship vtable slot 6 @0x533ab0). gs_stub *receives* the
 client's serverProcessMessage traffic (slot 7 @0x5339f0) on the same channel.
 
-**Net-id allocation (gs_stub):** MCO 0, local Player 1, Skybox 2, Carriers 3/4,
+**Net-id allocation (gs_stub):** MCO 0, local Player 1, Skybox 2 (a rebuilt level's Skybox: 900–999, s69), Carriers 3/4,
 local Ship 5; remote players 10/12 (2000+slot scheme in places — check
 `gs_stub.py`), remote ships 11/13; shots 100+, rocks 200+, tracer ring 600+.
 Own ship is always nid 5 *from that client's perspective*; each client sees the
@@ -222,8 +222,12 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   the match starts on ready share > 0.59 or the 120 s timer, then the world is built from the
   level recipe + mode (`FUN_00495470`). Mode 1 = Search and Destroy (s69). gs_stub:
   `lobby_vote.py` rules + a shared lobby (`_lobby_check`); the voted mode/level is applied at
-  match start (CTF flags created/destroyed, Skybox destroy+create, rock field swap) and a
-  joiner mid-rebuild gets the diff (`_world_diff_msgs`).
+  match start (CTF flags created/destroyed, Skybox destroy + create under a fresh net_id, rock field swap) and a
+  joiner mid-rebuild gets the diff (`_world_diff_msgs`). Skybox swap (s69): destroying Skybox nid 2
+  and re-creating nid 2 in the same burst left every client that went through it with a black sky.
+  Retail gives each level's Skybox a fresh net_id (`FUN_0045ccf0` → `FUN_0055b140`, id −1) and
+  destroys the old level at lobby start; gs_stub now creates the new Skybox as nid 900, 901, … last,
+  `MB_SKYBOX_GAP` (1 s) after the destroy.
 - Match clock + win check (s69, `FUN_00493120`, server-only): Match(3) = SetPhase(3, 0), so the MCO
   timer is phase start − now (W+0x138 = W+0x130 + timer) and the HUD clock (`FUN_0044a290`) shows
   `FUN_00494a70` − elapsed = 900 s − elapsed in every mode. Timeout → the leader wins (CA carrier
