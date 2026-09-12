@@ -1,4 +1,5 @@
 """Unit tests for secondary_sim.py — run with:  python3 -m unittest discover -s tests -t ."""
+import math
 import os
 import sys
 import unittest
@@ -9,12 +10,12 @@ import secondary_sim as ss  # noqa: E402
 DT = 1.0 / 30
 
 
-def _run(sim, ships_at, duration, obstacle=None, dt=DT):
-    """Step `sim` until empty or `duration`; ships_at(t) gives the ship list at the END of a step."""
+def _run(sim, targets_at, duration, obstacle=None, dt=DT, locate=None, turn_hz=60.0):
+    """Step `sim` until empty or `duration`; targets_at(t) gives the target list at the END of a step."""
     events, t = [], 0.0
     while t < duration and len(sim):
         t += dt
-        events += sim.step(dt, ships_at(t), obstacle)
+        events += sim.step(dt, targets_at(t), obstacle, locate, turn_hz)
     return events
 
 
@@ -29,8 +30,8 @@ class FlightTest(unittest.TestCase):
         ev = _run(sim, lambda t: [("bomber", 1, (700.0, 0.0, 0.0), (0, 0, 0), 15.0)], 20)
         self.assertEqual(len(ev), 1)
         kind, shot, key, point, armed = ev[0]
-        self.assertEqual((kind, key, armed), ("ship", "bomber", True))
-        self.assertAlmostEqual(point[0], 675.0, places=6)      # 700 - (hull 15 + shot 10)
+        self.assertEqual((kind, key, armed), ("target", "bomber", True))
+        self.assertAlmostEqual(point[0], 675.0, places=6)      # 700 - (radius 15 + shot 10)
         self.assertAlmostEqual(shot.age, 6.75, places=6)
         self.assertEqual(len(sim), 0)
 
@@ -38,7 +39,7 @@ class FlightTest(unittest.TestCase):
         sim = ss.SecondarySim()
         _torpedo(sim)
         ev = _run(sim, lambda t: [("fighter", 1, (300.0, 0.0, 0.0), (0, 0, 0), 15.0)], 20)
-        self.assertEqual([(e[0], e[4]) for e in ev], [("ship", False)])   # 2.75 s < 5 s
+        self.assertEqual([(e[0], e[4]) for e in ev], [("target", False)])   # 2.75 s < 5 s
 
     def test_ship_that_flies_into_the_path_is_hit(self):
         # at fire time the ship is 337u off the torpedo's line — the old one-shot ray missed it
@@ -46,7 +47,7 @@ class FlightTest(unittest.TestCase):
         _torpedo(sim)
         ev = _run(sim, lambda t: [("crosser", 1, (700.0, -337.5 + 50.0 * t, 0.0),
                                    (0.0, 50.0, 0.0), 15.0)], 20)
-        self.assertEqual([(e[0], e[2]) for e in ev], [("ship", "crosser")])
+        self.assertEqual([(e[0], e[2]) for e in ev], [("target", "crosser")])
 
     def test_same_team_is_ignored(self):
         sim = ss.SecondarySim()
@@ -79,7 +80,7 @@ class FlightTest(unittest.TestCase):
         sim = ss.SecondarySim()
         sim.add(9, (0, 0, 0), (2000.0, 0, 0), life=5.0, arming=0.0, radius=8.0, team=0)
         ev = _run(sim, lambda t: [("ship", 1, (1500.0, 5.0, 0.0), (0, 0, 0), 10.0)], 5, dt=1.0)
-        self.assertEqual([e[0] for e in ev], ["ship"])
+        self.assertEqual([e[0] for e in ev], ["target"])
 
     def test_remove(self):
         sim = ss.SecondarySim()
@@ -89,13 +90,59 @@ class FlightTest(unittest.TestCase):
         self.assertEqual(len(sim), 0)
 
 
-class SplashTest(unittest.TestCase):
-    def test_radius_hull_and_team(self):
-        targets = [("far", 1, (0.0, 0.0, 600.0), 10.0),
-                   ("edge", 1, (0.0, 505.0, 0.0), 10.0),     # 505 <= 500 + hull 10
-                   ("near", 1, (450.0, 0.0, 0.0), 10.0),
-                   ("friend", 0, (10.0, 0.0, 0.0), 10.0)]
-        self.assertEqual(ss.splash_victims((0.0, 0.0, 0.0), 500.0, 0, targets), ["near", "edge"])
+class HomingTest(unittest.TestCase):
+    TARGET = (0.0, 800.0, 0.0)          # 90° off the launch heading
+
+    def _missile(self, turn):
+        sim = ss.SecondarySim()
+        sim.add(6, (0, 0, 0), (325.0, 0.0, 0.0), life=6.0, arming=0.0, radius=8.0, team=0,
+                target="victim", turn=turn)
+        return sim
+
+    def _targets(self, t):
+        return [("victim", 1, self.TARGET, (0, 0, 0), 15.0)]
+
+    def test_turn_toward_is_capped(self):
+        out = ss.turn_toward((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.5)
+        self.assertAlmostEqual(math.acos(out[0]), 0.5, places=9)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in out)), 1.0, places=9)
+        self.assertEqual(ss.turn_toward((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 2.0), (0.0, 1.0, 0.0))
+
+    def test_tracking_missile_homes_onto_an_off_axis_target(self):
+        sim = self._missile(turn=0.06)                          # tracking_missile rotationRate
+        ev = _run(sim, self._targets, 7, locate=lambda k: self.TARGET)
+        self.assertEqual([(e[0], e[2]) for e in ev], [("target", "victim")])
+
+    def test_without_turn_it_flies_dumbfire(self):
+        sim = self._missile(turn=0.0)
+        ev = _run(sim, self._targets, 7, locate=lambda k: self.TARGET)
+        self.assertEqual([e[0] for e in ev], ["expire"])
+
+    def test_lost_target_flies_straight(self):
+        sim = self._missile(turn=0.06)
+        ev = _run(sim, self._targets, 7, locate=lambda k: None)
+        self.assertEqual([e[0] for e in ev], ["expire"])
+
+    def test_steered_flag_and_constant_speed(self):
+        sim = self._missile(turn=0.06)
+        sim.step(DT, self._targets(DT), locate=lambda k: self.TARGET)
+        shot = sim.shots[6]
+        self.assertTrue(shot.steered)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in shot.vel)), 325.0, places=6)
+        self.assertGreater(shot.vel[1], 0.0)
+
+
+class BlastTest(unittest.TestCase):
+    def test_falloff_and_team(self):
+        targets = [("far", 1, (0.0, 0.0, 600.0)),
+                   ("edge", 1, (0.0, 499.0, 0.0)),
+                   ("near", 1, (100.0, 0.0, 0.0)),
+                   ("outside", 1, (0.0, 500.0, 0.0)),        # d == R -> no damage
+                   ("friend", 0, (10.0, 0.0, 0.0))]
+        got = ss.blast_victims((0.0, 0.0, 0.0), 500.0, 0, targets)
+        self.assertEqual([k for k, _ in got], ["near", "edge"])
+        self.assertAlmostEqual(got[0][1], 0.8)
+        self.assertAlmostEqual(got[1][1], 0.002)
 
 
 if __name__ == "__main__":

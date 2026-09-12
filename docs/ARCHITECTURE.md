@@ -164,7 +164,22 @@ interpolation does not exist — so the server must feed it a sample every frame
 Server-authoritative; gs_stub owns HP in Python (`SHIP_HP` from the 36 ship spec
 JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 - Primary: client reports target — `[2][rship_nid][01]` → `apply_damage(victim)`.
-- Secondary: op7/shot-event → spawn torpedo (`NetPersistentShot`) + ray-sphere test.
+- Secondary: shot-event `[2][ship][02]` → spawn `NetPersistentShot` (straight line from create
+  pos/vel on every client; client `[4][nid]` = lifetime expiry only). s62: gs_stub flies it
+  (`secondary_sim.SecondarySim`, 30 Hz swept vs ship hull + shot collision radius, enemy
+  carrier mesh, live turrets) → armed (age ≥ `armingTime`) = shot op1 detonation; unarmed =
+  `[3]` fizzle. Retail damage (collision `FUN_00557710` → blast `FUN_00556700`; Ship
+  takeDamage `FUN_00533fd0`): the thing hit takes spec `damage` (torpedo 2,000,000), then
+  every enemy centre within R = `explosionRadius` takes `damage × explosionDamageMultiplier ×
+  (R−d)/R` unless a hull blocks the ray; each ship hit = `max(amount, hp ×
+  bonusDamagePercent)`; armed torpedo on a carrier hull = raw damage. Homing (shot tick
+  `FUN_00557a00`, **server-only** branch): turn ≤ `rotationRate` rad per server tick toward
+  the target, vel = heading × `desiredSpeed`; gs_stub steers and pushes shot UPDATEs
+  (create payload minus objtype; Deserialize re-applies pos/orient/vel/target). Shot spec
+  offsets: damage +0x08, rotationRate +0x90, desiredSpeed +0x94, explosionDamageMultiplier
+  +0x9c, explosionRadius +0xa0, bonusDamagePercent +0xa8; weapon spec requiresLockOn +0x31,
+  lockOnDelay +0x34, lockOnRange +0x38. Knobs: `MB_SECONDARY_SIM=0` (old fire-time ray),
+  `MB_MISSILE_TURN_HZ` (assumed 60), `MB_MISSILE_UPDATE_HZ`, `MB_SECONDARY_DIRECT_CAP`.
 - Turrets (s61): the client fires the turret's own `Simulated` rounds while `turret+0x170`
   is set (`FUN_005693c0`: along the streamed barrel orient `+0x10c`, ±0.01 rad pitch/yaw
   jitter `DAT_00925f8c`, spec `desiredSpeed`/`shotLifetime`/`shotPeriod`) and never reports

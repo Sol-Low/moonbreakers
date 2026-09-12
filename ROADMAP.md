@@ -125,9 +125,12 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   mamba ≈ 2 s sustained — hot; tune the scale.
 - ✅ **Per-ship secondary weapons (s42).** Weapon spec jsons carry explicit `shot.poolID`;
   `SHIP_WEAPONS` maps each ship → its real secondary (pool/speed/lifetime/damage). Mamba
-  fires rockets, bombers nukes, heavies tracking missiles. 🟡 remaining: no homing behavior
-  (lock-on missiles fly dumbfire), cobra beam secondary is `Simulated` → damage-only,
-  and hits are still adjudicated hitscan-at-fire-time rather than simulating the projectile.
+  fires rockets, bombers nukes, heavies tracking missiles. 🟡 remaining: cobra beam secondary
+  is `Simulated` → damage-only. s62: secondaries are simulated projectiles
+  (`secondary_sim.py`) with retail rules — torpedoes detonate on what they reach (direct hit
+  = full spec damage), honour arming, blast with (R−d)/R falloff + hull line-of-sight; lock-on
+  missiles home server-side with course UPDATEs. NEEDS GUI TEST (esp. missile turn rate
+  `MB_MISSILE_TURN_HZ`, and whether clients glitch on shot UPDATEs).
 - 🟡 **Projectile despawn (s42).** Spent shots now destroyed via `[3][nid]` after the
   weapon's `shotLifetime` — rockets clean. BUT the nuke torpedo lingers ~15 s after its
   visual detonation (lifetime is 20 s): cap the TTL or destroy-on-detonate.
