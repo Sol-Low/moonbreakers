@@ -43,8 +43,10 @@ authoritative game values to match**, not our current stub values.
 ### New combat mechanics (Track A)
 - ⬜ **Per-weapon-class damage model.** MG = flat; **cannons & rockets scale** (cannon by
   target size/range, rocket ∝ target's current health). We use one flat `COMBAT_PRIMARY_SCALE`.
-- ⬜ **Kill credit / assist.** Last shot = kill; death within **30 s** of your damage = credit;
-  one assist + one claimer; ramming = no credit. Blocks Track B match rewards.
+- 🟡 **Kill credit / assist.** Last shot = kill; death within **30 s** of your damage = credit;
+  one assist + one claimer; ramming = no credit. s63: `match_stats.DamageLog` (last enemy
+  player to damage within 30 s = kill, previous = assist, friendly damage never credits).
+  NEEDS GUI TEST.
 - ⬜ **Bounty system** (thresholds above; HUD yellow triangle).
 - ⬜ **Rocket remote detonation** (same button launches & detonates). ⚠ Guide IDs this as the
   "pure virtual method" crash vector: short-lived spawnable + 2 players + latency — relevant to
@@ -58,8 +60,11 @@ authoritative game values to match**, not our current stub values.
   `ship-0x428-afterburner-mult` memory; field is dual-use with launch fling).
 
 ### Scoring engine + game modes
-- ⬜ **Per-event scoring ledger** (kills/assists/turret/objective) → scoreboard + draw resolution.
-  Shared dependency for win conditions AND Track B rewards. We have only CTF capture counters.
+- 🟡 **Per-event scoring ledger** (kills/assists/turret/objective) → scoreboard + draw resolution.
+  s63: `ClientState.stats` counters (kills, deaths, assists, turret/carrier/torpedo kills,
+  torpedo hits, flag pickups/retrievals/returns/caps/carrier kills) drive the Tab scoreboard
+  in BOTH modes (live score from the mode's scoring spec) and `_record_match` Cred.
+  NEEDS GUI TEST. Open: draw resolution, bounty streaks.
 - ⬜ **Search & Destroy mode** (third mode): first to **70 kills**, timeout→higher score;
   kill/assist **100**, turret **50**.
 - ⬜ **Carrier Assault scoring + carrier HP**: carrier dies to **15 armed torpedoes** (torpedo-only

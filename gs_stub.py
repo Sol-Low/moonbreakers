@@ -28,6 +28,7 @@ LOG = os.environ.get("MB_GS_LOG", os.path.join(_DATA_DIR, "gs_stub.log"))
 import mbdata
 import turret_ballistics
 import secondary_sim
+import match_stats
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -2162,6 +2163,8 @@ def _hit_shot(snid, shooter, dmg):
         _pending_carrier.pop(snid, None)
     _detonate_shot(snid)
     log(f"  [combat] {shooter.name} SHOT DOWN torpedo nid={snid} (fired by {firer.name})")
+    _stat(shooter, "torpedo_kills")                  # s63
+    _broadcast_scoreboard()
 
 _used_slots = set()                # slots currently in use; reused on disconnect so two
                                    # players always get slot0+slot1 -> gov+pirate (the slot
@@ -2226,6 +2229,7 @@ class ClientState:
         # ship's CREATE -> client crashes on an unknown net_id. Set True after MP sync.
         self.synced = False
         self.captures = 0          # CTF: flags this player personally carried home (Tab scoreboard)
+        self.stats = {}            # s63: match counters (mbdata.SCORING_EVENTS names + "deaths")
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
@@ -2323,6 +2327,8 @@ def _hit_turret(tnid, attacker, dmg):
     if not indestructible:
         _send_turret_health(tnid, hp)                    # s59: moves the HealthBar under it
     if dead:
+        _stat(attacker, "turret_kills")                  # s63
+        _broadcast_scoreboard()
         _broadcast_all(repl_turret_death(tnid))          # op1 = explosion FX
         if TURRET_DESTROY_WIRE:
             _broadcast_all(repl_destroy(tnid))           # [3][nid] = remove the model
@@ -2431,6 +2437,10 @@ def _hit_carrier(nid, attacker, dmg, impact):
     _send_carrier_health(nid, hp)
     log(f"  [carrier] {attacker.name} hit carrier {nid} -{dmg:.0f} "
         f"-> hp={max(hp,0.0):.0f}/{CARRIER_MAX_HP:.0f}{' DESTROYED' if dead else ''}")
+    _stat(attacker, "torpedo_hits")                     # s63: every armed torpedo on a hull
+    if dead:
+        _stat(attacker, "carrier_kills")
+    _broadcast_scoreboard()                             # CA header shows carrier health
     if dead:
         _broadcast_all(repl_carrier_death(nid))
         if not _match_over:
@@ -3090,6 +3100,8 @@ def apply_damage(victim, dmg, impact, attacker=None):
         return
     victim.hp -= dmg
     victim.last_damage_t = time.monotonic()
+    if attacker is not None and attacker is not victim:
+        _kill_log_record(victim, attacker)       # s63: kill / assist credit
     dead = victim.hp <= 0.0
     is_self = attacker is victim
     if COMBAT_ATTRIBUTION and attacker is not None:
@@ -3112,6 +3124,7 @@ def apply_damage(victim, dmg, impact, attacker=None):
     log(f"  [combat] {'SELF-' if is_self else ''}hit {victim.name} -{dmg:.0f} "
         f"-> hp={victim.hp:.0f}/{victim.max_hp:.0f}{' DEAD' if dead else ''}")
     if dead:
+        _credit_death(victim)                    # s63: before the flag drops / HP resets
         try:
             send_msg(victim.conn, repl_death(victim.ship_nid))
         except Exception as e:
@@ -3230,20 +3243,63 @@ def _ship_pos(c):
     point, which diverges hundreds of units from the hull)."""
     return c.last_render_pos or c.last_pos
 
-def _ctf_scoreboard_msg():
-    """Build the Tab/stat scoreboard text from the live standings: header = team totals,
-    one row per connected player (its personal capture count)."""
+# ── s63: in-match stats — kill credit, per-player counters, Tab scoreboard (both modes) ─────
+# Counters live on ClientState.stats under mbdata.SCORING_EVENTS names (+ "deaths"), so the live
+# Tab score and the end-of-match Cred (_record_match) come from the same numbers and the same
+# per-mode scoring spec. Kill credit: match_stats.DamageLog (last enemy player to damage a ship
+# within 30 s of its death = kill, the one before = assist).
+_kill_log = match_stats.DamageLog()
+_kill_log_lock = threading.Lock()
+
+def _stat(c, name, n=1):
+    if c is not None:
+        c.stats[name] = c.stats.get(name, 0) + n
+
+def _kill_log_record(victim, attacker):
+    if attacker.carrier_idx == victim.carrier_idx:
+        return                                   # no credit for friendly damage
+    with _kill_log_lock:
+        _kill_log.hit(victim, attacker, time.monotonic())
+
+def _credit_death(victim):
+    """Death + kill/assist (+ flag-carrier kill) counters for `victim` dying now."""
+    with _kill_log_lock:
+        killer, assist = _kill_log.credit(victim, time.monotonic())
+    _stat(victim, "deaths")
+    _stat(killer, "kills")
+    _stat(assist, "assists")
+    if killer is not None and any(fr.state == "carried" and fr.carrier is victim
+                                  for fr in _flags_rt.values()):
+        _stat(killer, "flag_kills")
+    log(f"  [stats] {victim.name} died: kill={killer.name if killer else '-'} "
+        f"assist={assist.name if assist else '-'}")
+    _broadcast_scoreboard()
+
+def _live_score(c):
+    """Score so far from the mode's scoring spec (no play/win bonus until the match ends)."""
+    return mbdata.match_score(SCORING_SPEC, c.stats, won=False, played=False)
+
+def _scoreboard_msg():
+    """Build the Tab/stat scoreboard: header = team standings (CTF captures, CA carrier health),
+    one row per connected player with live score and K/D/A plus mode columns."""
+    ctf = GAME_MODE == MODE_CAPTURE_THE_FLAG
     with _clients_lock:
-        players = [(c.name, c.carrier_idx, c.captures) for c in _clients if c.alive]
-    header = f"GOVERNMENT {_ctf_score[0]}    -    PIRATES {_ctf_score[1]}"
-    rows = [f"{n:<16}{'GOV' if t == 0 else 'PIR'}    captures {c}"
-            for n, t, c in sorted(players, key=lambda p: (p[1], -p[2], p[0]))]
+        players = [(c.name, c.carrier_idx, dict(c.stats), _live_score(c))
+                   for c in _clients if c.alive]
+    if ctf:
+        header = f"GOVERNMENT {_ctf_score[0]}    -    PIRATES {_ctf_score[1]}"
+    else:
+        with _carrier_lock:
+            hp = {CARRIERS[nid]["team"]: _carrier_hp.get(nid, 0.0) for nid in CARRIERS}
+        pct = lambda team: max(0.0, hp.get(team, 0.0)) / CARRIER_MAX_HP * 100.0
+        header = (f"GOVERNMENT carrier {pct(0):.0f}%    -    "
+                  f"PIRATES carrier {pct(1):.0f}%")
+    rows = match_stats.scoreboard_rows(players, ctf)
     return repl_mco_scoreboard(rows or ["(waiting for players)"], header)
 
 def _broadcast_scoreboard():
-    """Push the Tab scoreboard to every synced client (CTF only)."""
-    if SPAWN_FLAGS:
-        _broadcast_all(_ctf_scoreboard_msg())
+    """Push the Tab scoreboard to every synced client."""
+    _broadcast_all(_scoreboard_msg())
 
 def _declare_winner(team):
     """Broadcast the match-over MCO world-state so every client shows the result.
@@ -3293,11 +3349,15 @@ def _record_match(winner_team):
         players, rewards = [], []
         for c in present:
             won = winner_team is not None and c.carrier_idx == winner_team
-            counters = {"flag_caps": c.captures} if GAME_MODE == MODE_CAPTURE_THE_FLAG else {}
+            counters = {k: v for k, v in c.stats.items() if k in mbdata.SCORING_EVENTS}
             score = mbdata.match_score(SCORING_SPEC, counters, won)
+            extra = {k: v for k, v in counters.items() if k not in ("kills", "assists")}
             players.append({"player_id": c.player_id, "team": c.carrier_idx,
                             "ship_id": c.spec, "score": score,
-                            "extra": counters or None})
+                            "kills": c.stats.get("kills", 0),
+                            "deaths": c.stats.get("deaths", 0),
+                            "assists": c.stats.get("assists", 0),
+                            "extra": extra or None})
             if score > 0:
                 rewards.append({"player_id": c.player_id, "currency": mbdata.CUR_CRED,
                                 "delta": score, "reason": "match_win" if won else "match_play"})
@@ -3338,6 +3398,7 @@ def _flag_tick(now):
                     # `own`'s HUD score IS this flag's +0xC8 count (see repl_flag_score).
                     fr.captures += 1
                     cr.captures += 1                     # personal tally (Tab scoreboard)
+                    _stat(cr, "flag_caps")               # s63
                     _ctf_score[own] = fr.captures        # keep the log mirror in sync
                     log(f"  [ctf] CAPTURE! team {own} ({cr.name}) -> score "
                         f"{_ctf_score[0]}-{_ctf_score[1]}")
@@ -3359,6 +3420,8 @@ def _flag_tick(now):
             for c in ships:
                 if c.carrier_idx != fr.team and _dist2(_ship_pos(c), fr.home) < FLAG_PICKUP_RADIUS**2:
                     fr.state, fr.carrier = "carried", c
+                    _stat(c, "flag_pickups")             # s63: stolen from its base
+                    _broadcast_scoreboard()
                     log(f"  [ctf] flag {fr.nid} (team {fr.team}) PICKED UP by {c.name} "
                         f"(team {c.carrier_idx})")
                     break
@@ -3371,14 +3434,19 @@ def _flag_tick(now):
                 for c in ships:
                     d2 = _dist2(_ship_pos(c), fr.pos)
                     if c.carrier_idx == fr.team and d2 < FLAG_RETURN_RADIUS**2:
-                        returned = True; break
+                        returned = c; break                  # s63: who returned it
                     if c.carrier_idx != fr.team and d2 < FLAG_PICKUP_RADIUS**2:
                         fr.state, fr.carrier, picked = "carried", c, True
+                        _stat(c, "flag_retrievals")      # s63: grabbed out of space
+                        _broadcast_scoreboard()
                         log(f"  [ctf] flag {fr.nid} re-grabbed by {c.name}")
                         break
                 if returned or (not picked and now - fr.drop_t > FLAG_RETURN_SECS):
                     fr.state, fr.carrier, fr.pos = "base", None, fr.home
                     log(f"  [ctf] flag {fr.nid} (team {fr.team}) RETURNED to base")
+                    if returned:
+                        _stat(returned, "flag_returns")  # s63 (not on the auto-return timer)
+                        _broadcast_scoreboard()
 
         # Stream the flag's position. While carried it must update every frame to
         # follow the ship; at base/dropped a single update on the transition suffices,
@@ -3789,8 +3857,7 @@ def handle(conn, addr):
             # CTF Tab/stat scoreboard: now that this client is in the Match phase its
             # scoreboard UI (W+0x104) exists — push the current standings (and refresh
             # everyone so the new player's row appears).
-            if SPAWN_FLAGS:
-                _broadcast_scoreboard()
+            _broadcast_scoreboard()
 
         # Step 8 (optional): force ship deploy via op2. Disabled — let the in-game
         # ship-select UI / user drive the launch now that the menu should appear.
@@ -4324,6 +4391,10 @@ def handle(conn, addr):
                 _clients.remove(cl)
             _used_slots.discard(cl.slot)   # free the slot for reuse
             empty = not _clients
+        with _kill_log_lock:
+            _kill_log.forget(cl)           # s63: no kill credit to / from a player who left
+        if not empty:
+            _broadcast_scoreboard()        # s63: drop the leaver's Tab row for everyone else
         # If this client was carrying a flag, hand it off: drop it where they were so
         # the state machine can return/re-grab it (else it'd stay "carried" by a ghost).
         for fr in _flags_rt.values():

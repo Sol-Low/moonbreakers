@@ -188,6 +188,9 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   aim leads linearly (t = dist / shot speed, like retail). `MB_TURRET_PROJECTILES=0` = old
   s50 dps×accuracy roll. Aim/fire origin = barrel pivot `turret+0x164` = mount pos + mount
   quat × (0, 0, 26.12) (base model `Link` point ×2 scene scale), not the mount pos (s61b).
+- Stats (s63): per-player counters on `ClientState.stats` (mbdata.SCORING_EVENTS names +
+  deaths); kill credit via `match_stats.DamageLog`; Tab scoreboard = MCO submsg op1 free-text
+  rows (`repl_mco_scoreboard`) pushed on every event and on join, both modes.
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one
