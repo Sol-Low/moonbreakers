@@ -32,6 +32,7 @@ import match_stats
 import target_dummies
 import engine_quat
 import lobby_vote
+import upgrades
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -423,6 +424,47 @@ def _load_ship_weapons(specs_dir=SPECS_DIR):
     return table
 SHIP_WEAPONS = _load_ship_weapons()
 
+# ── s70: SHIP UPGRADES (upgrades.py) — the owner's upgrade levels scale the ship at spawn ─────────
+# The retail client computes a ship's 10 config floats as upgradeMult × spec (FUN_00532c60) from the
+# owner's inventory, but a pure client takes them from the Ship CREATE — so gs_stub applies the
+# owner's bought upgrades (ubernet_stub store -> mbdata item table) to every create of that ship
+# (own ship, remote copies, tube spawn) and to the server-owned max HP and regen. The missile /
+# torpedo / beam mults ride the create; the server secondary sim is unchanged.
+SHIP_UPGRADES = os.environ.get("MB_SHIP_UPGRADES", "1") != "0"
+
+def _load_upgrade_masks(specs_dir=SPECS_DIR):
+    """{config.ID: upgrade category bitmask} from each ship spec's config.upgrades."""
+    table = {}
+    for sf in glob.glob(os.path.join(specs_dir, "*_government.json")) \
+            + glob.glob(os.path.join(specs_dir, "*_pirates.json")):
+        try:
+            with open(sf) as f:
+                conf = json.load(f).get("config", {})
+            if conf.get("ID"):
+                table[conf["ID"]] = upgrades.ship_mask(conf.get("upgrades"))
+        except Exception:
+            pass
+    print(f"[cfg] loaded upgrade categories for {len(table)} ships")
+    return table
+SHIP_UPGRADE_MASK = _load_upgrade_masks()
+
+def _upgrade_mults(c, spec=None):
+    """{bit: multiplier} from c's bought upgrades for `spec` (default c.spec); {} = stock ship."""
+    spec = spec or c.spec
+    if not SHIP_UPGRADES or c.is_dummy or c.player_id is None:
+        return {}
+    try:
+        owned = [i["Annotation"] for i in STORE.items(c.player_id)
+                 if upgrades.item_level(i["ObjectName"])]
+    except Exception as e:
+        log(f"  [upgrades] {c.name}: inventory read failed: {e}")
+        return {}
+    return upgrades.multipliers(upgrades.owned_levels(owned, spec), SHIP_UPGRADE_MASK.get(spec, 0))
+
+def _ship_cfg(c):
+    """The 10 Ship config floats for c's current ship with its upgrades applied."""
+    return upgrades.apply_config(SHIP_CFG.get(c.spec, DEFAULT_CFG), c.upgrade_mults)
+
 def _load_pool_dmg(specs_dir=SPECS_DIR):
     """{poolID: damage} from every weapon spec json. s42b: the primary-fire burst's
     per-bullet f32 'damage' arrives as 1.0 (the client doesn't fill it; the engine's
@@ -443,7 +485,7 @@ def _load_pool_dmg(specs_dir=SPECS_DIR):
 POOL_DMG = _load_pool_dmg()
 
 def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
-                     pos=None, orient=None):
+                     pos=None, orient=None, cfg=None):
     """Ship create (obj_type=4) — spawn the local player's flyable ship.
     Client Ship::Deserialize (debug FUN_00533380) first-time read order:
       [VLE dirty][VLE spec_len][spec][VLE owner_nid+1][10x4B config floats]
@@ -508,7 +550,7 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
     # 0x428 != 0 (zeros = NaN launch time + no tube motion = the "stuck in hangar" bug).
     # Per-ship values pulled from each ship's controlSpec json (SHIP_CFG); the rest are
     # safe constants (launch scalars + no-upgrade weapon mults = 1.0).
-    cfg = SHIP_CFG.get(spec_name, DEFAULT_CFG)
+    cfg = cfg or SHIP_CFG.get(spec_name, DEFAULT_CFG)     # s70: cfg = the owner's upgraded floats
     p += struct.pack("<10f", *cfg)
     # Field order in Deserialize: pos (0x10), orient (0x40), state byte (0x1),
     # then the 0x7e movement block's leading interp float (present iff dirty & 0x7e).
@@ -2247,6 +2289,7 @@ class ClientState:
         self.ready = False         # s68: pressed Ready in the shared lobby
         self.in_match = False      # s68: past the lobby (sent Match(3) + ship select)
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
+        self.upgrade_mults = {}      # s70: {bit: mult} from the owner's upgrades for self.spec
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
         self.last_damage_t = 0.0     # s58: monotonic time of last hit (regen delay gate)
@@ -2408,7 +2451,7 @@ def _remote_ship_msg(cl):
     sequence / op2 / op3 (those are the owning client's local UI only)."""
     owner = -1 if MP_REMOTE_SHIP_OWNERLESS else cl.rplayer
     return repl_create_ship(cl.rship, spec_name=cl.spec,
-                            owner_nid=owner, ship_state=1, pos=cl.spawn_pos)
+                            owner_nid=owner, ship_state=1, pos=cl.spawn_pos, cfg=_ship_cfg(cl))
 
 def _broadcast_others(cl, msg):
     """Send a framed message to every connected client except cl."""
@@ -3182,6 +3225,7 @@ def _health_tick(now):
         cl.hp_tick_t = now
         if HEALTH_REGEN and 0.0 < cl.hp < cl.max_hp and 0.0 < dt < 1.0:
             rate, delay = SHIP_REGEN.get(cl.spec, (0.0, 10.0))
+            rate *= cl.upgrade_mults.get(0x040, 1.0)      # s70: Shield Regenerator upgrade
             if rate > 0.0 and (now - cl.last_damage_t) > delay:
                 cl.hp = min(cl.max_hp, cl.hp + rate * dt)
         if cl.hp_synced is None:
@@ -3782,7 +3826,7 @@ def _enter_match(players):
         time.sleep(0.8)
         for c in players:
             _send_safe(c, repl_create_ship(c.ship_nid, spec_name=c.spec, owner_nid=c.player_nid,
-                                           ship_state=SHIP_STATE), "ship spawn")
+                                           ship_state=SHIP_STATE, cfg=_ship_cfg(c)), "ship spawn")
     log(f"  [lobby] -> Match(3) + ship select for {', '.join(c.name for c in players)}")
     _broadcast_scoreboard()
 
@@ -4273,19 +4317,19 @@ def _interp_emitter():
         if slp > 0:
             time.sleep(slp)
 
-def spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos):
+def spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=None):
     """★s54: create the ship DOCKED in the launch tube (state 2 = SPAWN). No motion yet
     (Ship_DeadReckonIntegrate only moves in state 3), so the player sits in their ship in the
     tube — this is what engages the launch-wait camera + the 'Launching in N' overlay. Held in
     state 2 (the server-gated state machine never self-advances on a pure client) until
     fire_launch_tube pushes 3->1 at the wave boundary."""
     ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
-                            ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos)
+                            ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos, cfg=cfg)
     log(f"  [server][LAUNCH] spawn Ship nid={net_id} ({spec!r}) DOCKED "
         f"state={LAUNCH_SEQ_CREATE} pos={spawn_pos}: {ship.hex()}")
     send_msg(conn, ship)
 
-def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None):
+def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None):
     """★s54: fire the tube — push state 2->3 (LAUNCHING) then ->1 (FLYING) after the engine's
     own tube duration. Call once the countdown has elapsed (wave boundary).
     ★s55 DIAGNOSTIC: if LAUNCH_RECREATE_FLYING, instead DESTROY the docked tube ship and
@@ -4295,7 +4339,7 @@ def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None):
         log(f"  [server][LAUNCH][s55] destroy docked tube ship nid={net_id}")
         time.sleep(0.1)
         ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
-                                ship_state=LAUNCH_BACKSTOP_STATE, pos=spawn_pos)
+                                ship_state=LAUNCH_BACKSTOP_STATE, pos=spawn_pos, cfg=cfg)
         log(f"  [server][LAUNCH][s55] RE-CREATE Ship nid={net_id} FLYING(state="
             f"{LAUNCH_BACKSTOP_STATE}) at tube pos={spawn_pos}: {ship.hex()}")
         send_msg(conn, ship)
@@ -4321,7 +4365,7 @@ def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None):
     # is server-gated (Replicator_IsServer false) so it never self-advances — WE time 3->1.
     # The old fixed 10s backstop held state 3 ~2.5x too long -> ~2700u overshoot vs the
     # engine's constant ~1100u tube travel. Match the engine: hold exactly tube_dur.
-    cfg = SHIP_CFG.get(spec, DEFAULT_CFG)
+    cfg = cfg or SHIP_CFG.get(spec, DEFAULT_CFG)          # s70: upgraded speed/boost set the tube time
     max_speed, ab_mult = cfg[0], cfg[1]
     tube_dur = 1100.0 / (max_speed * ab_mult) if (max_speed * ab_mult) > 0 else LAUNCH_BACKSTOP_DELAY
     tube_dur = max(1.5, min(tube_dur, 8.0))   # clamp out degenerate specs
@@ -4332,12 +4376,12 @@ def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None):
     log(f"  [server][LAUNCH] state->FLYING(1) after tube nid={net_id}: {upd.hex()}")
     send_msg(conn, upd)
 
-def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos):
+def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos, cfg=None):
     """Legacy one-shot launch (instant, no countdown): spawn docked then fire immediately.
     Used by the WAVE_SPAWN=False path."""
-    spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos)
+    spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg)
     time.sleep(LAUNCH_SEQ_DELAY)
-    fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos)
+    fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg)
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -4986,7 +5030,12 @@ def handle(conn, addr):
                             picked = SHIP_SPEC
                 log(f"  [server] requested spec = {picked!r}")
                 cl.spec = picked
-                cl.max_hp = SHIP_HP.get(cl.spec, DEFAULT_HP)   # HP from the picked ship
+                cl.upgrade_mults = _upgrade_mults(cl)          # s70: the owner's upgrades for this ship
+                ups = {upgrades.name(b): round(m, 2) for b, m in cl.upgrade_mults.items() if m != 1.0}
+                if ups:
+                    log(f"  [upgrades] {cl.name} {picked}: {ups}")
+                # HP from the picked ship (× the Shielding upgrade)
+                cl.max_hp = SHIP_HP.get(cl.spec, DEFAULT_HP) * cl.upgrade_mults.get(0x004, 1.0)
                 cl.hp = cl.max_hp
                 cl.hp_synced = None          # s58: fresh ship = full health on every client
                 cl.last_damage_t = 0.0
@@ -5010,7 +5059,8 @@ def handle(conn, addr):
                     secs = _secs_to_next_wave()
                     cl.deployed = True
                     cl.deploy_t = time.monotonic()
-                    spawn_ship_in_tube(conn, cl.ship_nid, picked, cl.player_nid, cl.spawn_pos)
+                    spawn_ship_in_tube(conn, cl.ship_nid, picked, cl.player_nid, cl.spawn_pos,
+                                       cfg=_ship_cfg(cl))
                     if MP_SHIPS:
                         _broadcast_others(cl, _remote_ship_msg(cl))
                         log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
@@ -5026,7 +5076,8 @@ def handle(conn, addr):
                         try:
                             if gen != c.life_gen or not c.deployed:
                                 return                   # s64: a rematch reset took the ship
-                            fire_launch_tube(c.conn, c.ship_nid, sp, c.player_nid, c.spawn_pos)
+                            fire_launch_tube(c.conn, c.ship_nid, sp, c.player_nid, c.spawn_pos,
+                                             cfg=_ship_cfg(c))
                             log(f"  [server][WAVE] {c.name!r} TUBE FIRED (wave)")
                         except Exception as e:
                             log(f"  [server][WAVE] fire {c.name!r} failed: {e}")
@@ -5046,11 +5097,13 @@ def handle(conn, addr):
                     if SPAWN_ON_REQUEST:
                         time.sleep(0.3)
                         if LAUNCH_SEQ:
-                            send_launch_sequence(conn, cl.ship_nid, picked, cl.player_nid, cl.spawn_pos)
+                            send_launch_sequence(conn, cl.ship_nid, picked, cl.player_nid,
+                                                 cl.spawn_pos, cfg=_ship_cfg(cl))
                         else:
                             ship = repl_create_ship(cl.ship_nid, spec_name=picked,
                                                     owner_nid=cl.player_nid,
-                                                    ship_state=SHIP_STATE, pos=cl.spawn_pos)
+                                                    ship_state=SHIP_STATE, pos=cl.spawn_pos,
+                                                    cfg=_ship_cfg(cl))
                             log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
                                 f"({picked!r}) state={SHIP_STATE}: {ship.hex()}")
                             send_msg(conn, ship)

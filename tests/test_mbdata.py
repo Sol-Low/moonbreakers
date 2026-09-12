@@ -302,6 +302,42 @@ class Economy(unittest.TestCase):
         self.assertEqual(self.s.balances(self.p.id)["CR"], 0)
 
 
+class Items(unittest.TestCase):
+    def setUp(self):
+        self.s = mem_store(starting={"CR": 3000, "H3": 0})
+        self.p = self.s.player_for_steam(SID)
+
+    def test_buy_charges_and_grants(self):
+        it = self.s.buy_item(self.p.id, "SHIPUPGRADE_1", "LT_FTR_1_ENG_1", price=1000)
+        self.assertEqual((it["ObjectName"], it["Annotation"]), ("SHIPUPGRADE_1", "LT_FTR_1_ENG_1"))
+        self.assertEqual(self.s.balances(self.p.id)["CR"], 2000)
+        self.assertEqual([i["Annotation"] for i in self.s.items(self.p.id)], ["LT_FTR_1_ENG_1"])
+        self.assertEqual(self.s.ledger(self.p.id)[0]["reason"], "purchase:LT_FTR_1_ENG_1")
+
+    def test_failures_change_nothing(self):
+        self.s.buy_item(self.p.id, "SHIPUPGRADE_1", "X_ENG_1", price=1000)
+        with self.assertRaises(MbDataError):
+            self.s.buy_item(self.p.id, "SHIPUPGRADE_1", "X_ENG_1", price=1000)       # owned
+        with self.assertRaises(MbDataError):
+            self.s.buy_item(self.p.id, "SHIPUPGRADE_3", "X_ENG_3", price=10,
+                            requires=("SHIPUPGRADE_2", "X_ENG_2"))                    # out of order
+        with self.assertRaises(InsufficientFunds):
+            self.s.buy_item(self.p.id, "SHIPUPGRADE_2", "X_ENG_2", price=2500,
+                            requires=("SHIPUPGRADE_1", "X_ENG_1"))
+        with self.assertRaises(MbDataError):
+            self.s.buy_item(self.p.id, "SHIPUPGRADE_2", "X_ENG_2", currency="UN")
+        self.assertEqual(self.s.balances(self.p.id)["CR"], 2000)
+        self.assertEqual(len(self.s.items(self.p.id)), 1)
+
+    def test_per_player_and_free(self):
+        other = self.s.player_for_steam("76561198000000001")
+        self.s.buy_item(other.id, "SHIPUPGRADE_1", "X_MAG_1")
+        self.assertEqual(self.s.items(self.p.id), [])
+        self.assertEqual(self.s.balances(other.id)["CR"], 3000)
+        with self.assertRaises(NotFound):
+            self.s.buy_item(99, "SHIPUPGRADE_1", "X_MAG_1")
+
+
 class Matches(unittest.TestCase):
     def setUp(self):
         self.s = mem_store(starting={"CR": 0, "H3": 0})
