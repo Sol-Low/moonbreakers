@@ -62,8 +62,8 @@ authoritative game values to match**, not our current stub values.
 ### Scoring engine + game modes
 - 🟡 **Per-event scoring ledger** (kills/assists/turret/objective) → scoreboard + draw resolution.
   s63: `ClientState.stats` counters (kills, deaths, assists, turret/carrier/torpedo kills,
-  torpedo hits, flag pickups/retrievals/returns/caps/carrier kills) drive the Tab scoreboard
-  in BOTH modes (live score from the mode's scoring spec) and `_record_match` Cred.
+  torpedo hits, flag pickups/retrievals/returns/caps/carrier kills) fill the real Tab table
+  (Player stats block, dirty 0x04) in BOTH modes and `_record_match` Cred.
   NEEDS GUI TEST. Open: draw resolution, bounty streaks.
 - ⬜ **Search & Destroy mode** (third mode): first to **70 kills**, timeout→higher score;
   kill/assist **100**, turret **50**.

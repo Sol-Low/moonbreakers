@@ -11,6 +11,19 @@ Pure (no gs_stub import): tests/test_match_stats.py.
 
 KILL_CREDIT_WINDOW = 30.0
 
+# roids::Player stats block (Player::Deserialize dirty 0x04 -> Player_ReadStatsBlock 0x4797e0:
+# 12 plain varints into player+0x70..+0x9c). The Tab table (FUN_00526d30) reads the slots through
+# getters 0x47d190..0x47d2d0 and the client's own score (FUN_0047b220) weights slot i by scoring
+# spec entry i+1, so the order is the spec's per-event key order; +0x88 has no getter.
+PLAYER_STATS_ORDER = ("kills", "assists", "carrier_kills", "turret_kills", "torpedo_kills",
+                      "torpedo_hits", None, "flag_pickups", "flag_kills", "flag_retrievals",
+                      "flag_returns", "flag_caps")
+
+
+def stats_block(stats):
+    """The 12 stats-block values for a player's counters dict."""
+    return [int(stats.get(name, 0)) if name else 0 for name in PLAYER_STATS_ORDER]
+
 
 class DamageLog:
     """When each attacker last damaged each victim. Keys only need to be hashable."""

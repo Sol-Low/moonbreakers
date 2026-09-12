@@ -49,6 +49,18 @@ class CreditTest(unittest.TestCase):
         self.assertNotIn("leaver", log.hits)
 
 
+class StatsBlockTest(unittest.TestCase):
+    def test_slot_order_matches_the_player_wire(self):
+        block = ms.stats_block({"kills": 3, "assists": 2, "carrier_kills": 1, "turret_kills": 4,
+                                "torpedo_kills": 5, "torpedo_hits": 6, "flag_pickups": 7,
+                                "flag_kills": 8, "flag_retrievals": 9, "flag_returns": 10,
+                                "flag_caps": 11, "deaths": 99})
+        self.assertEqual(block, [3, 2, 1, 4, 5, 6, 0, 7, 8, 9, 10, 11])
+
+    def test_empty(self):
+        self.assertEqual(ms.stats_block({}), [0] * 12)
+
+
 class RowsTest(unittest.TestCase):
     def test_order_and_columns(self):
         players = [("zed", 1, {"kills": 1}, 25),

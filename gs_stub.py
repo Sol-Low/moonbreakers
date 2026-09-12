@@ -1051,8 +1051,9 @@ def repl_mco_state(net_id, state, map_idx=0, game_mode=0, winner=-1,
     return vle(2) + vle(net_id) + payload
 
 def repl_mco_scoreboard(rows, header=""):
-    """Replicator type-2 MCO sub-message, OPCODE 1 = scoreboard text (the Tab/stat
-    screen). ★ RE 2026-06-21: MCO_HandleSubmsg FUN_0046e4f0 opcode-1 branch reads
+    """Replicator type-2 MCO sub-message, OPCODE 1 = text rows shown as a centre-screen TOAST
+    (s52 GUI test — NOT the Tab table; that is the Player stats block, repl_player_stats).
+    ★ RE 2026-06-21: MCO_HandleSubmsg FUN_0046e4f0 opcode-1 branch reads
       [op=1][count zigzag-svarint]
       count==0 -> [1 string]              -> FUN_00421200(W+0x104, str)  (single line)
       count>0  -> [header string][row string × count]
@@ -1070,6 +1071,17 @@ def repl_mco_scoreboard(rows, header=""):
     for r in rows:
         payload += s(r)
     return vle(2) + vle(NID_MCO) + payload
+
+def repl_player_stats(player_nid, values):
+    """roids::Player UPDATE carrying only the Tab-table stats block: [1][nid][dirty 0x04][12 plain
+    varints] -> Player::Deserialize 0x479c50 -> Player_ReadStatsBlock 0x4797e0 -> player+0x70..0x9c
+    (order: match_stats.PLAYER_STATS_ORDER). The scoreboard UI FUN_00526d30 shows them and computes
+    Score from them with the mode's scoring spec (FUN_0047b220). No name block: it is only read
+    while player+0x4b == 0 (first create)."""
+    p = vle(1) + vle(player_nid) + vle(0x04)
+    for v in values:
+        p += vle(max(0, int(v)))
+    return p
 
 # Object type IDs (createObject factory roidsworld.cpp FUN_00494ad0):
 #   0=MCO  1=Player  2=Rock  3=Carrier  4=Ship  5=Shot  6=Turret  7=Flag  8=Skybox
@@ -3248,6 +3260,8 @@ def _ship_pos(c):
 # Tab score and the end-of-match Cred (_record_match) come from the same numbers and the same
 # per-mode scoring spec. Kill credit: match_stats.DamageLog (last enemy player to damage a ship
 # within 30 s of its death = kill, the one before = assist).
+SCOREBOARD_TOAST = os.environ.get("MB_SCOREBOARD_TOAST", "0") != "0"   # s52 GUI test: MCO op1 is the
+                                # centre-screen toast feed, NOT the Tab table -> off by default
 _kill_log = match_stats.DamageLog()
 _kill_log_lock = threading.Lock()
 
@@ -3297,9 +3311,26 @@ def _scoreboard_msg():
     rows = match_stats.scoreboard_rows(players, ctf)
     return repl_mco_scoreboard(rows or ["(waiting for players)"], header)
 
+def _send_player_stats(c):
+    """c's counters as its Player stats block: to c itself (its own player nid) and to everyone
+    else (c's remote player nid)."""
+    values = match_stats.stats_block(c.stats)
+    try:
+        if c.alive and c.synced:
+            send_msg(c.conn, repl_player_stats(c.player_nid, values))
+    except Exception as e:
+        log(f"  [stats] stats -> {c.name} failed: {e}")
+    _broadcast_others(c, repl_player_stats(c.rplayer, values))
+
 def _broadcast_scoreboard():
-    """Push the Tab scoreboard to every synced client."""
-    _broadcast_all(_scoreboard_msg())
+    """Refresh the Tab table: every player's stats block to every synced client (+ the MCO op1
+    text toast when SCOREBOARD_TOAST)."""
+    with _clients_lock:
+        players = [c for c in _clients if c.alive]
+    for c in players:
+        _send_player_stats(c)
+    if SCOREBOARD_TOAST:
+        _broadcast_all(_scoreboard_msg())
 
 def _declare_winner(team):
     """Broadcast the match-over MCO world-state so every client shows the result.
