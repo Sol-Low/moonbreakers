@@ -2242,6 +2242,7 @@ class ClientState:
         self.synced = False
         self.captures = 0          # CTF: flags this player personally carried home (Tab scoreboard)
         self.stats = {}            # s63: match counters (mbdata.SCORING_EVENTS names + "deaths")
+        self.life_gen = 0          # s64: bumped by a rematch reset; stale launch/respawn timers bail
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
@@ -3170,8 +3171,10 @@ def apply_damage(victim, dmg, impact, attacker=None):
             victim.hp = victim.max_hp     # HP reset for the respawn (re-deploy also resets it)
             victim.hp_synced = None       # s58: the respawned ship is created at full health
         if DEATH_RESPAWN:
-            def _respawn(v):
+            def _respawn(v, gen=victim.life_gen):
                 try:
+                    if gen != v.life_gen:
+                        return                    # s64: the rematch reopens ship select itself
                     # s42c: op0 alone leaves the dead player in spectator (hardware-
                     # verified). Replay the match-start pair: op0 (team-assign) THEN
                     # op1 (localPlayerSelectShip -> createHangar) = ship-SELECT UI.
@@ -3332,6 +3335,126 @@ def _broadcast_scoreboard():
     if SCOREBOARD_TOAST:
         _broadcast_all(_scoreboard_msg())
 
+# ── s64: MATCH RESTART — rematch without restarting the stubs ─────────────────────────────
+# Retail (RoidsWorld_Update 0x493a10, server-gated; SetPhase FUN_00494630): Post-match(4) 8 s ->
+# Match over(5) 1 s -> Results submit(6) -> UberNet new match -> Lobby(2) 120 s (FUN_00494710;
+# world torn down + rebuilt by FUN_004950c0) -> Match(3) (FUN_00494790). The client UI only reacts
+# to phase edges (HumanUI FUN_004516a0): entering 4 shows the results screen, leaving 5 hides it,
+# entering 2 builds the lobby, leaving 2/3 tears down. gs_stub drives 4 -> 5 -> [world reset in
+# place] -> 2 -> 3, then reopens every player's ship select (op0 team-assign + op1 select-ship,
+# the same pair the death respawn replays). Carriers are NOT re-created (players' team refs point
+# at them) — a destroyed carrier just gets its health back.
+REMATCH                = os.environ.get("MB_REMATCH", "1") != "0"
+REMATCH_POSTMATCH_SECS = float(os.environ.get("MB_POSTMATCH_SECS", "8"))       # retail 8
+REMATCH_MATCHOVER_SECS = float(os.environ.get("MB_MATCHOVER_SECS", "1"))       # retail 1
+REMATCH_LOBBY_SECS     = float(os.environ.get("MB_REMATCH_LOBBY_SECS", "5"))   # retail lobby 120
+_rematch_lock = threading.Lock()
+_rematch_running = False
+
+def _mco_state(state, winner=-1, timer=300.0):
+    return repl_mco_state(NID_MCO, state=state, game_mode=GAME_MODE, winner=winner,
+                          team1=TEAM1_FACTION, team2=TEAM2_FACTION, timer=timer)
+
+def _start_rematch(winner):
+    global _rematch_running
+    if not REMATCH:
+        return
+    with _rematch_lock:
+        if _rematch_running:
+            return
+        _rematch_running = True
+    threading.Thread(target=_rematch_sequence, args=(winner,), daemon=True).start()
+
+def _rematch_sequence(winner):
+    """Post-match results -> Match over -> world reset -> Lobby -> Match + ship select."""
+    global _rematch_running
+    try:
+        time.sleep(REMATCH_POSTMATCH_SECS)
+        log("  [rematch] post-match over -> MCO Match over(5)")
+        _broadcast_all(_mco_state(5, winner, REMATCH_MATCHOVER_SECS))
+        time.sleep(REMATCH_MATCHOVER_SECS)
+        _reset_world_for_rematch()
+        log(f"  [rematch] -> MCO Lobby(2) for {REMATCH_LOBBY_SECS:g}s")
+        _broadcast_all(_mco_state(2, -1, REMATCH_LOBBY_SECS))
+        time.sleep(REMATCH_LOBBY_SECS)
+        log("  [rematch] -> MCO Match(3) + ship select for every player")
+        _broadcast_all(_mco_state(3, -1, 300.0))
+        time.sleep(0.5)
+        with _clients_lock:
+            players = [c for c in _clients if c.alive and c.synced]
+        for c in players:
+            try:
+                send_msg(c.conn, repl_submsg(c.player_nid, bytes([0x00])))    # team-assign
+            except Exception as e:
+                log(f"  [rematch] op0 -> {c.name} failed: {e}")
+        time.sleep(0.3)
+        if OP1_SELECT_SHIP:
+            for c in players:
+                try:
+                    send_msg(c.conn, repl_submsg(c.player_nid, bytes([0x01])))  # ship select
+                except Exception as e:
+                    log(f"  [rematch] op1 -> {c.name} failed: {e}")
+        _broadcast_scoreboard()                  # everyone's Tab table back to zero
+    except Exception as e:
+        log(f"  [rematch] sequence failed: {e}")
+    finally:
+        with _rematch_lock:
+            _rematch_running = False
+
+def _reset_world_for_rematch():
+    """Put the shared world back to a fresh match without dropping anyone (see REMATCH)."""
+    with _clients_lock:
+        players = [c for c in _clients if c.alive]
+    # ships: anyone flying or docked in a tube loses the ship; HP and counters start over
+    for c in players:
+        c.life_gen += 1                          # cancels pending wave launches / respawns
+        if c.deployed:
+            c.deployed = False
+            try:
+                send_msg(c.conn, repl_destroy(c.ship_nid))
+            except Exception as e:
+                log(f"  [rematch] destroy own ship -> {c.name} failed: {e}")
+            _broadcast_others(c, repl_destroy(c.rship))
+        c.hp, c.hp_synced, c.last_damage_t = c.max_hp, None, 0.0
+        c.stats, c.captures = {}, 0
+        with c.samples_lock:
+            c.samples.clear()
+    # projectiles in flight
+    with _live_shots_lock:
+        shots = list(_live_shots)
+    for nid in shots:
+        _destroy_shot(nid)
+    with _sec_lock:
+        _sec_sim.shots.clear()
+        _sec_info.clear()
+    _pending_carrier.clear()
+    _turret_aim_dir.clear()
+    # turrets and carriers back to full (destroyed turrets re-created, damaged bars refilled)
+    with _turret_lock:
+        dead_turrets = sorted(t for t, hp in _turret_hp.items() if hp <= 0.0)
+        damaged_turrets = sorted(t for t, hp in _turret_hp.items() if 0.0 < hp < TURRET_HP)
+    _reset_carriers()                            # carrier + turret HP, CA win latch cleared
+    if SPAWN_TURRETS:
+        for tnid in dead_turrets:
+            t = TURRETS[tnid]
+            _broadcast_all(repl_create_turret(tnid, type_idx=t["type"], faction=t["faction"],
+                                              pos=t["pos"], orient=t["orient"]))
+        for tnid in damaged_turrets:
+            if not TURRETS[tnid]["indestructible"]:
+                _send_turret_health(tnid, TURRET_HP)
+    for nid in CARRIERS:
+        _send_carrier_health(nid, CARRIER_MAX_HP)
+    # flags home, score 0
+    if SPAWN_FLAGS:
+        _reset_flags()
+        for fr in _flags_rt.values():
+            _broadcast_all(fr.msg())
+            _broadcast_all(repl_flag_score(fr.nid, 0))
+    with _kill_log_lock:
+        _kill_log.hits.clear()
+    log(f"  [rematch] world reset: {len(players)} player(s), {len(shots)} shot(s) cleared, "
+        f"{len(dead_turrets)} turret(s) re-created, {len(damaged_turrets)} refilled")
+
 def _declare_winner(team):
     """Broadcast the match-over MCO world-state so every client shows the result.
     The phase machine (RoidsWorld_Update switch) is server-gated (Replicator_IsServer),
@@ -3344,8 +3467,10 @@ def _declare_winner(team):
     _match_over = True
     log(f"  [ctf] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
     _broadcast_all(repl_mco_state(NID_MCO, state=4, game_mode=GAME_MODE, winner=team,
-                                  team1=TEAM1_FACTION, team2=TEAM2_FACTION))
+                                  team1=TEAM1_FACTION, team2=TEAM2_FACTION,
+                                  timer=REMATCH_POSTMATCH_SECS))
     _record_match(team)
+    _start_rematch(team)                         # s64: 4 -> 5 -> reset -> 2 -> 3
 
 def _load_scoring_spec():
     """Per-mode scoring table from media/roids/specs/scoring/<mode>.json (sibling of
@@ -4370,8 +4495,10 @@ def handle(conn, addr):
                     send_msg(conn, repl_player_launch_time(cl.player_nid, secs))
                     log(f"  [server][WAVE] {cl.name!r} in tube ({picked!r}); launch in {secs:.1f}s "
                         f"(player+0x50 countdown sent)")
-                    def _wave_fire(c=cl, sp=picked):
+                    def _wave_fire(c=cl, sp=picked, gen=cl.life_gen):
                         try:
+                            if gen != c.life_gen or not c.deployed:
+                                return                   # s64: a rematch reset took the ship
                             fire_launch_tube(c.conn, c.ship_nid, sp, c.player_nid, c.spawn_pos)
                             log(f"  [server][WAVE] {c.name!r} TUBE FIRED (wave)")
                         except Exception as e:

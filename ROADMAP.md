@@ -168,7 +168,11 @@ Make a session survive normal play.
 
 - ⬜ **Disconnect cleanup.** Leaver's remote ship currently freezes in the arena; destroy it.
   ❓ replicator destroy wire format unknown — research the RepObj teardown path (shared with death).
-- ⬜ **Match end → return to lobby → rematch** without restarting stubs.
+- 🟡 **Match end → return to lobby → rematch** without restarting stubs. s64: after the win
+  gs_stub runs Post-match(4) 8 s → Match over(5) 1 s → in-place world reset (ships destroyed,
+  HP/stats/flags/turrets/carrier health reset, destroyed turrets re-created) → Lobby(2)
+  `MB_REMATCH_LOBBY_SECS` → Match(3) + op0/op1 ship select. NEEDS GUI TEST (esp. whether a
+  destroyed carrier looks alive again — carriers are not re-created).
 - 🟡 **N-player (>2) support.** Stub mostly parameterized (slots, remote ids, teams);
   verify 3–4 players, tube assignment, team balance.
 - ⬜ **Reconnect handling** (client drops and rejoins mid-match).

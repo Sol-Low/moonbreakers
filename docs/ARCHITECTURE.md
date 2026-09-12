@@ -195,6 +195,11 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   retrievals, flag returns, flag captures (UI `FUN_00526d30`; client Score = Σ slot × spec
   weight, `FUN_0047b220`). Pushed on every event and on join, both modes. MCO op1 text =
   centre-screen toast only (`MB_SCOREBOARD_TOAST=1`).
+- Match lifecycle (s64): phases 1 Idle · 2 Lobby · 3 Match · 4 Post-match (8 s) · 5 Match over
+  (1 s) · 6 Results submit; server-only (`RoidsWorld_Update 0x493a10`, SetPhase `FUN_00494630`
+  writes W+0x134/0x138 and dirties the MCO). Client UI reacts to edges only (HumanUI
+  `FUN_004516a0`): enter 4 = results screen, leave 5 = hide it, enter 2 = build lobby. gs_stub
+  rematch = 4 → 5 → world reset → 2 → 3 + op0/op1 (`MB_REMATCH`).
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one
