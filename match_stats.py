@@ -70,12 +70,14 @@ def scoreboard_rows(players, ctf):
 # Retail win check FUN_00493120 (server only, every Match tick):
 #   mode 1: a team's score = the sum of its players' kills (FUN_00493550 over Player stats slot 0,
 #           getter 0x47d190). The match ends early once the totals differ and one reaches
-#           FUN_00493510 = 1000 (also the HUD meter's denominator, FUN_004959e0); the leader wins.
+#           FUN_00493510 (also the HUD meter's denominator, FUN_004959e0); the leader wins. This
+#           debug build returns 1000; the shipped game used 70 (community guide), which the client
+#           patcher bakes in (wdbg/patch_url_permanent.py MB_SAD_KILLS).
 #   every mode: the match ends when now - phase start (W+0x130 - W+0x138) exceeds FUN_00494a70 =
 #           900 s (the same for all modes, 0x908ea8..0x908eb4); the leader wins, a tie picks a
 #           random team. Match(3) is SetPhase(3, 0), so the HUD clock (FUN_0044a290) shows
 #           900 - elapsed.
-SAD_KILL_LIMIT = 1000
+SAD_KILL_LIMIT = 70
 MATCH_SECS = 900.0
 
 

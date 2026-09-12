@@ -90,8 +90,8 @@ class SearchAndDestroyTest(unittest.TestCase):
         self.assertIsNone(ms.leader({0: 3, 1: 3}))
 
     def test_kill_limit_needs_a_leader_at_the_limit(self):
-        self.assertFalse(ms.kill_limit_reached({0: 999, 1: 10}))
-        self.assertTrue(ms.kill_limit_reached({0: 1000, 1: 10}))
+        self.assertFalse(ms.kill_limit_reached({0: 69, 1: 10}))
+        self.assertTrue(ms.kill_limit_reached({0: 70, 1: 10}))
         self.assertFalse(ms.kill_limit_reached({0: 5, 1: 5}, limit=5))   # tied: play on
         self.assertTrue(ms.kill_limit_reached({0: 4, 1: 6}, limit=5))
 

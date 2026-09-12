@@ -236,12 +236,24 @@ health_detour = b"\xe8" + struct.pack("<i", HEALTH_CAVE_VA - (HEALTH_DET_VA + 5)
 assert len(health_detour) == len(HEALTH_DET_OLD), len(health_detour)
 assert HEALTH_CAVE_VA + len(health_cave) <= 0x8f2800, "health cave overflows .text padding"
 
+# ---- Patch 7 (S&D KILL TARGET) — s69 ----
+# FUN_00493510 is `MOV EAX,1000; RET`, the Search and Destroy kill target. The HUD team meter
+# (FUN_004959e0) divides a team's kills by it, so in this debug build the bar barely moves (5 kills
+# = 0.5%). The shipped game used 70 kills (community guide). Its other caller, the win check
+# FUN_00493120, only runs on a server — gs_stub's MB_SAD_KILL_LIMIT; keep the two equal.
+SAD_KILLS_VA  = 0x493513
+SAD_KILLS_OLD = bytes.fromhex("b8e8030000")               # MOV EAX,0x3e8
+SAD_KILLS     = int(os.environ.get("MB_SAD_KILLS", "70"))
+assert 0 < SAD_KILLS < 2**31, "S&D kill target must be a positive int32"
+sad_kills_new = b"\xb8" + struct.pack("<i", SAD_KILLS)   # MOV EAX,SAD_KILLS
+
 PATCHES = [
     (f(SITE_VA),       bytes.fromhex("8b4dec83c11051"), detour,       "detour @0x4d456f -> cave"),
     (f(CAVE_VA),       b"\x00" * len(cave),             cave,         f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
     (f(ISLOCAL_VA),    ISLOCAL_OLD,                     islocal_new,  "is_local_player @0x411b00 -> (==1)"),
     (fr(SENDRATE_VA),  SENDRATE_OLD,                    sendrate_new, f"state-send period @0x91cd7c -> {SEND_HZ:g} Hz"),
     (fr(LAUNCH_VA),    LAUNCH_OLD,                      launch_new,   f"launch throw const @0x91e164 550 -> {550.0*LAUNCH_SCALE:g} (scale {LAUNCH_SCALE:g})"),
+    (f(SAD_KILLS_VA),  SAD_KILLS_OLD,                   sad_kills_new, f"S&D kill target @0x{SAD_KILLS_VA:x} 1000 -> {SAD_KILLS}"),
 ]
 if not LAUNCH_COUNTDOWN:
     # Suppress the overlay (old behavior) only when the countdown is explicitly disabled.

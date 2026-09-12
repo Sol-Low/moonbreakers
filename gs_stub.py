@@ -3881,9 +3881,10 @@ def _lobby_reset_empty():
 # HUD clock (FUN_0044a290) shows FUN_00494a70 - elapsed = 900 s - elapsed in every mode (gs_stub sent
 # +300 before s69, i.e. a 20:00 clock). When the clock runs out the leading team wins — carrier
 # health (CA), kills (S&D), captures (CTF) — and a tie picks a random team. Search and Destroy also
-# ends early once the kill totals differ and a team reaches SAD_KILL_LIMIT (retail 1000; the HUD
-# meter is always team kills / 1000, so a lower dev limit won't fill it). S&D has no flags and no
-# carrier damage (both are mode-gated already).
+# ends early once the kill totals differ and a team reaches SAD_KILL_LIMIT: 70, the shipped game's
+# target (community guide; this debug client build says 1000). The HUD meter divides by the
+# client's own copy, baked by wdbg/patch_url_permanent.py MB_SAD_KILLS — keep the two equal.
+# S&D has no flags and no carrier damage (both are mode-gated already).
 MATCH_SECS     = float(os.environ.get("MB_MATCH_SECS", str(match_stats.MATCH_SECS)))  # 0 = no limit
 SAD_KILL_LIMIT = int(os.environ.get("MB_SAD_KILL_LIMIT", str(match_stats.SAD_KILL_LIMIT)))
 _match_start_t = None          # monotonic time Match(3) began (guarded by _lobby_lock)

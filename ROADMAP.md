@@ -188,12 +188,15 @@ Make a session survive normal play.
   `FUN_00460290`). Carriers stay at gs_stub's positions (moving them needs a re-create).
 - 🟡 **Search and Destroy mode (1).** s69, retail win check `FUN_00493120`: a team's score is its
   players' kills; the match ends when the 15-min clock runs out (most kills wins, a tie picks a
-  random team) or a team reaches 1000 kills (`MB_SAD_KILL_LIMIT`). No flags, no carrier damage,
-  `scoring/default.json`. In the vote pool (`MB_VOTE_MODES=0,1,2`) and its own region + server
-  (:9093, `gs_stub_sad.log`). Also s69, every mode: the retail match clock — Match(3) sends the
-  elapsed time (the HUD should start at 15:00; the old +300 computes to 20:00) and CA/CTF matches
-  now end at 0:00 with the leader winning (`MB_MATCH_SECS`, 0 = off). NEEDS GUI TEST (S&D in the
-  region picker, lobby image/name, HUD kill meter + clock, Tab header, results screen).
+  random team) or a team reaches 70 kills (`MB_SAD_KILL_LIMIT`, the shipped game's target per the
+  community guide). No flags, no carrier damage, `scoring/default.json`. In the vote pool
+  (`MB_VOTE_MODES=0,1,2`) and its own region + server (:9093, `gs_stub_sad.log`). GUI-tested
+  2026-09-12: the mode plays and the Tab table counts kills, but the HUD kill meter didn't move —
+  the debug client hardcodes a 1000-kill target (`FUN_00493510`), now baked to 70 by
+  `patch_url_permanent.py` (`MB_SAD_KILLS`). NEEDS GUI RE-TEST after a re-bake (meter, clock,
+  results screen). Also s69, every mode: the retail match clock — Match(3) sends the elapsed time
+  (the HUD should start at 15:00; the old +300 computes to 20:00) and CA/CTF matches now end at
+  0:00 with the leader winning (`MB_MATCH_SECS`, 0 = off).
 - 🟡 **N-player (>2) support.** Stub mostly parameterized (slots, remote ids, teams);
   verify 3–4 players, tube assignment, team balance.
 - ⬜ **Reconnect handling** (client drops and rejoins mid-match).

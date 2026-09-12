@@ -58,6 +58,7 @@ the server's address baked in.
 | 2 | is_local normalize | owner `+0x4a` init (s38 proved engine already zeroes it — redundant, harmless) |
 | 3 | "Launching in 0…" overlay suppressed | cosmetic; cleaner fix TBD (ROADMAP Track D) |
 | 4 | `MB_SEND_HZ` env (default 30) | client state-send period `.rdata` @0x91cd7c (stock 15 Hz) |
+| 7 | `MB_SAD_KILLS` env (default 70) | S&D kill target `MOV EAX,1000` @0x493513 (`FUN_00493510`) → 70, the HUD kill meter's denominator (= gs_stub `MB_SAD_KILL_LIMIT`) |
 
 VA→file offsets: `.text` = VA − 0x400c00; `.rdata` = VA − 0x401400.
 **Do not revert** the Wine-compat NOP at 0x47e705 (`_CrtSetCheckCount` skip).
@@ -227,8 +228,9 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   timer is phase start − now (W+0x138 = W+0x130 + timer) and the HUD clock (`FUN_0044a290`) shows
   `FUN_00494a70` − elapsed = 900 s − elapsed in every mode. Timeout → the leader wins (CA carrier
   health, S&D team kills, CTF captures; a tie picks a random team). CA also ends on a carrier kill,
-  CTF at 10 captures, S&D once the kill totals differ and one reaches 1000 (`FUN_00493510`; the HUD
-  meter `FUN_004959e0` = team kills / 1000). S&D scores with `scoring/default.json`
+  CTF at 10 captures, S&D once the kill totals differ and one reaches `FUN_00493510` (1000 in this
+  build, 70 in the shipped game; patch 7 bakes 70 — the HUD meter `FUN_004959e0` = team kills /
+  that target). S&D scores with `scoring/default.json`
   (`FUN_0047c8f0`). gs_stub: `_match_clock_check` (`MB_MATCH_SECS`, 0 = off), `MB_SAD_KILL_LIMIT`;
   one gs_stub per region — CA :9090, S&D :9093, CTF :9092.
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
