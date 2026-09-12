@@ -219,11 +219,18 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   ⌈n/2⌉, the client computes the same from its player list) rerolls — mode `FUN_00495400`, level
   `FUN_00495370`, random ≠ current — and clears the flags; lobby start `FUN_00494710` rerolls both;
   the match starts on ready share > 0.59 or the 120 s timer, then the world is built from the
-  level recipe + mode (`FUN_00495470`). Mode 1 = Search and Destroy (client-only). gs_stub:
+  level recipe + mode (`FUN_00495470`). Mode 1 = Search and Destroy (s69). gs_stub:
   `lobby_vote.py` rules + a shared lobby (`_lobby_check`); the voted mode/level is applied at
   match start (CTF flags created/destroyed, Skybox destroy+create, rock field swap) and a
-  joiner mid-rebuild gets the diff (`_world_diff_msgs`). **Known broken:** skyboxes since s68
-  (see ROADMAP Track C). Search and Destroy (mode 1) is not served yet.
+  joiner mid-rebuild gets the diff (`_world_diff_msgs`).
+- Match clock + win check (s69, `FUN_00493120`, server-only): Match(3) = SetPhase(3, 0), so the MCO
+  timer is phase start − now (W+0x138 = W+0x130 + timer) and the HUD clock (`FUN_0044a290`) shows
+  `FUN_00494a70` − elapsed = 900 s − elapsed in every mode. Timeout → the leader wins (CA carrier
+  health, S&D team kills, CTF captures; a tie picks a random team). CA also ends on a carrier kill,
+  CTF at 10 captures, S&D once the kill totals differ and one reaches 1000 (`FUN_00493510`; the HUD
+  meter `FUN_004959e0` = team kills / 1000). S&D scores with `scoring/default.json`
+  (`FUN_0047c8f0`). gs_stub: `_match_clock_check` (`MB_MATCH_SECS`, 0 = off), `MB_SAD_KILL_LIMIT`;
+  one gs_stub per region — CA :9090, S&D :9093, CTF :9092.
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one

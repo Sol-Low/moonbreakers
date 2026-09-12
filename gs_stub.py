@@ -1092,12 +1092,14 @@ OBJ_SHIP, OBJ_SHOT, OBJ_TURRET, OBJ_FLAG, OBJ_SKYBOX = 4, 5, 6, 7, 8
 # Sent as the gametype byte in the MCO world-state submsg (repl_mco_state →
 # W+0x12C). The client picks its scoring spec + mode HUD from this (FUN_0047c8f0):
 #   0 = Carrier Assault (destroy enemy carrier)   ← default, fully the boot mode
+#   1 = Search and Destroy (most kills when the match clock runs out; s69, see MATCH CLOCK)
 #   2 = Capture the Flag (most He3-payload captures)
 #   else → default scoring. (s48 RE: docs/sessions/GAMEMODES_2026-06-17.md)
 # NOTE: CA is playable as-is; CTF=2 switches the client UI/scoring but is not yet
 # *playable* until gs_stub spawns the flag objects (OBJ_FLAG) + drives the flag
 # state machine. Use 2 now to smoke-test the mode switch (lobby gametype + HUD).
 MODE_CARRIER_ASSAULT = 0
+MODE_SEARCH_AND_DESTROY = 1
 MODE_CAPTURE_THE_FLAG = 2
 # Env-overridable so two gs_stub instances (different GAMESERVER_PORT) can run as
 # different modes simultaneously — see run_server.sh + ubernet_stub region routing.
@@ -3398,13 +3400,19 @@ def _credit_death(victim):
     log(f"  [stats] {victim.name} died: kill={killer.name if killer else '-'} "
         f"assist={assist.name if assist else '-'}")
     _broadcast_scoreboard()
+    if killer is not None and GAME_MODE == MODE_SEARCH_AND_DESTROY and not _match_over:
+        kills = _team_scores()                   # s69: retail S&D ends early at the kill limit
+        if match_stats.kill_limit_reached(kills, SAD_KILL_LIMIT):
+            log(f"  [sad] kill limit {SAD_KILL_LIMIT} reached: {kills[0]}-{kills[1]}")
+            _declare_winner(match_stats.leader(kills))
 
 def _live_score(c):
     """Score so far from the mode's scoring spec (no play/win bonus until the match ends)."""
     return mbdata.match_score(SCORING_SPEC, c.stats, won=False, played=False)
 
 def _scoreboard_msg():
-    """Build the Tab/stat scoreboard: header = team standings (CTF captures, CA carrier health),
+    """Build the Tab/stat scoreboard: header = team standings (CTF captures, S&D kills, CA carrier
+    health),
     one row per connected player with live score and K/D/A plus mode columns."""
     ctf = GAME_MODE == MODE_CAPTURE_THE_FLAG
     with _clients_lock:
@@ -3412,6 +3420,9 @@ def _scoreboard_msg():
                    for c in _clients if c.alive]
     if ctf:
         header = f"GOVERNMENT {_ctf_score[0]}    -    PIRATES {_ctf_score[1]}"
+    elif GAME_MODE == MODE_SEARCH_AND_DESTROY:
+        kills = match_stats.team_kills((team, st) for _, team, st, _ in players)
+        header = f"GOVERNMENT {kills[0]} kills    -    PIRATES {kills[1]} kills"
     else:
         with _carrier_lock:
             hp = {CARRIERS[nid]["team"]: _carrier_hp.get(nid, 0.0) for nid in CARRIERS}
@@ -3520,8 +3531,8 @@ def _relay_chat(cl, text, team_only, now=None):
 # lobby rolls a fresh mode + level like retail (MB_ROTATE=0 keeps them unless vetoed).
 LOBBY_VOTE   = os.environ.get("MB_LOBBY_VOTE", "1") != "0"
 LOBBY_SECS   = float(os.environ.get("MB_LOBBY_SECS", str(lobby_vote.LOBBY_SECS)))
-VOTE_MODES   = tuple(int(m) for m in os.environ.get("MB_VOTE_MODES", "0,2").split(",") if m.strip())
-                                # modes a veto can pick (Search and Destroy=1 exists in the client, not in gs_stub)
+VOTE_MODES   = tuple(int(m) for m in os.environ.get("MB_VOTE_MODES", "0,1,2").split(",") if m.strip())
+                                # modes a veto can pick (0 CA, 1 Search and Destroy, 2 CTF)
 ROTATE_ON_REMATCH = os.environ.get("MB_ROTATE", "1") != "0"
 LEVEL_SWAP   = os.environ.get("MB_LEVEL_SWAP", "1") != "0"   # rebuild skybox + rocks for the new level
 SKYBOX_SWAP  = os.environ.get("MB_SKYBOX_SWAP", "1") != "0"  # re-create the Skybox (destroy+create)
@@ -3725,7 +3736,7 @@ def _enter_match(players):
     if not players:
         return
     time.sleep(0.2)
-    state = _mco_state(3, -1, 300.0)
+    state = _mco_state(3, -1, _match_timer())
     for c in players:
         _send_safe(c, state, "Match(3)")
     # Re-fire op0 AFTER entering Match so localPlayerTeamAssigned runs in the hangar context, then op1
@@ -3754,7 +3765,7 @@ def _enter_match(players):
 def _lobby_check(now=None):
     """One lobby tick (FUN_004939b0/FUN_00493760): drop leavers' vetoes, push changed counts,
     start the match on the ready share or the timer."""
-    global _phase, _lobby_deadline, _lobby_sent
+    global _phase, _lobby_deadline, _lobby_sent, _match_start_t
     now = time.monotonic() if now is None else now
     start, push, changes = None, False, []
     with _lobby_lock:
@@ -3769,7 +3780,7 @@ def _lobby_check(now=None):
         changes = _vote.tally(set(humans)) if LOBBY_VOTE else []
         ready = sum(1 for c in humans if c.ready)
         if lobby_vote.should_start(ready, len(humans), now, _lobby_deadline):
-            _phase, _lobby_deadline = PHASE_MATCH, None
+            _phase, _lobby_deadline, _match_start_t = PHASE_MATCH, None, now
             for c in humans:
                 c.in_match, c.ready = True, False
             start = (humans, _vote.mode, _vote.level, ready)
@@ -3792,6 +3803,7 @@ def _lobby_loop():
         time.sleep(0.25)
         try:
             _lobby_check()
+            _match_clock_check()
         except Exception as e:
             log(f"  [lobby] tick failed: {e}")
 
@@ -3839,9 +3851,9 @@ def _player_ready(cl, on):
 
 def _begin_lobby(secs, rotate):
     """Lobby start (FUN_00494710): everyone back to the lobby screen with a fresh vote."""
-    global _phase, _lobby_deadline, _lobby_sent
+    global _phase, _lobby_deadline, _lobby_sent, _match_start_t
     with _lobby_lock:
-        _phase = PHASE_LOBBY
+        _phase, _match_start_t = PHASE_LOBBY, None
         _lobby_deadline = time.monotonic() + secs
         if rotate and LOBBY_VOTE:
             _vote.rotate()
@@ -3857,12 +3869,62 @@ def _begin_lobby(secs, rotate):
 
 def _lobby_reset_empty():
     """The last real player left: an empty server waits in the lobby with no vetoes."""
-    global _phase, _lobby_deadline
+    global _phase, _lobby_deadline, _match_start_t
     with _lobby_lock:
         if _phase == PHASE_MATCH:
             _phase = PHASE_LOBBY
-        _lobby_deadline = None
+        _lobby_deadline = _match_start_t = None
         _vote.clear()
+
+# ── s69: MATCH CLOCK + SEARCH AND DESTROY — retail win check FUN_00493120 (match_stats.py) ────────
+# Match(3) is SetPhase(3, 0): the MCO timer is phase start - now (W+0x138 = W+0x130 + timer) and the
+# HUD clock (FUN_0044a290) shows FUN_00494a70 - elapsed = 900 s - elapsed in every mode (gs_stub sent
+# +300 before s69, i.e. a 20:00 clock). When the clock runs out the leading team wins — carrier
+# health (CA), kills (S&D), captures (CTF) — and a tie picks a random team. Search and Destroy also
+# ends early once the kill totals differ and a team reaches SAD_KILL_LIMIT (retail 1000; the HUD
+# meter is always team kills / 1000, so a lower dev limit won't fill it). S&D has no flags and no
+# carrier damage (both are mode-gated already).
+MATCH_SECS     = float(os.environ.get("MB_MATCH_SECS", str(match_stats.MATCH_SECS)))  # 0 = no limit
+SAD_KILL_LIMIT = int(os.environ.get("MB_SAD_KILL_LIMIT", str(match_stats.SAD_KILL_LIMIT)))
+_match_start_t = None          # monotonic time Match(3) began (guarded by _lobby_lock)
+
+def _match_timer(now=None):
+    """MCO timer for Match(3): phase start - now (0 at the start, -elapsed for a later joiner)."""
+    now = time.monotonic() if now is None else now
+    with _lobby_lock:
+        if _phase != PHASE_MATCH or _match_start_t is None:
+            return 0.0
+        return _match_start_t - now
+
+def _team_scores():
+    """{team: score} the retail win check compares in the current mode."""
+    if GAME_MODE == MODE_SEARCH_AND_DESTROY:
+        with _clients_lock:
+            players = [(c.carrier_idx, dict(c.stats)) for c in _clients if c.alive]
+        return match_stats.team_kills(players)
+    if GAME_MODE == MODE_CAPTURE_THE_FLAG:
+        return dict(_ctf_score)
+    with _carrier_lock:
+        hp = {CARRIERS[nid]["team"]: max(0.0, _carrier_hp.get(nid, 0.0)) for nid in CARRIERS}
+    return {0: hp.get(0, 0.0), 1: hp.get(1, 0.0)}
+
+def _match_clock_check(now=None):
+    """Match tick: end the match when the clock runs out (FUN_00493120)."""
+    global _match_start_t
+    if MATCH_SECS <= 0:
+        return
+    now = time.monotonic() if now is None else now
+    with _lobby_lock:
+        if (_phase != PHASE_MATCH or _match_start_t is None or _match_over
+                or now - _match_start_t <= MATCH_SECS):
+            return
+        _match_start_t = None                    # claim the timeout once
+    scores = _team_scores()
+    team = match_stats.timeout_winner(scores, random)
+    tie = " (tie: random team)" if match_stats.leader(scores) is None else ""
+    log(f"  [match] clock ran out ({MATCH_SECS:g}s): {_mode_name(GAME_MODE)} "
+        f"{scores.get(0, 0):g}-{scores.get(1, 0):g} -> team {team}{tie}")
+    _declare_winner(team)
 
 # ── s64: MATCH RESTART — rematch without restarting the stubs ─────────────────────────────
 # Retail (RoidsWorld_Update 0x493a10, server-gated; SetPhase FUN_00494630): Post-match(4) 8 s ->
@@ -3971,12 +4033,14 @@ def _declare_winner(team):
     'Post-match wrapup' with the winner already in W+0x148; we mirror that: state=4 +
     winner=team (svarint -> world+0x10c[team]). The MCO state-change fires the client's
     match-end UI transition (W+0x104 vtable[0x2c])."""
-    global _match_over, _phase
+    global _match_over, _phase, _match_start_t
     _match_over = True
+    with _lobby_lock:
+        _match_start_t = None                    # s69: the match clock stops
     if REMATCH:
         with _lobby_lock:
             _phase = PHASE_POST                  # s68: no Ready/veto until the next lobby
-    log(f"  [ctf] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
+    log(f"  [match] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
     _broadcast_all(_mco_state(4, team, REMATCH_POSTMATCH_SECS))
     _record_match(team)
     _start_rematch(team)                         # s64: 4 -> 5 -> reset -> 2 -> 3
@@ -3985,6 +4049,7 @@ def _load_scoring_spec():
     """Per-mode scoring table from media/roids/specs/scoring/<mode>.json (sibling of
     the ships spec dir). Multipliers on xpBase=100; Cred earned == score."""
     name = {MODE_CARRIER_ASSAULT: "carrier_assault",
+            MODE_SEARCH_AND_DESTROY: "default",      # the client (FUN_0047c8f0) has no S&D spec
             MODE_CAPTURE_THE_FLAG: "capture_the_flag"}.get(GAME_MODE, "default")
     path = os.path.join(os.path.dirname(SPECS_DIR.rstrip("/")), "scoring", f"{name}.json")
     try:
@@ -4008,8 +4073,8 @@ def _record_match(winner_team):
             present = [c for c in _clients if c.player_id is not None]
         if not present:
             return
-        mode = {MODE_CARRIER_ASSAULT: "CA", MODE_CAPTURE_THE_FLAG: "CTF"}.get(
-            GAME_MODE, str(GAME_MODE))
+        mode = {MODE_CARRIER_ASSAULT: "CA", MODE_SEARCH_AND_DESTROY: "SaD",
+                MODE_CAPTURE_THE_FLAG: "CTF"}.get(GAME_MODE, str(GAME_MODE))
         mid = STORE.match_start(mode)
         players, rewards = [], []
         for c in present:
@@ -4467,7 +4532,7 @@ def handle(conn, addr):
         # tears it down and snaps to the spectator view. STAY in Lobby so the menu
         # stays up and the user can pick a ship. Re-enable SEND_MATCH once deploy works.
         if SEND_MATCH:
-            state_msg = _mco_state(3, -1, 300.0)
+            state_msg = _mco_state(3, -1, _match_timer())
             log(f"  [repl] MCO state=Match(3): {state_msg.hex()}")
             send_msg(conn, state_msg)
             time.sleep(0.3)

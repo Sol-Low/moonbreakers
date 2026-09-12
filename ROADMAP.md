@@ -178,21 +178,22 @@ Make a session survive normal play.
   the shared lobby starts on >59% Ready or `MB_LOBBY_SECS` (120), the voted CA↔CTF + level is
   applied at match start, and each match end rolls a new mode + level like retail (`MB_ROTATE`,
   `MB_VOTE_MODES`, `MB_LEVEL`). GUI-tested: veto system works (2026-09-12).
-- ⬜ **Skyboxes broken (s68 GUI test).** User report after the lobby-veto change: skyboxes are
-  broken. Symptom not yet detailed. Before s68 gs_stub always created `starcube3` once at join.
-  Now it creates the level's skybox at join (default level rock-field → `starcube4`) and a level
-  change does Skybox `[3][2]` destroy + create. Suspects:
-  - destroy/re-create of the Skybox object (never tested before; `MB_SKYBOX_SWAP=0` skips it);
-  - the non-starcube3 cubemaps / their scene lights.
-  Ruled out: spec ids — each skyboxes/*.json `id` equals its file name.
+- ✅ **Skyboxes (s68 GUI report).** Reported broken right after the lobby-veto change, then
+  working again in the next GUI session (2026-09-12) with no code change. If it recurs, suspects:
+  the Skybox destroy + create on a level swap (`MB_SKYBOX_SWAP=0` skips it) or the per-level
+  cubemaps (rock-field → `starcube4`).
 - ⬜ **Retail level layouts.** Only the rock-field slab mirrors its retail recipe; broken-moon and
   broadsides rock fields are provisional (`LEVEL_ROCKS`). Decode `FUN_0045ce80` / `FUN_0045fb20`
   (rock batches `FUN_00460b10`: count, box half-extents, type filter, spin; carriers
   `FUN_00460290`). Carriers stay at gs_stub's positions (moving them needs a re-create).
-- ⬜ **Search and Destroy mode (1) — wanted, later.** Client has it (LOC0396 "Team with the most
-  kills wins", lobby image `ui_lobby_gametype_SaD.png`); gs_stub serves CA + CTF only, so votes
-  skip it (`MB_VOTE_MODES=0,2`). Needs: kill-count win condition, no flags, no carrier damage,
-  scoring spec for mode 1, then add 1 to `MB_VOTE_MODES`.
+- 🟡 **Search and Destroy mode (1).** s69, retail win check `FUN_00493120`: a team's score is its
+  players' kills; the match ends when the 15-min clock runs out (most kills wins, a tie picks a
+  random team) or a team reaches 1000 kills (`MB_SAD_KILL_LIMIT`). No flags, no carrier damage,
+  `scoring/default.json`. In the vote pool (`MB_VOTE_MODES=0,1,2`) and its own region + server
+  (:9093, `gs_stub_sad.log`). Also s69, every mode: the retail match clock — Match(3) sends the
+  elapsed time (the HUD should start at 15:00; the old +300 computes to 20:00) and CA/CTF matches
+  now end at 0:00 with the leader winning (`MB_MATCH_SECS`, 0 = off). NEEDS GUI TEST (S&D in the
+  region picker, lobby image/name, HUD kill meter + clock, Tab header, results screen).
 - 🟡 **N-player (>2) support.** Stub mostly parameterized (slots, remote ids, teams);
   verify 3–4 players, tube assignment, team balance.
 - ⬜ **Reconnect handling** (client drops and rejoins mid-match).

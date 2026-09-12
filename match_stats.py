@@ -64,3 +64,42 @@ def scoreboard_rows(players, ctf):
             row += f"   turrets {g('turret_kills', 0)}  torpedo hits {g('torpedo_hits', 0)}"
         rows.append(row)
     return rows
+
+
+# ── Search and Destroy + the match clock (s69 RE, mb_debug.exe) ──────────────────────────────────
+# Retail win check FUN_00493120 (server only, every Match tick):
+#   mode 1: a team's score = the sum of its players' kills (FUN_00493550 over Player stats slot 0,
+#           getter 0x47d190). The match ends early once the totals differ and one reaches
+#           FUN_00493510 = 1000 (also the HUD meter's denominator, FUN_004959e0); the leader wins.
+#   every mode: the match ends when now - phase start (W+0x130 - W+0x138) exceeds FUN_00494a70 =
+#           900 s (the same for all modes, 0x908ea8..0x908eb4); the leader wins, a tie picks a
+#           random team. Match(3) is SetPhase(3, 0), so the HUD clock (FUN_0044a290) shows
+#           900 - elapsed.
+SAD_KILL_LIMIT = 1000
+MATCH_SECS = 900.0
+
+
+def team_kills(players):
+    """{team: kills} over [(team, stats)] — the Search and Destroy team score."""
+    out = {0: 0, 1: 0}
+    for team, st in players:
+        if team in out:
+            out[team] += int(st.get("kills", 0))
+    return out
+
+
+def leader(scores):
+    """The team with strictly the higher score in {0: a, 1: b}, else None."""
+    a, b = scores.get(0, 0), scores.get(1, 0)
+    return 0 if a > b else 1 if b > a else None
+
+
+def kill_limit_reached(kills, limit=SAD_KILL_LIMIT):
+    """FUN_00493120 mode 1: the totals differ and a team has reached the limit."""
+    return leader(kills) is not None and max(kills.get(0, 0), kills.get(1, 0)) >= limit
+
+
+def timeout_winner(scores, rng):
+    """Winner when the match clock runs out: the leader, else a random team (retail rand())."""
+    team = leader(scores)
+    return team if team is not None else rng.choice((0, 1))
