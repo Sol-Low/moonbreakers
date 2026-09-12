@@ -14,3 +14,5 @@ moonbreakers.conf
 moonbreakers.db
 moonbreakers.db-*
 moonbreakers.db.*.bak
+# live gs_stub status files (launcher server list)
+status/

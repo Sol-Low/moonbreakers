@@ -29,7 +29,7 @@ IP="${1:-$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+')}"
 URL="http://${IP}:8080/"
 
 echo "Building LAN client -> $URL"
-MB_PATCH_OUT="mb_lan.exe" MB_PATCH_URL="$URL" python3 wdbg/patch_url_permanent.py
+MB_GAMEDIR="$GAMEDIR" MB_PATCH_OUT="mb_lan.exe" MB_PATCH_URL="$URL" python3 wdbg/patch_url_permanent.py
 
 # Fixed file offsets of the swappable URL slot (from the patcher — fixed-width cave, so
 # these are build-independent). The Windows side re-points the exe by overwriting just

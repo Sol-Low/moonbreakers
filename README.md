@@ -37,6 +37,16 @@ Technical deep-dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - A second machine (Windows or Linux+Proton) for real LAN play — optional;
   everything also runs on one box.
 
+## Easiest: the launcher
+
+Players run **`python3 launcher.py`**: it finds the game in your Steam libraries, keeps a server
+list with live status (who's playing which mode), patches its own copy of the client for the
+server you pick, and starts the game. Whoever hosts runs **`python3 server_manager.py`** — a
+window, or `--headless` on a dedicated box — which runs and supervises the backend, then shares
+the address it shows. Guide: [docs/LAUNCHER.md](docs/LAUNCHER.md).
+
+The rest of this README is the manual / developer route.
+
 ## Quick start — one machine
 
 ### Backend (Docker — recommended)
@@ -113,6 +123,9 @@ server box's client first, then the second machine; both Play → Matchmake.
 ```
 gs_stub.py            game server (tuning flags documented inline at the top)
 ubernet_stub.py       UberNet backend stub
+launcher.py           player launcher: server list, client patching, game launch
+server_manager.py     host tool: runs + supervises the stubs (window or --headless)
+mblauncher/           shared code for those two (docs/LAUNCHER.md)
 docker-compose.yml    backend stubs (UberNet + game server) — primary deployment
 run_server.sh         start/stop/status without Docker (--lan for LAN play)
 run_game.sh           client launcher (protontricks)

@@ -5154,6 +5154,39 @@ def handle(conn, addr):
         conn.close()
         log(f"[CONN] {addr} done")
 
+# ── s71: live status file (launcher server list + server manager) ───────────────────────────
+# Every STATUS_PERIOD s this server writes {port, mode, level, phase, players, updated} to
+# $MB_DATA_DIR/status/gs_<port>.json (atomic replace). ubernet_stub's GET /launcher/info serves
+# the files to player launchers; a file older than ~10 s means the server is down.
+# MB_STATUS_FILE overrides the path; "0" turns it off.
+STATUS_FILE   = os.environ.get("MB_STATUS_FILE", os.path.join(_DATA_DIR, "status", f"gs_{GAMESERVER_PORT}.json"))
+STATUS_PERIOD = 2.0
+_PHASE_NAMES  = {PHASE_LOBBY: "Lobby", PHASE_MATCH: "Match", PHASE_POST: "Post-match"}
+
+def _status_snapshot():
+    with _clients_lock:
+        players = [c.name for c in _clients if not c.is_dummy]
+    mode, level = _built
+    return {"port": GAMESERVER_PORT, "mode": mode, "mode_name": _mode_name(mode),
+            "level": _level_name(level), "phase": _PHASE_NAMES.get(_phase, str(_phase)),
+            "players": players, "pid": os.getpid(), "updated": time.time()}
+
+def _status_loop():
+    last_err = None
+    while True:
+        try:
+            os.makedirs(os.path.dirname(STATUS_FILE) or ".", exist_ok=True)
+            tmp = STATUS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(_status_snapshot(), fh)
+            os.replace(tmp, STATUS_FILE)
+            last_err = None
+        except Exception as e:
+            if str(e) != last_err:
+                log(f"[status] can't write {STATUS_FILE}: {e}")
+                last_err = str(e)
+        time.sleep(STATUS_PERIOD)
+
 def main():
     with open(LOG, "w") as f:
         f.write(f"# gs_stub started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
@@ -5162,6 +5195,8 @@ def main():
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", GAMESERVER_PORT))
     s.listen(5)
+    if STATUS_FILE not in ("", "0"):
+        threading.Thread(target=_status_loop, daemon=True).start()
     log(f"[*] Game server stub listening on :{GAMESERVER_PORT}  "
         f"[GAME_MODE={GAME_MODE} {_mode_name(GAME_MODE)}, level {_level_name(INITIAL_LEVEL)}]")
     threading.Thread(target=_lobby_loop, daemon=True).start()

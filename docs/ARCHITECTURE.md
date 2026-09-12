@@ -325,3 +325,19 @@ mesh for line-of-sight (`TURRET_LOS_MESH`).
 - Game runs without Steam thanks to `steam_appid.txt` (208030) in the game dir.
 - Shell gotchas: no foreground `sleep` in batches; bracket-trick pkill
   (`pkill -f '[u]bernet_stub'`) to avoid self-match.
+
+## 8. Launcher + server manager (s71)
+
+User-facing front ends over the same stubs; guide in `docs/LAUNCHER.md`.
+- `launcher.py` (players) bakes `mb_launcher.exe` into the game dir with
+  `patch_url_permanent.bake()` — the library form of the CLI, byte-identical output — for the
+  chosen server. Marker `.mb_launcher.exe.baked.json` = URL + options + source/patcher sha256.
+  Source = `mb_debug.exe.orig`, else `mb_debug.exe` (Steam build sha256 `ebcb5137…`); a wrong byte
+  at any patch site raises `PatchError` and writes nothing. `mb_server.exe`/`mb_lan.exe` untouched.
+- `server_manager.py` (host): `mblauncher.server.Supervisor` spawns ubernet_stub + one gs_stub per
+  enabled mode with env from its settings (`build_specs`), restarts crashes, and records pids in
+  `$MB_DATA_DIR/server_manager.pids.json` for stale cleanup.
+- Discovery: gs_stub rewrites `$MB_DATA_DIR/status/gs_<port>.json` every 2 s (`MB_STATUS_FILE`,
+  `0` = off); ubernet_stub serves them at `GET /launcher/info` (not logged) with `MB_SERVER_NAME`,
+  `MB_SERVER_MOTD` and `client.sad_kills` (= `MB_SAD_KILL_LIMIT`, which the launcher bakes as
+  patch 7). `MB_ENABLED_MODES` limits the regions ubernet_stub offers.

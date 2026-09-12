@@ -4,6 +4,10 @@
 This is the single source of truth: it copies mb_debug.exe.orig -> mb_server.exe
 and applies every permanent patch. Re-run it any time to regenerate.
 
+Library use (s71, the player launcher): `bake(orig, out, url, send_hz=..., ...)` applies the
+same patches to any source/output path and raises PatchError instead of exiting; the CLI
+below is a thin env-var wrapper around it and produces identical bytes.
+
 Patch 1 (URL):  make standalone-build's UberNet URL = localhost (no winedbg).
 Patch 2 (SYNC): normalize is_local_player (FUN_00411b00) so only +0x4a==1 counts
                 as the local player. Replicator-created remote player objects skip
@@ -46,22 +50,28 @@ Executable cave: end-of-.text zero padding, VA 0x8f27a1 (file 0x4f1ba1, ~94 byte
 
 Detour site 0x4d456f: 8b4dec 83c110 51  (MOV ECX,[EBP-0x14]; ADD ECX,0x10; PUSH ECX)
 """
-import shutil, os, struct, sys
+import os, struct, sys, tempfile
 
-GD   = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
-# Output exe + baked UberNet URL are overridable so we can build a LAN variant:
-#   MB_PATCH_OUT=mb_lan.exe MB_PATCH_URL=http://192.168.86.25:8080/ python3 patch_url_permanent.py
-# Defaults reproduce the same-machine mb_server.exe (localhost).
-EXE  = os.path.join(GD, os.environ.get("MB_PATCH_OUT", "mb_server.exe"))
-ORIG = os.path.join(GD, "mb_debug.exe.orig")
-URL_STR = os.environ.get("MB_PATCH_URL", "http://localhost:8080/")
+# Game dir for the CLI (run_game.sh / build_lan_client.sh pass MB_GAMEDIR from moonbreakers.conf).
+GD   = os.environ.get("MB_GAMEDIR", "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers")
+DEFAULT_URL = "http://localhost:8080/"
+
+
+class PatchError(Exception):
+    """The source exe doesn't carry the expected original bytes (not a pristine mb_debug.exe)."""
+
 
 TXT_BASE = 0x400c00              # file = VA - TXT_BASE
 def f(va): return va - TXT_BASE
+# VA<->file (.rdata): file = VA - 0x401400   (.rdata RVA 0x4f3000 -> raw 0x4f1c00).
+RDATA_BASE   = 0x401400
+def fr(va): return va - RDATA_BASE
 
 SITE_VA = 0x4d456f               # detour origin
 RET_VA  = 0x4d4576               # continue here after cave (after original PUSH ECX)
 CAVE_VA = 0x8f27a1               # executable cave (end-of-.text padding)
+CAVE_PAD = 94                    # usable bytes of end-of-.text padding at CAVE_VA
+SITE_OLD = bytes.fromhex("8b4dec83c11051")
 
 # ---- URL storage: a FIXED-WIDTH 32-byte data slot in the cave ----
 # The buffer at *(service+0x14) is a heap std::string with cap=31 (32-byte alloc). We
@@ -72,42 +82,43 @@ CAVE_VA = 0x8f27a1               # executable cave (end-of-.text padding)
 # bytes — no re-running this whole patcher — which is how the Windows client (mb_setip,
 # no Python) re-points itself. The exposed offsets are URLSLOT_FILEOFF / URLSIZE_FILEOFF.
 URL_CAP  = 32                                    # fixed slot = 8 dwords (= the 32B alloc)
-URL_SIZE = len(URL_STR)
-assert URL_SIZE <= URL_CAP - 1, f"URL too long for cap-31 buffer: {URL_SIZE}"
-url_slot = URL_STR.encode() + b"\x00" * (URL_CAP - URL_SIZE)   # 32B, NUL-padded
 
-# ---- build cave code (fixed length; data blob appended after) ----
-# Preserves EAX/ESI/EDI (downstream of the detour site relies on them); leaves ECX =
-# service+0x10 and re-pushes it = the original `PUSH ECX` the detour replaced.
-code  = b"\x8b\x4d\xec"          # MOV ECX,[EBP-0x14]      ; ECX = service
-code += b"\x56\x57\x50"          # PUSH ESI; PUSH EDI; PUSH EAX
-code += b"\x8b\x79\x14"          # MOV EDI,[ECX+0x14]      ; EDI = *(service+0x14) = dst heap buf
-ESI_IMM_OFF = len(code) + 1      # offset of the imm32 inside "MOV ESI,imm32"
-code += b"\xbe" + b"\x00\x00\x00\x00"                   # MOV ESI, <data_va>  (patched below)
-URLSIZE_CODE_OFF = len(code) + 3 # offset of the imm32 inside "MOV [ECX+0x24],imm32"
-code += b"\xc7\x41\x24" + struct.pack("<I", URL_SIZE)  # MOV [ECX+0x24], size
-code += b"\x51"                  # PUSH ECX                ; save service base (REP clobbers ECX)
-code += b"\xb9" + struct.pack("<I", URL_CAP // 4)       # MOV ECX, 8
-code += b"\xf3\xa5"              # REP MOVSD               ; copy 8 dwords data_va -> heap buf
-code += b"\x59"                  # POP ECX                 ; ECX = service base
-code += b"\x58\x5f\x5e"          # POP EAX; POP EDI; POP ESI
-code += b"\x83\xc1\x10"          # ADD ECX,0x10            ; ECX = service+0x10 (original arg)
-code += b"\x51"                  # PUSH ECX                ; the original combiner base arg
-jmp_back_src = CAVE_VA + len(code) + 5
-code += b"\xe9" + struct.pack("<I", (RET_VA - jmp_back_src) & 0xFFFFFFFF)  # JMP back to RET_VA
 
-DATA_VA = CAVE_VA + len(code)                    # URL blob sits right after the code
-code = code[:ESI_IMM_OFF] + struct.pack("<I", DATA_VA) + code[ESI_IMM_OFF + 4:]
-cave = code + url_slot
+def _url_cave(url):
+    """(cave bytes, URL-slot file offset, size-immediate file offset) for a baked URL."""
+    url_size = len(url)
+    if url_size > URL_CAP - 1:
+        raise ValueError(f"URL too long for cap-31 buffer: {url_size} ({url})")
+    url_slot = url.encode("ascii") + b"\x00" * (URL_CAP - url_size)   # 32B, NUL-padded
 
-# Constant file offsets of the swappable fields (for build_lan_client.sh / mb_setip):
-URLSLOT_FILEOFF = f(DATA_VA)                     # 32-byte NUL-padded URL string
-URLSIZE_FILEOFF = f(CAVE_VA) + URLSIZE_CODE_OFF  # 4-byte LE size immediate
+    # ---- build cave code (fixed length; data blob appended after) ----
+    # Preserves EAX/ESI/EDI (downstream of the detour site relies on them); leaves ECX =
+    # service+0x10 and re-pushes it = the original `PUSH ECX` the detour replaced.
+    code  = b"\x8b\x4d\xec"          # MOV ECX,[EBP-0x14]      ; ECX = service
+    code += b"\x56\x57\x50"          # PUSH ESI; PUSH EDI; PUSH EAX
+    code += b"\x8b\x79\x14"          # MOV EDI,[ECX+0x14]      ; EDI = *(service+0x14) = dst heap buf
+    esi_imm_off = len(code) + 1      # offset of the imm32 inside "MOV ESI,imm32"
+    code += b"\xbe" + b"\x00\x00\x00\x00"                   # MOV ESI, <data_va>  (patched below)
+    urlsize_code_off = len(code) + 3 # offset of the imm32 inside "MOV [ECX+0x24],imm32"
+    code += b"\xc7\x41\x24" + struct.pack("<I", url_size)  # MOV [ECX+0x24], size
+    code += b"\x51"                  # PUSH ECX                ; save service base (REP clobbers ECX)
+    code += b"\xb9" + struct.pack("<I", URL_CAP // 4)       # MOV ECX, 8
+    code += b"\xf3\xa5"              # REP MOVSD               ; copy 8 dwords data_va -> heap buf
+    code += b"\x59"                  # POP ECX                 ; ECX = service base
+    code += b"\x58\x5f\x5e"          # POP EAX; POP EDI; POP ESI
+    code += b"\x83\xc1\x10"          # ADD ECX,0x10            ; ECX = service+0x10 (original arg)
+    code += b"\x51"                  # PUSH ECX                ; the original combiner base arg
+    jmp_back_src = CAVE_VA + len(code) + 5
+    code += b"\xe9" + struct.pack("<I", (RET_VA - jmp_back_src) & 0xFFFFFFFF)  # JMP back to RET_VA
 
-# ---- detour at SITE_VA: JMP CAVE_VA + 2 NOP (overwrites 7 bytes) ----
-rel_to_cave = (CAVE_VA - (SITE_VA + 5)) & 0xFFFFFFFF
-detour = b"\xe9" + struct.pack("<I", rel_to_cave) + b"\x90\x90"
-assert len(detour) == 7, len(detour)
+    data_va = CAVE_VA + len(code)                    # URL blob sits right after the code
+    code = code[:esi_imm_off] + struct.pack("<I", data_va) + code[esi_imm_off + 4:]
+    return code + url_slot, f(data_va), f(CAVE_VA) + urlsize_code_off
+
+
+# Constant file offsets of the swappable fields (for build_lan_client.sh / mb_setip) — the same
+# for every URL because the slot is fixed-width.
+_, URLSLOT_FILEOFF, URLSIZE_FILEOFF = _url_cave(DEFAULT_URL)
 
 # ---- detour at SITE_VA: JMP CAVE_VA + 2 NOP (overwrites 7 bytes) ----
 rel_to_cave = (CAVE_VA - (SITE_VA + 5)) & 0xFFFFFFFF
@@ -136,7 +147,6 @@ assert len(islocal_new) == len(ISLOCAL_OLD), len(islocal_new)
 # gs_stub (player+0x50 = clock + secs-to-wave), the overlay shows a REAL "Launching in N".
 # So default = countdown ON = DON'T suppress. Set MB_LAUNCH_COUNTDOWN=0 to restore the suppress
 # (e.g. if gs_stub isn't driving the countdown -> avoids a stuck "Launching in 0").
-LAUNCH_COUNTDOWN = os.environ.get("MB_LAUNCH_COUNTDOWN", "1") != "0"
 OVERLAY_VA  = 0x44f732
 OVERLAY_OLD = bytes.fromhex("0f8414010000")          # JZ 0x44f84c
 # JMP rel32 to same target: 0x44f84c - (0x44f732+5) = 0x115, pad to 6 bytes with NOP
@@ -155,14 +165,8 @@ assert len(overlay_new) == len(OVERLAY_OLD), len(overlay_new)
 # Single READ xref (the send gate); nothing else depends on it -> safe to retune.
 # Bandwidth is trivial on LAN (~50 B/sample * Hz * players). Default 30 Hz (conservative 2x);
 # set MB_SEND_HZ=60 to match the stub's 60 Hz emitter exactly.
-# VA<->file (.rdata): file = VA - 0x401400   (.rdata RVA 0x4f3000 -> raw 0x4f1c00).
-RDATA_BASE   = 0x401400
-def fr(va): return va - RDATA_BASE
-SEND_HZ      = float(os.environ.get("MB_SEND_HZ", "30"))
 SENDRATE_VA  = 0x91cd7c
 SENDRATE_OLD = bytes.fromhex("8988883d")             # 0.06667s (~15 Hz), stock value
-sendrate_new = struct.pack("<f", 1.0 / SEND_HZ)
-assert len(sendrate_new) == len(SENDRATE_OLD)
 
 # ---- Patch 7 (LAUNCH THROW) — shorten the hangar-launch fling distance/time ----
 # The per-ship tick FUN_00531590 sets the launch-end time at 0x5316b6:
@@ -178,9 +182,6 @@ assert len(sendrate_new) == len(SENDRATE_OLD)
 # VA<->file (.rdata): file = VA - 0x401400 (fr()).
 LAUNCH_VA    = 0x91e164
 LAUNCH_OLD   = struct.pack("<f", 550.0)
-LAUNCH_SCALE = float(os.environ.get("MB_LAUNCH_SCALE", "0.5"))
-launch_new   = struct.pack("<f", 550.0 * LAUNCH_SCALE)
-assert len(launch_new) == len(LAUNCH_OLD)
 
 # ---- Patch 6 (HEALTH BAR) — drive the HUD health from server HP ----
 # ★s57 (2026-09-07): RETARGETED to ship+0x70 after finding the real health pair statically.
@@ -219,22 +220,8 @@ assert len(launch_new) == len(LAUNCH_OLD)
 # bar back up between hits. If either bites, switch to absolute-set (gs_stub sends remaining HP
 # in a spare DamageInfo field and the cave FSTPs that instead of FSUB).
 # MB_HEALTH=0 disables; MB_HEALTH_OFF=0x74 goes back to the old (wrong) field for A/B testing.
-HEALTH_PATCH   = os.environ.get("MB_HEALTH", "0") != "0"   # s58: OFF (see header)
 HEALTH_DET_VA  = 0x533b6c
 HEALTH_DET_OLD = bytes.fromhex("c745fc00000000")          # MOV [EBP-4],0  (7B, displaced)
-HEALTH_CAVE_VA = CAVE_VA + len(cave)                      # 20B tail, right after URL code+slot
-HEALTH_OFF     = int(os.environ.get("MB_HEALTH_OFF", "0x74"), 0)   # s57c: back to +0x74
-assert 0 <= HEALTH_OFF <= 0x7f, "health offset must fit a disp8"
-OFF = bytes([HEALTH_OFF])
-health_cave = (b"\x8b\x45\xf0"                      # MOV EAX,[EBP-0x10]     ; this (Ship)
-               + b"\xd9\x40" + OFF                  # FLD  dword [EAX+off]   ; meter cur health
-               + b"\xd8\x6d\xc4"                    # FSUB dword [EBP-0x3c]  ; - DamageInfo.damage
-               + b"\xd9\x58" + OFF                  # FSTP dword [EAX+off]   ; store back
-               + b"\xc7\x45\xfc\x00\x00\x00\x00"    # MOV [EBP-4],0          ; displaced original
-               + b"\xc3")                           # RET -> 0x533b71 (NOP NOP -> 0x533b73)
-health_detour = b"\xe8" + struct.pack("<i", HEALTH_CAVE_VA - (HEALTH_DET_VA + 5)) + b"\x90\x90"
-assert len(health_detour) == len(HEALTH_DET_OLD), len(health_detour)
-assert HEALTH_CAVE_VA + len(health_cave) <= 0x8f2800, "health cave overflows .text padding"
 
 # ---- Patch 7 (S&D KILL TARGET) — s69 ----
 # FUN_00493510 is `MOV EAX,1000; RET`, the Search and Destroy kill target. The HUD team meter
@@ -243,47 +230,112 @@ assert HEALTH_CAVE_VA + len(health_cave) <= 0x8f2800, "health cave overflows .te
 # FUN_00493120, only runs on a server — gs_stub's MB_SAD_KILL_LIMIT; keep the two equal.
 SAD_KILLS_VA  = 0x493513
 SAD_KILLS_OLD = bytes.fromhex("b8e8030000")               # MOV EAX,0x3e8
-SAD_KILLS     = int(os.environ.get("MB_SAD_KILLS", "70"))
-assert 0 < SAD_KILLS < 2**31, "S&D kill target must be a positive int32"
-sad_kills_new = b"\xb8" + struct.pack("<i", SAD_KILLS)   # MOV EAX,SAD_KILLS
 
-PATCHES = [
-    (f(SITE_VA),       bytes.fromhex("8b4dec83c11051"), detour,       "detour @0x4d456f -> cave"),
-    (f(CAVE_VA),       b"\x00" * len(cave),             cave,         f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
-    (f(ISLOCAL_VA),    ISLOCAL_OLD,                     islocal_new,  "is_local_player @0x411b00 -> (==1)"),
-    (fr(SENDRATE_VA),  SENDRATE_OLD,                    sendrate_new, f"state-send period @0x91cd7c -> {SEND_HZ:g} Hz"),
-    (fr(LAUNCH_VA),    LAUNCH_OLD,                      launch_new,   f"launch throw const @0x91e164 550 -> {550.0*LAUNCH_SCALE:g} (scale {LAUNCH_SCALE:g})"),
-    (f(SAD_KILLS_VA),  SAD_KILLS_OLD,                   sad_kills_new, f"S&D kill target @0x{SAD_KILLS_VA:x} 1000 -> {SAD_KILLS}"),
-]
-if not LAUNCH_COUNTDOWN:
-    # Suppress the overlay (old behavior) only when the countdown is explicitly disabled.
-    PATCHES.append(
-        (f(OVERLAY_VA), OVERLAY_OLD, overlay_new, "suppress 'Launching in 0' overlay @0x44f732"))
-else:
-    print("  (MB_LAUNCH_COUNTDOWN on -> overlay NOT suppressed; gs_stub drives player+0x50)")
-if HEALTH_PATCH:
-    PATCHES += [
-        (f(HEALTH_CAVE_VA), b"\x00" * len(health_cave), health_cave,
-         f"health cave @0x{HEALTH_CAVE_VA:x} ({len(health_cave)}B)"),
-        (f(HEALTH_DET_VA),  HEALTH_DET_OLD,             health_detour,
-         f"health: op3 -=dmg into ship+0x{HEALTH_OFF:x} (meter cur -> HUD bars)"),
+
+def build_patches(url=DEFAULT_URL, send_hz=30.0, launch_countdown=True, launch_scale=0.5,
+                  health=False, health_off=0x74, sad_kills=70):
+    """[(file offset, original bytes, new bytes, description)] for one client build."""
+    cave, _, _ = _url_cave(url)
+    assert len(cave) <= CAVE_PAD, f"cave {len(cave)}B exceeds the ~{CAVE_PAD}B end-of-.text pad"
+    send_hz = float(send_hz)
+    if not send_hz > 0:
+        raise ValueError(f"send rate must be positive, got {send_hz}")
+    sendrate_new = struct.pack("<f", 1.0 / send_hz)
+    launch_scale = float(launch_scale)
+    launch_new = struct.pack("<f", 550.0 * launch_scale)
+    sad_kills = int(sad_kills)
+    if not 0 < sad_kills < 2**31:
+        raise ValueError("S&D kill target must be a positive int32")
+    sad_kills_new = b"\xb8" + struct.pack("<i", sad_kills)   # MOV EAX,SAD_KILLS
+
+    patches = [
+        (f(SITE_VA),       SITE_OLD,                        detour,       "detour @0x4d456f -> cave"),
+        (f(CAVE_VA),       b"\x00" * len(cave),             cave,         f"cave @0x{CAVE_VA:x} ({len(cave)}B)"),
+        (f(ISLOCAL_VA),    ISLOCAL_OLD,                     islocal_new,  "is_local_player @0x411b00 -> (==1)"),
+        (fr(SENDRATE_VA),  SENDRATE_OLD,                    sendrate_new, f"state-send period @0x91cd7c -> {send_hz:g} Hz"),
+        (fr(LAUNCH_VA),    LAUNCH_OLD,                      launch_new,   f"launch throw const @0x91e164 550 -> {550.0*launch_scale:g} (scale {launch_scale:g})"),
+        (f(SAD_KILLS_VA),  SAD_KILLS_OLD,                   sad_kills_new, f"S&D kill target @0x{SAD_KILLS_VA:x} 1000 -> {sad_kills}"),
     ]
+    if not launch_countdown:
+        # Suppress the overlay (old behavior) only when the countdown is explicitly disabled.
+        patches.append(
+            (f(OVERLAY_VA), OVERLAY_OLD, overlay_new, "suppress 'Launching in 0' overlay @0x44f732"))
+    if health:
+        health_off = int(health_off)
+        if not 0 <= health_off <= 0x7f:
+            raise ValueError("health offset must fit a disp8")
+        off = bytes([health_off])
+        health_cave_va = CAVE_VA + len(cave)                      # 20B tail, right after URL code+slot
+        health_cave = (b"\x8b\x45\xf0"                      # MOV EAX,[EBP-0x10]     ; this (Ship)
+                       + b"\xd9\x40" + off                  # FLD  dword [EAX+off]   ; meter cur health
+                       + b"\xd8\x6d\xc4"                    # FSUB dword [EBP-0x3c]  ; - DamageInfo.damage
+                       + b"\xd9\x58" + off                  # FSTP dword [EAX+off]   ; store back
+                       + b"\xc7\x45\xfc\x00\x00\x00\x00"    # MOV [EBP-4],0          ; displaced original
+                       + b"\xc3")                           # RET -> 0x533b71 (NOP NOP -> 0x533b73)
+        health_detour = b"\xe8" + struct.pack("<i", health_cave_va - (HEALTH_DET_VA + 5)) + b"\x90\x90"
+        assert len(health_detour) == len(HEALTH_DET_OLD), len(health_detour)
+        assert health_cave_va + len(health_cave) <= 0x8f2800, "health cave overflows .text padding"
+        patches += [
+            (f(health_cave_va), b"\x00" * len(health_cave), health_cave,
+             f"health cave @0x{health_cave_va:x} ({len(health_cave)}B)"),
+            (f(HEALTH_DET_VA),  HEALTH_DET_OLD,             health_detour,
+             f"health: op3 -=dmg into ship+0x{health_off:x} (meter cur -> HUD bars)"),
+        ]
+    return patches
+
+
+def bake(orig, out, url=DEFAULT_URL, log=None, **options):
+    """Write `out` = `orig` + every patch (options: see build_patches). Verifies each site's
+    original bytes first and raises PatchError on a mismatch, leaving `out` untouched; the
+    output is written to a temp file and moved into place."""
+    patches = build_patches(url, **options)
+    with open(orig, "rb") as fh:
+        data = bytearray(fh.read())
+    for off, old, new, desc in patches:
+        cur = bytes(data[off:off + len(old)])
+        if cur != old:
+            raise PatchError(f"MISMATCH @0x{off:x}: exp {old.hex()} got {cur.hex()}")
+        data[off:off + len(new)] = new
+        if log:
+            log(f"  ok 0x{off:x}: {desc}\n     {old.hex()} -> {new.hex()}")
+    fd, tmp = tempfile.mkstemp(prefix=".bake-", suffix=".exe",
+                               dir=os.path.dirname(os.path.abspath(out)))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, out)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return out
+
 
 def main():
-    assert len(cave) <= 94, f"cave {len(cave)}B exceeds the ~94B end-of-.text pad"
-    shutil.copyfile(ORIG, EXE)
-    print(f"reset {EXE} from clean .orig")
+    exe = os.path.join(GD, os.environ.get("MB_PATCH_OUT", "mb_server.exe"))
+    orig = os.path.join(GD, "mb_debug.exe.orig")
+    url = os.environ.get("MB_PATCH_URL", DEFAULT_URL)
+    options = dict(
+        send_hz=float(os.environ.get("MB_SEND_HZ", "30")),
+        launch_countdown=os.environ.get("MB_LAUNCH_COUNTDOWN", "1") != "0",
+        launch_scale=float(os.environ.get("MB_LAUNCH_SCALE", "0.5")),
+        health=os.environ.get("MB_HEALTH", "0") != "0",   # s58: OFF (see header)
+        health_off=int(os.environ.get("MB_HEALTH_OFF", "0x74"), 0),   # s57c: back to +0x74
+        sad_kills=int(os.environ.get("MB_SAD_KILLS", "70")),
+    )
+    if options["launch_countdown"]:
+        print("  (MB_LAUNCH_COUNTDOWN on -> overlay NOT suppressed; gs_stub drives player+0x50)")
+    cave, _, _ = _url_cave(url)
+    print(f"building {exe} from clean .orig")
     print(f"cave len = {len(cave)} bytes @ file 0x{f(CAVE_VA):x}")
     print(f"url slot @ file 0x{URLSLOT_FILEOFF:x} ({URL_CAP}B), size imm @ file 0x{URLSIZE_FILEOFF:x}")
-    with open(EXE, "r+b") as fh:
-        for off, old, new, desc in PATCHES:
-            fh.seek(off); cur = fh.read(len(old))
-            if cur != old:
-                print(f"  !! MISMATCH @0x{off:x}: exp {old.hex()} got {cur.hex()} -- ABORT")
-                sys.exit(1)
-            fh.seek(off); fh.write(new)
-            print(f"  ok 0x{off:x}: {desc}\n     {old.hex()} -> {new.hex()}")
-    print(f"done -> {os.path.basename(EXE)} @ {URL_STR}")
+    try:
+        bake(orig, exe, url, log=print, **options)
+    except PatchError as e:
+        print(f"  !! {e} -- ABORT")
+        sys.exit(1)
+    print(f"done -> {os.path.basename(exe)} @ {url}")
 
 if __name__ == "__main__":
     main()

@@ -37,11 +37,43 @@ _DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file
 # GAMESERVER_PORT_SAD (mode 1), CTF on GAMESERVER_PORT_CTF (mode 2). Region NAME is matched
 # case-insensitively; unknown/empty → first (CA). Every server rotates modes through the lobby
 # vote (s68), so the region only picks the first match's mode.
-GAME_REGIONS = [
-    {"name": "Carrier Assault",    "port": GAMESERVER_PORT},
-    {"name": "Search and Destroy", "port": GAMESERVER_PORT_SAD},
-    {"name": "Capture the Flag",   "port": GAMESERVER_PORT_CTF},
+_ALL_REGIONS = [
+    {"name": "Carrier Assault",    "mode": 0, "port": GAMESERVER_PORT},
+    {"name": "Search and Destroy", "mode": 1, "port": GAMESERVER_PORT_SAD},
+    {"name": "Capture the Flag",   "mode": 2, "port": GAMESERVER_PORT_CTF},
 ]
+# s71: MB_ENABLED_MODES = comma list of the mode ids this host runs a gs_stub for
+# (server_manager.py sets it); "" = all three, like run_server.sh.
+_ENABLED_MODES = {int(m) for m in os.environ.get("MB_ENABLED_MODES", "").split(",") if m.strip().isdigit()}
+GAME_REGIONS = [r for r in _ALL_REGIONS if not _ENABLED_MODES or r["mode"] in _ENABLED_MODES] or _ALL_REGIONS
+
+# ── Launcher server list (s71) ───────────────────────────────────────────────
+# GET /launcher/info = what a player launcher shows for this server: name, MOTD, and per mode
+# whether its gs_stub is up plus who's in it (from the status file each gs_stub rewrites every
+# 2 s in $MB_DATA_DIR/status/). "client" = values the launcher bakes into the player's exe.
+SERVER_NAME = os.environ.get("MB_SERVER_NAME", "Moon Breakers server")
+SERVER_MOTD = os.environ.get("MB_SERVER_MOTD", "")
+SAD_KILL_LIMIT = int(os.environ.get("MB_SAD_KILL_LIMIT", "70"))   # = gs_stub (match_stats); HUD meter, patch 7
+STATUS_FRESH_S = 10.0
+
+def _launcher_info():
+    now = time.time()
+    modes = []
+    for r in GAME_REGIONS:
+        try:
+            with open(os.path.join(_DATA_DIR, "status", f"gs_{r['port']}.json"), encoding="utf-8") as fh:
+                st = json.load(fh)
+            up = isinstance(st, dict) and now - float(st.get("updated", 0)) <= STATUS_FRESH_S
+        except (OSError, ValueError, TypeError):
+            st, up = {}, False
+        modes.append({"name": r["name"], "mode": r["mode"], "port": r["port"], "online": up,
+                      "players": list(st.get("players") or []) if up else [],
+                      "phase": st.get("phase") if up else None,
+                      "now_playing": st.get("mode_name") if up else None,
+                      "level": st.get("level") if up else None})
+    return {"result": "Success", "api": 1, "name": SERVER_NAME, "motd": SERVER_MOTD,
+            "players_online": sum(len(m["players"]) for m in modes), "modes": modes,
+            "client": {"sad_kills": SAD_KILL_LIMIT}}
 
 def _port_for_region(region_name):
     """Map a client-sent Region name to its mode game-server port (default = CA)."""
@@ -423,6 +455,9 @@ class UberNetStub(BaseHTTPRequestHandler):
         body = json.dumps(data, separators=(",", ":")).encode()
         # Hex dump exact bytes (incl. any hidden BOM, whitespace, etc.)
         _log(f"  ── response #{seq:04d} bytes ({len(body)}b) ──\n{_hex_dump(body)}")
+        self._send_body(code, body)
+
+    def _send_body(self, code: int, body: bytes):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -607,6 +642,10 @@ class UberNetStub(BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = self.read_body()
+        if self.path.split("?", 1)[0].rstrip("/") == "/launcher/info":
+            # Polled by every player launcher's server list — answered without logging.
+            self._send_body(200, json.dumps(_launcher_info(), separators=(",", ":")).encode())
+            return
         seq = self._log_request(body)
 
         if "GetGameServerRegions" in self.path:
