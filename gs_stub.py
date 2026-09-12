@@ -29,6 +29,7 @@ import mbdata
 import turret_ballistics
 import secondary_sim
 import match_stats
+import target_dummies
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -1425,7 +1426,8 @@ SHIP_TUBE_INDEX = 0   # which tube the local player launches from (0..11)
 # Placed as a BRACKET around the local player's launch point (all sides except toward
 # the carrier) so at least one is visible right after launch regardless of launch
 # facing — and which one the player sees tells us the launch direction. net_ids 300+.
-DUMMY_TARGETS  = True
+DUMMY_TARGETS  = False            # s66: superseded by TARGET_DUMMIES (bot players that
+                                  # render, take damage and respawn) — ownerless ships are invisible
 DUMMY_SPEC     = "LT_FTR_1_PIR"   # pirate mamba (visual enemy; same stats as gov)
 NID_DUMMY_BASE = 300
 DUMMY_RELATIVE_TO_SPAWN = True
@@ -2244,6 +2246,7 @@ class ClientState:
         self.stats = {}            # s63: match counters (mbdata.SCORING_EVENTS names + "deaths")
         self.life_gen = 0          # s64: bumped by a rematch reset; stale launch/respawn timers bail
         self.chat_t = 0.0          # s65: last relayed chat line (retail 0.5 s rate limit)
+        self.is_dummy = False      # s66: server-side target dummy (TARGET_DUMMIES)
         # Track A combat: server-owned HP + latest world pos (off74) for hit tests.
         self.max_hp = SHIP_HP.get(self.spec, DEFAULT_HP)
         self.hp = self.max_hp
@@ -2288,6 +2291,118 @@ MP_REMOTE_SHIP_OWNERLESS = False  # s36: ownerless made the remote ship INVISIBL
                                   # to render/associate. Keep owned; if the intermittent self-sim
                                   # (ship+0x110 from owner+0x4a) needs fixing, do it via a binary
                                   # patch that forces ship+0x110=0 for remote ships, not this.
+
+# ── s66: TARGET DUMMIES — practice ships to shoot at ─────────────────────────────────────
+# Each dummy is a bot player: a ClientState with no socket whose ship-state samples come from
+# target_dummies.pose() instead of a game client. Everything built for players then works on it —
+# joiners are introduced to it (player + owned remote ship, so it renders), the 60 Hz relay
+# emitter draws it moving, guns / torpedoes / missiles (incl. homing locks) damage it, health
+# bars and the explosion play, and it respawns DUMMY_RESPAWN_SECS after dying. One group per
+# carrier, on the OTHER team, DUMMY_DISTANCE in front of that carrier (so each team has targets):
+# a parked Mamba, a strafing Stingray, an orbiting Rhino. Turrets ignore dummies; practice kills
+# give no kill credit / Cred unless MB_DUMMY_CREDIT=1. Fixed slots 40+ (remote ids 90+) so real
+# players keep slots 0/1 and their team parity.
+TARGET_DUMMIES      = os.environ.get("MB_DUMMIES", "1") != "0"
+DUMMY_CREDIT        = os.environ.get("MB_DUMMY_CREDIT", "0") != "0"
+DUMMY_DISTANCE      = float(os.environ.get("MB_DUMMY_DISTANCE", "1200"))  # u in front of carrier
+DUMMY_RESPAWN_SECS  = 6.0       # after death (> DESTROY_DELAY, so the corpse is gone first)
+DUMMY_HZ            = 15.0      # sample rate, like a client's state stream
+DUMMY_SLOT_BASE     = 40
+DUMMY_TS0           = 10.0      # sample clock anchor (keeps emitted interp times positive)
+DUMMY_LAYOUT = (                # (pattern, ship spec prefix, offset from the group anchor)
+    ("parked", "LT_FTR_1",  (0.0, -600.0, 0.0)),
+    ("strafe", "HVY_FTR_1", (0.0,    0.0, 150.0)),
+    ("orbit",  "BMR_1",     (0.0,  600.0, 0.0)),
+)
+_dummies = []
+_dummy_t0 = time.monotonic()
+
+class _NullConn:
+    """Socket stand-in for a bot player: every send is dropped."""
+    def sendall(self, data):
+        return None
+
+    def send(self, data):
+        return len(data)
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+class DummyClient(ClientState):
+    def __init__(self, idx, team, spec, pattern, anchor, toward):
+        ClientState.__init__(self, _NullConn(), ("dummy", idx))
+        with _clients_lock:
+            _used_slots.discard(self.slot)       # real players keep the low slots
+        self.slot = DUMMY_SLOT_BASE + idx
+        self.rplayer, self.rship = 10 + self.slot * 2, 11 + self.slot * 2
+        self.is_dummy = True
+        self.name = f"Target ({pattern})"
+        self.carrier_idx = team
+        self.spec = spec
+        self.max_hp = self.hp = SHIP_HP.get(spec, DEFAULT_HP)
+        self.pattern, self.anchor, self.toward = pattern, anchor, toward
+        self.synced = True
+        self.dead_t = None
+
+def _dummy_pose(d, now):
+    pos, heading = target_dummies.pose(d.pattern, d.anchor, now - _dummy_t0, toward=d.toward)
+    return pos, _quat_retarget((1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 1.0), heading)
+
+def _respawn_dummy(d, now):
+    """(Re)create a dummy's ship where its pattern has it now, on every synced player."""
+    pos, quat = _dummy_pose(d, now)
+    d.spawn_pos = d.last_render_pos = d.last_pos = pos
+    with d.samples_lock:
+        d.samples.clear()
+        d.samples.append((now, pos, quat))
+    d.hp, d.hp_synced, d.last_damage_t = d.max_hp, None, 0.0
+    d.ts0, d.relay_t0, d.clk_seeded = DUMMY_TS0, now, False
+    d.deployed, d.deploy_t, d.dead_t = True, now, None
+    _broadcast_others(d, _remote_ship_msg(d))
+
+def _spawn_target_dummies():
+    if not TARGET_DUMMIES:
+        return
+    now = time.monotonic()
+    groups = [(1, GOV_CARRIER_POS, (1.0, 0.0, 0.0))]           # pirate targets for gov players
+    if PIRATE_CARRIER:
+        groups.append((0, PIRATE_CARRIER_POS, (-1.0, 0.0, 0.0)))  # gov targets for pirates
+    for team, cpos, toward in groups:
+        base = tuple(cpos[i] + toward[i] * DUMMY_DISTANCE for i in range(3))
+        suffix = "_PIR" if team == 1 else "_GOV"
+        for pattern, spec, off in DUMMY_LAYOUT:
+            anchor = tuple(base[i] + off[i] for i in range(3))
+            d = DummyClient(len(_dummies), team, spec + suffix, pattern, anchor, toward)
+            with _clients_lock:
+                _clients.append(d)
+            _dummies.append(d)
+            _respawn_dummy(d, now)
+    log(f"[*] target dummies: {len(_dummies)} ("
+        + ", ".join(f"{d.name} {d.spec} team{d.carrier_idx} hp{d.max_hp:.0f}" for d in _dummies)
+        + f"), respawn {DUMMY_RESPAWN_SECS:g}s, kill credit {'on' if DUMMY_CREDIT else 'off'}")
+
+def _dummy_loop():
+    """Feed every live dummy a fresh ship-state sample at DUMMY_HZ; respawn dead ones."""
+    period = 1.0 / DUMMY_HZ
+    while True:
+        time.sleep(period)
+        now = time.monotonic()
+        for d in list(_dummies):
+            try:
+                if not d.deployed:
+                    if d.dead_t is None:
+                        d.dead_t = now
+                        log(f"  [dummy] {d.name} destroyed — respawn in {DUMMY_RESPAWN_SECS:g}s")
+                    elif now - d.dead_t >= DUMMY_RESPAWN_SECS:
+                        _respawn_dummy(d, now)
+                        log(f"  [dummy] {d.name} respawned")
+                    continue
+                pos, quat = _dummy_pose(d, now)
+                d.last_render_pos = d.last_pos = pos
+                with d.samples_lock:
+                    d.samples.append((now, pos, quat))
+            except Exception as e:
+                log(f"  [dummy] {d.name} tick failed: {e}")
 
 def _remote_ship_msg(cl):
     """Plain FLYING ship create (REMOTE ids) so OTHER clients see cl's ship — no launch
@@ -2517,7 +2632,8 @@ def _turret_ai_loop():
         with _clients_lock:
             players = [c for c in _clients if c.alive and c.deployed
                        and (c.last_render_pos or c.last_pos)
-                       and (now - c.deploy_t) >= TURRET_SPAWN_GRACE]   # respawn grace
+                       and (now - c.deploy_t) >= TURRET_SPAWN_GRACE     # respawn grace
+                       and not c.is_dummy]                              # s66
         if not players:
             # No targets: cease fire on any turret still firing (don't leave +0x170 stuck on).
             _turret_aim_dir.clear()
@@ -2696,7 +2812,7 @@ def _turret_round_loop():
         if len(_turret_rounds):
             with _clients_lock:
                 victims = [c for c in _clients if c.alive and c.deployed and _ship_pos(c)
-                           and (now - c.deploy_t) >= TURRET_SPAWN_GRACE]
+                           and (now - c.deploy_t) >= TURRET_SPAWN_GRACE and not c.is_dummy]
             targets = [(c, c.carrier_idx, _ship_pos(c), _ship_vel(c), _ship_hit_radius(c))
                        for c in victims]
             for c, _tnid, dmg, impact in _turret_rounds.step(dt, targets):
@@ -3283,6 +3399,8 @@ def _credit_death(victim):
     """Death + kill/assist (+ flag-carrier kill) counters for `victim` dying now."""
     with _kill_log_lock:
         killer, assist = _kill_log.credit(victim, time.monotonic())
+    if victim.is_dummy and not DUMMY_CREDIT:
+        return                                   # s66: practice kills don't touch stats / Cred
     _stat(victim, "deaths")
     _stat(killer, "kills")
     _stat(assist, "assists")
@@ -3601,7 +3719,7 @@ def _flag_tick(now):
         return
     with _clients_lock:
         ships = [c for c in _clients
-                 if c.alive and c.deployed and _ship_pos(c) is not None]
+                 if c.alive and c.deployed and _ship_pos(c) is not None and not c.is_dummy]
     for fr in _flags_rt.values():
         prev_state = fr.state
 
@@ -4624,7 +4742,7 @@ def handle(conn, addr):
             if cl in _clients:
                 _clients.remove(cl)
             _used_slots.discard(cl.slot)   # free the slot for reuse
-            empty = not _clients
+            empty = not any(not c.is_dummy for c in _clients)   # s66: dummies don't count
         with _kill_log_lock:
             _kill_log.forget(cl)           # s63: no kill credit to / from a player who left
         if not empty:
@@ -4660,6 +4778,10 @@ def main():
     _mode_name = {MODE_CARRIER_ASSAULT: "Carrier Assault",
                   MODE_CAPTURE_THE_FLAG: "Capture the Flag"}.get(GAME_MODE, f"mode {GAME_MODE}")
     log(f"[*] Game server stub listening on :{GAMESERVER_PORT}  [GAME_MODE={GAME_MODE} {_mode_name}]")
+
+    if TARGET_DUMMIES and MULTIPLAYER and MP_SHIPS and MP_INTERP_UPSAMPLE:
+        _spawn_target_dummies()
+        threading.Thread(target=_dummy_loop, daemon=True).start()
 
     if MP_INTERP_UPSAMPLE:
         threading.Thread(target=_interp_emitter, daemon=True).start()

@@ -195,6 +195,9 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   retrievals, flag returns, flag captures (UI `FUN_00526d30`; client Score = Σ slot × spec
   weight, `FUN_0047b220`). Pushed on every event and on join, both modes. MCO op1 text =
   centre-screen toast only (`MB_SCOREBOARD_TOAST=1`).
+- Target dummies (s66): `DummyClient` = ClientState with a null socket, fixed slots 40+ (rplayer
+  90+ / rship 91+), samples from `target_dummies.pose()` → normal relay emitter, joiner intro,
+  damage, health, respawn. Ownerless ships are invisible, so each dummy owns a remote Player.
 - Chat (s65): client → server Player msg type 2/3 `[len][text]` (serverProcessMessage
   `0x479e90` → relay `FUN_0047a3c0`, 0.5 s rate limit, one type team-only); server → client
   SMT_Chat = Player msg type 4 `[len][text]` on the recipient's player (lobby chat panel in

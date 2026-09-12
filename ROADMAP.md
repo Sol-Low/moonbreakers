@@ -240,7 +240,10 @@ Make a session survive normal play.
     in spawner `FUN_00460290`); per-bone barrel ORIENTATION (names encode dn/up/front/back);
     wire turrets into combat (server-side damage apply `FUN_0056ade0` + op0/op1 death + a
     serverProcessMessage for firing already exist).
-- ⬜ **Target dummies** for solo combat testing (paused — needs mouse, not RDP).
+- 🟡 **Target dummies** (s66): bot players (`TARGET_DUMMIES`, `target_dummies.py`) — per carrier
+  a parked Mamba, strafing Stingray and orbiting Rhino on the other team, 1200 u out; render,
+  move, take all weapons (homing locks too), respawn after 6 s; turrets ignore them; no kill
+  credit unless `MB_DUMMY_CREDIT=1`. `MB_DUMMIES=0` disables. NEEDS GUI TEST.
 - ⬜ **Maps / game modes.** Currently fixed. Real maps are procedural server recipes
   (`FUN_0045ccf0`: broken-moon / rock-field / broadsides); reproduce in the stub.
 - ⬜ **Ship variety pass.** Confirm all 18 ships load + per-ship stats (mostly done s10).
