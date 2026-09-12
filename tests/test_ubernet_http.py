@@ -131,6 +131,11 @@ class UberNetHttp(unittest.TestCase):
         st, u = call("GET", "/GC/UserInfo", token=tok)
         self.assertEqual(u["DisplayName"], "Sol")
 
+        # Each game mode is its own region -> its own game-server port.
+        st, m = call("POST", "/GameAcquisition/Matchmake", token=tok,
+                     body={"BuildVersion": "x", "Region": "Search and Destroy"})
+        self.assertEqual((st, m["ServerPort"]), (200, 9093))
+
         # Second client on the same box (same SteamID, seconds later) → shadow player 2.
         r2 = self.auth(TICKET_B)
         self.assertEqual(r2["UberId"], "2")

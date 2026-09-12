@@ -74,18 +74,20 @@ else
 fi
 if [[ "$GAME_EXE" == "mb_server.exe" ]]; then
     ORIG="$GAMEDIR/mb_debug.exe.orig"
-    MARKER="$GAMEDIR/.mb_server.exe.baked"          # "URL|SEND_HZ|COUNTDOWN|HEALTH|HEALTH_OFF"
+    MARKER="$GAMEDIR/.mb_server.exe.baked"          # "URL|SEND_HZ|COUNTDOWN|HEALTH|HEALTH_OFF|SAD_KILLS"
     MB_LAUNCH_COUNTDOWN="${MB_LAUNCH_COUNTDOWN:-1}"  # s54: 1 = show the hangar launch countdown
     MB_HEALTH="${MB_HEALTH:-0}"                      # s58: Patch 6 OFF — health now rides the
     MB_HEALTH_OFF="${MB_HEALTH_OFF:-0x74}"           #      real wire (gs_stub dirty 0x80)
-    WANT="${TARGET_URL}|${MB_SEND_HZ}|${MB_LAUNCH_COUNTDOWN}|${MB_HEALTH}|${MB_HEALTH_OFF}"
+    MB_SAD_KILLS="${MB_SAD_KILLS:-70}"               # s69: S&D kill target for the HUD meter
+                                                     #      (= gs_stub MB_SAD_KILL_LIMIT)
+    WANT="${TARGET_URL}|${MB_SEND_HZ}|${MB_LAUNCH_COUNTDOWN}|${MB_HEALTH}|${MB_HEALTH_OFF}|${MB_SAD_KILLS}"
     HAVE="$( [[ -f "$MARKER" ]] && cat "$MARKER" || true )"
     if [[ ! -f "$GAMEDIR/$GAME_EXE" || "$HAVE" != "$WANT" ]]; then
         if [[ -f "$ORIG" ]]; then
-            echo "Baking server address into $GAME_EXE -> $TARGET_URL (send ${MB_SEND_HZ}Hz, countdown ${MB_LAUNCH_COUNTDOWN}, health ${MB_HEALTH}@${MB_HEALTH_OFF})"
+            echo "Baking server address into $GAME_EXE -> $TARGET_URL (send ${MB_SEND_HZ}Hz, countdown ${MB_LAUNCH_COUNTDOWN}, health ${MB_HEALTH}@${MB_HEALTH_OFF}, S&D kills ${MB_SAD_KILLS})"
             if MB_PATCH_OUT="$GAME_EXE" MB_PATCH_URL="$TARGET_URL" MB_SEND_HZ="$MB_SEND_HZ" \
                  MB_LAUNCH_COUNTDOWN="$MB_LAUNCH_COUNTDOWN" \
-                 MB_HEALTH="$MB_HEALTH" MB_HEALTH_OFF="$MB_HEALTH_OFF" \
+                 MB_HEALTH="$MB_HEALTH" MB_HEALTH_OFF="$MB_HEALTH_OFF" MB_SAD_KILLS="$MB_SAD_KILLS" \
                  python3 "$SCRIPTDIR/wdbg/patch_url_permanent.py"; then
                 printf '%s' "$WANT" > "$MARKER"
             else

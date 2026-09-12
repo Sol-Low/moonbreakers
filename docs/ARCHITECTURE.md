@@ -58,6 +58,7 @@ the server's address baked in.
 | 2 | is_local normalize | owner `+0x4a` init (s38 proved engine already zeroes it — redundant, harmless) |
 | 3 | "Launching in 0…" overlay suppressed | cosmetic; cleaner fix TBD (ROADMAP Track D) |
 | 4 | `MB_SEND_HZ` env (default 30) | client state-send period `.rdata` @0x91cd7c (stock 15 Hz) |
+| 7 | `MB_SAD_KILLS` env (default 70) | S&D kill target `MOV EAX,1000` @0x493513 (`FUN_00493510`) → 70, the HUD kill meter's denominator (= gs_stub `MB_SAD_KILL_LIMIT`) |
 
 VA→file offsets: `.text` = VA − 0x400c00; `.rdata` = VA − 0x401400.
 **Do not revert** the Wine-compat NOP at 0x47e705 (`_CrtSetCheckCount` skip).
@@ -91,7 +92,7 @@ Routing of submsgs: on a pure client, `[2][nid][op]` goes to the object's
 **clientProcessMessage** (Ship vtable slot 6 @0x533ab0). gs_stub *receives* the
 client's serverProcessMessage traffic (slot 7 @0x5339f0) on the same channel.
 
-**Net-id allocation (gs_stub):** MCO 0, local Player 1, Skybox 2, Carriers 3/4,
+**Net-id allocation (gs_stub):** MCO 0, local Player 1, Skybox 2 (a rebuilt level's Skybox: 900–999, s69), Carriers 3/4,
 local Ship 5; remote players 10/12 (2000+slot scheme in places — check
 `gs_stub.py`), remote ships 11/13; shots 100+, rocks 200+, tracer ring 600+.
 Own ship is always nid 5 *from that client's perspective*; each client sees the
@@ -219,11 +220,23 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   ⌈n/2⌉, the client computes the same from its player list) rerolls — mode `FUN_00495400`, level
   `FUN_00495370`, random ≠ current — and clears the flags; lobby start `FUN_00494710` rerolls both;
   the match starts on ready share > 0.59 or the 120 s timer, then the world is built from the
-  level recipe + mode (`FUN_00495470`). Mode 1 = Search and Destroy (client-only). gs_stub:
+  level recipe + mode (`FUN_00495470`). Mode 1 = Search and Destroy (s69). gs_stub:
   `lobby_vote.py` rules + a shared lobby (`_lobby_check`); the voted mode/level is applied at
-  match start (CTF flags created/destroyed, Skybox destroy+create, rock field swap) and a
-  joiner mid-rebuild gets the diff (`_world_diff_msgs`). **Known broken:** skyboxes since s68
-  (see ROADMAP Track C). Search and Destroy (mode 1) is not served yet.
+  match start (CTF flags created/destroyed, Skybox destroy + create under a fresh net_id, rock field swap) and a
+  joiner mid-rebuild gets the diff (`_world_diff_msgs`). Skybox swap (s69): destroying Skybox nid 2
+  and re-creating nid 2 in the same burst left every client that went through it with a black sky.
+  Retail gives each level's Skybox a fresh net_id (`FUN_0045ccf0` → `FUN_0055b140`, id −1) and
+  destroys the old level at lobby start; gs_stub now creates the new Skybox as nid 900, 901, … last,
+  `MB_SKYBOX_GAP` (1 s) after the destroy.
+- Match clock + win check (s69, `FUN_00493120`, server-only): Match(3) = SetPhase(3, 0), so the MCO
+  timer is phase start − now (W+0x138 = W+0x130 + timer) and the HUD clock (`FUN_0044a290`) shows
+  `FUN_00494a70` − elapsed = 900 s − elapsed in every mode. Timeout → the leader wins (CA carrier
+  health, S&D team kills, CTF captures; a tie picks a random team). CA also ends on a carrier kill,
+  CTF at 10 captures, S&D once the kill totals differ and one reaches `FUN_00493510` (1000 in this
+  build, 70 in the shipped game; patch 7 bakes 70 — the HUD meter `FUN_004959e0` = team kills /
+  that target). S&D scores with `scoring/default.json`
+  (`FUN_0047c8f0`). gs_stub: `_match_clock_check` (`MB_MATCH_SECS`, 0 = off), `MB_SAD_KILL_LIMIT`;
+  one gs_stub per region — CA :9090, S&D :9093, CTF :9092.
 - Death: HP≤0 → Ship op1 (explosion, broadcast) + Player op3 (close hangar) +
   Player op0 after `RESPAWN_DELAY` (re-open ship-select).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one

@@ -21,9 +21,10 @@ SERVER_HOST = os.environ.get("MB_SERVER_IP", "127.0.0.1")
 UBERNET_PORT = int(os.environ.get("UBERNET_PORT", "8080"))
 WEBSOCKET_PORT = int(os.environ.get("WEBSOCKET_PORT", "9091"))
 GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
-# Second game server for the alt game mode (CTF). Its gs_stub runs with
-# MB_GAME_MODE=2 on this port; CA stays on GAMESERVER_PORT with MB_GAME_MODE=0.
+# Game servers for the other modes: a gs_stub with MB_GAME_MODE=2 (CTF) and one with
+# MB_GAME_MODE=1 (Search and Destroy); CA stays on GAMESERVER_PORT with MB_GAME_MODE=0.
 GAMESERVER_PORT_CTF = int(os.environ.get("GAMESERVER_PORT_CTF", "9092"))
+GAMESERVER_PORT_SAD = int(os.environ.get("GAMESERVER_PORT_SAD", "9093"))
 _DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
 
 # ── Game-mode-as-region routing ──────────────────────────────────────────────
@@ -32,11 +33,14 @@ _DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file
 # ("Region", decoded from client FUN_00788070). So we surface each game mode as
 # its own "region": the player picks a region → Matchmake returns that mode's
 # game-server port → a gs_stub running that GAME_MODE. Run one gs_stub per port
-# (see run_server.sh): CA on GAMESERVER_PORT (mode 0), CTF on GAMESERVER_PORT_CTF
-# (mode 2). Region NAME is matched case-insensitively; unknown/empty → first (CA).
+# (see run_server.sh): CA on GAMESERVER_PORT (mode 0), Search and Destroy on
+# GAMESERVER_PORT_SAD (mode 1), CTF on GAMESERVER_PORT_CTF (mode 2). Region NAME is matched
+# case-insensitively; unknown/empty → first (CA). Every server rotates modes through the lobby
+# vote (s68), so the region only picks the first match's mode.
 GAME_REGIONS = [
-    {"name": "Carrier Assault",  "port": GAMESERVER_PORT},
-    {"name": "Capture the Flag", "port": GAMESERVER_PORT_CTF},
+    {"name": "Carrier Assault",    "port": GAMESERVER_PORT},
+    {"name": "Search and Destroy", "port": GAMESERVER_PORT_SAD},
+    {"name": "Capture the Flag",   "port": GAMESERVER_PORT_CTF},
 ]
 
 def _port_for_region(region_name):

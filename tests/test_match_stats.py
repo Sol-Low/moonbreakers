@@ -79,5 +79,28 @@ class RowsTest(unittest.TestCase):
         self.assertIn("caps 2  returns 1", rows[0])
 
 
+class SearchAndDestroyTest(unittest.TestCase):
+    def test_team_kills_sums_each_team(self):
+        players = [(0, {"kills": 3}), (1, {"kills": 2}), (0, {"kills": 4, "deaths": 9}), (1, {})]
+        self.assertEqual(ms.team_kills(players), {0: 7, 1: 2})
+
+    def test_leader(self):
+        self.assertEqual(ms.leader({0: 2, 1: 1}), 0)
+        self.assertEqual(ms.leader({0: 0, 1: 5}), 1)
+        self.assertIsNone(ms.leader({0: 3, 1: 3}))
+
+    def test_kill_limit_needs_a_leader_at_the_limit(self):
+        self.assertFalse(ms.kill_limit_reached({0: 69, 1: 10}))
+        self.assertTrue(ms.kill_limit_reached({0: 70, 1: 10}))
+        self.assertFalse(ms.kill_limit_reached({0: 5, 1: 5}, limit=5))   # tied: play on
+        self.assertTrue(ms.kill_limit_reached({0: 4, 1: 6}, limit=5))
+
+    def test_timeout_winner(self):
+        import random
+        self.assertEqual(ms.timeout_winner({0: 1, 1: 4}, random.Random(1)), 1)
+        picks = {ms.timeout_winner({0: 2, 1: 2}, random.Random(s)) for s in range(20)}
+        self.assertEqual(picks, {0, 1})
+
+
 if __name__ == "__main__":
     unittest.main()
