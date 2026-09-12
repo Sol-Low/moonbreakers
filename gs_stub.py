@@ -23,6 +23,10 @@ _DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file
 GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
 # Env-overridable so a 2nd instance (alt game mode on another port) logs separately.
 LOG = os.environ.get("MB_GS_LOG", os.path.join(_DATA_DIR, "gs_stub.log"))
+# Shared player DB (same file ubernet_stub writes; SQLite WAL = multi-process safe).
+# Used to resolve the matchmake ticket → player identity and to record match results.
+import mbdata
+STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -1148,10 +1152,9 @@ LOBBY_FIRST = True
 # Stay in the Lobby phase (don't transition to Match) so the ship-select menu
 # stays on screen for the user to interact with.
 SEND_MATCH = False
-# Local player's display name (shown in the lobby roster + in-match).
-# Should match the UberNet identity in ubernet_stub.py (UberName/DisplayName,
-# currently "Player1"); the gs login ticket carries no identity ("gameticket123"),
-# so the two are kept in sync manually.
+# FALLBACK display name for slot 0 (shown in the lobby roster + in-match) when the
+# login ticket can't be resolved. Normally the client's login msg is the matchmake
+# ticket ubernet_stub minted, and the name comes from the shared player DB (mbdata).
 PLAYER_NAME = "Player1"
 # Ship spec key (= json config.ID = ShipSpec+0x80; winedbg 2026-06-02). Verbatim
 # wire key looked up by FUN_004f0d10. NOT the path, NOT 'mamba'. Wrong => null spec
@@ -1750,7 +1753,8 @@ FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long bef
 # centre sits right in the chase-cam's view; drop it below the ship so it stops blocking
 # the screen. Tune freely (refine to ship-local once a good magnitude is found).
 FLAG_CARRY_OFFSET   = (0.0, 0.0, -80.0)
-CTF_CAPTURE_LIMIT   = 3       # first team to this many captures wins. NOTE: the client's
+CTF_CAPTURE_LIMIT   = int(os.environ.get("MB_CTF_CAPTURE_LIMIT", "3"))   # dev knob: 1 = quick win
+                              # first team to this many captures wins. NOTE: the client's
                               # HUD team-progress meter is hard-calibrated to 10 (FUN_004959e0
                               # returns score/10.0), so at 3 the bar only fills ~30% on win —
                               # set to 10 to make the meter top out exactly at the win.
@@ -2089,7 +2093,10 @@ class ClientState:
         # 300+ dummies, 1000+ shots) to test that.
         self.rplayer = 10 + self.slot * 2   # how others see this client's player (10,12,..)
         self.rship   = 11 + self.slot * 2   # how others see this client's ship   (11,13,..)
+        # Placeholder until the login ticket resolves the real player (see the
+        # connect handler); player_id stays None for clients with no valid ticket.
         self.name = PLAYER_NAME if self.slot == 0 else f"Player{self.slot + 1}"
+        self.player_id = None
         # Opposite teams: even slots = gov carrier (team 0, -X), odd slots = pirate
         # carrier (team 1, +X). carrier_idx -> world+0xf8[idx] drives the player's team;
         # the spawn carrier + ship-spec UI follow it. Each client is its own player_nid 1
@@ -2739,6 +2746,56 @@ def _declare_winner(team):
     log(f"  [ctf] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
     _broadcast_all(repl_mco_state(NID_MCO, state=4, game_mode=GAME_MODE, winner=team,
                                   team1=TEAM1_FACTION, team2=TEAM2_FACTION))
+    _record_match(team)
+
+def _load_scoring_spec():
+    """Per-mode scoring table from media/roids/specs/scoring/<mode>.json (sibling of
+    the ships spec dir). Multipliers on xpBase=100; Cred earned == score."""
+    name = {MODE_CARRIER_ASSAULT: "carrier_assault",
+            MODE_CAPTURE_THE_FLAG: "capture_the_flag"}.get(GAME_MODE, "default")
+    path = os.path.join(os.path.dirname(SPECS_DIR.rstrip("/")), "scoring", f"{name}.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        log(f"  [stats] scoring spec {path} unavailable ({e}); using built-in defaults")
+        return {"xpBase": 100.0, "xpBonusForPlaying": 5.0, "xpBonusForWinning": 5.0,
+                "xpPerFlagCapture": 2.0, "xpPerShipKill": 1.0}
+
+SCORING_SPEC = _load_scoring_spec()
+
+def _record_match(winner_team):
+    """Persist the match outcome for every identified player and pay Cred = match
+    score per the mode's scoring spec (play + win bonuses, flag captures; kill/assist/
+    turret/torpedo counters are 0 until Track A tracks them). Rolls matches/wins/
+    losses/score (+flag_caps) into lifetime stats. Never lets a DB problem disturb
+    the match-end wire."""
+    try:
+        with _clients_lock:
+            present = [c for c in _clients if c.player_id is not None]
+        if not present:
+            return
+        mode = {MODE_CARRIER_ASSAULT: "CA", MODE_CAPTURE_THE_FLAG: "CTF"}.get(
+            GAME_MODE, str(GAME_MODE))
+        mid = STORE.match_start(mode)
+        players, rewards = [], []
+        for c in present:
+            won = winner_team is not None and c.carrier_idx == winner_team
+            counters = {"flag_caps": c.captures} if GAME_MODE == MODE_CAPTURE_THE_FLAG else {}
+            score = mbdata.match_score(SCORING_SPEC, counters, won)
+            players.append({"player_id": c.player_id, "team": c.carrier_idx,
+                            "ship_id": c.spec, "score": score,
+                            "extra": counters or None})
+            if score > 0:
+                rewards.append({"player_id": c.player_id, "currency": mbdata.CUR_CRED,
+                                "delta": score, "reason": "match_win" if won else "match_play"})
+            log(f"  [stats] {c.name}: {'WIN' if won else 'loss'} counters={counters} "
+                f"-> score/Cred +{score}")
+        STORE.match_end(mid, winner_team, players=players, rewards=rewards)
+        log(f"  [stats] match {mid} ({mode}) recorded for {len(present)} player(s), "
+            f"winner team {winner_team}")
+    except Exception as e:
+        log(f"  [stats] match record failed: {e}")
 
 def _flag_tick(now):
     """Drive the CTF flag state machine one step + stream each flag's position.
@@ -2962,6 +3019,20 @@ def handle(conn, addr):
             log("[CONN] no login msg, closing")
             return
         log(f"  ← login msg {len(msg)}b: {msg.hex()} {msg!r}")
+        # The login msg is the matchmake Ticket verbatim = a single-use 'match'
+        # session minted by ubernet_stub. Resolve it to the persistent player so the
+        # lobby/HUD name and match stats follow the DB, not the connect order.
+        try:
+            player = STORE.consume_match_ticket(msg.decode("ascii", "replace"))
+        except Exception as e:
+            player = None
+            log(f"  [auth] ticket lookup failed: {e}")
+        if player is not None:
+            cl.player_id = player.id
+            cl.name = player.display_name
+            log(f"  [auth] ticket -> player {player.id} {player.display_name!r}")
+        else:
+            log(f"  [auth] WARN unknown/expired ticket; keeping placeholder {cl.name!r}")
 
         # Step 2: accept
         send_msg(conn, b"okay")
