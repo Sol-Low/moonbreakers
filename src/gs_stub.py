@@ -19,7 +19,8 @@ Replicator wire format (server → client):
 """
 import socket, threading, struct, time, sys, os, json, glob, random, math, collections
 
-_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+# Player DB, logs and status/ default to the repo root (this file lives in src/).
+_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
 # Env-overridable so a 2nd instance (alt game mode on another port) logs separately.
 LOG = os.environ.get("MB_GS_LOG", os.path.join(_DATA_DIR, "gs_stub.log"))

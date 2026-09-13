@@ -15,7 +15,8 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
+SRC = os.path.join(ROOT, "src")
+sys.path.insert(0, SRC)
 import mbdata  # noqa: E402
 from tests.test_mbdata import TICKET_A, TICKET_B, SID  # noqa: E402
 
@@ -43,7 +44,7 @@ class UberNetHttp(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         env = dict(os.environ, UBERNET_PORT=str(PORT), WEBSOCKET_PORT=str(WS_PORT),
                    MB_DATA_DIR=cls.tmp.name, MB_STRICT_AUTH="0")
-        cls.proc = subprocess.Popen([sys.executable, "ubernet_stub.py"], cwd=ROOT, env=env,
+        cls.proc = subprocess.Popen([sys.executable, os.path.join(SRC, "ubernet_stub.py")], cwd=ROOT, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:

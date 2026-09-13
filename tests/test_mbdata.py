@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 import mbdata  # noqa: E402
 from mbdata import Store, InsufficientFunds, NotFound, MbDataError  # noqa: E402
 

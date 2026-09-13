@@ -21,8 +21,8 @@ remote-ship motion, working (v1) damage/death/respawn. Plenty still rough: see
 
 | Piece | Role |
 |-------|------|
-| `ubernet_stub.py` | Fake UberNet backend — auth, matchmake, player profiles, currency. HTTP :8080 + WebSocket :9091 |
-| `gs_stub.py` | Authoritative game server — world replication, ship sync, combat. TCP :9090 |
+| `src/ubernet_stub.py` | Fake UberNet backend — auth, matchmake, player profiles, currency. HTTP :8080 + WebSocket :9091 |
+| `src/gs_stub.py` | Authoritative game server — world replication, ship sync, combat. TCP :9090 |
 | `wdbg/patch_url_permanent.py` | Builds the patched client (`mb_server.exe` / `mb_lan.exe`) from `mb_debug.exe.orig` — the backend URL is hardcoded in the binary, so each client gets the server address baked in |
 | `run_server.sh` / `run_game.sh` | Launchers (config in `moonbreakers.conf`, created from the `.example` on first run) |
 
@@ -39,9 +39,9 @@ Technical deep-dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Easiest: the launcher
 
-Players run **`python3 launcher.py`**: it finds the game in your Steam libraries, keeps a server
+Players run **`python3 src/launcher.py`**: it finds the game in your Steam libraries, keeps a server
 list with live status (who's playing which mode), patches its own copy of the client for the
-server you pick, and starts the game. Whoever hosts runs **`python3 server_manager.py`** — a
+server you pick, and starts the game. Whoever hosts runs **`python3 src/server_manager.py`** — a
 window, or `--headless` on a dedicated box — which runs and supervises the backend, then shares
 the address it shows. Guides: [docs/PLAYING.md](docs/PLAYING.md) (for players) and
 [docs/LAUNCHER.md](docs/LAUNCHER.md) (details, hosting).
@@ -122,11 +122,14 @@ Each player is their Steam account: progress is stored per SteamID in the server
 ## Repo layout
 
 ```
-gs_stub.py            game server (tuning flags documented inline at the top)
-ubernet_stub.py       UberNet backend stub
-launcher.py           player launcher: server list, client patching, game launch
-server_manager.py     host tool: runs + supervises the stubs (window or --headless)
-mblauncher/           shared code for those two (docs/LAUNCHER.md)
+src/gs_stub.py        game server (tuning flags documented inline at the top)
+src/ubernet_stub.py   UberNet backend stub
+src/mbdata.py         player database (SQLite) + CLI
+src/*.py              gameplay rules gs_stub imports (ballistics, lobby vote, upgrades, …)
+src/launcher.py       player launcher: server list, client patching, game launch
+src/server_manager.py host tool: runs + supervises the stubs (window or --headless)
+src/mblauncher/       shared code for those two (docs/LAUNCHER.md)
+tests/                unit + integration tests: python3 -m unittest discover -s tests -t .
 docker-compose.yml    backend stubs (UberNet + game server) — primary deployment
 run_server.sh         start/stop/status without Docker (--lan for LAN play)
 run_game.sh           client launcher (protontricks)

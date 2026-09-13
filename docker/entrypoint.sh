@@ -18,9 +18,9 @@ trap shutdown INT TERM
 # region; picking another mode would route to a port nobody listens on.
 export MB_ENABLED_MODES="${MB_ENABLED_MODES:-0}"
 
-python3 ubernet_stub.py &
+python3 src/ubernet_stub.py &
 ubernet_pid=$!
-python3 gs_stub.py &
+python3 src/gs_stub.py &
 gs_pid=$!
 
 while kill -0 "$ubernet_pid" 2>/dev/null && kill -0 "$gs_pid" 2>/dev/null; do

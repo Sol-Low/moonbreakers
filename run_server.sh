@@ -97,13 +97,13 @@ done
 export UBERNET_PORT GAMESERVER_PORT GAMESERVER_PORT_CTF GAMESERVER_PORT_SAD WEBSOCKET_PORT
 
 if [[ $BG -eq 1 ]]; then
-    python3 ubernet_stub.py > /dev/null 2>&1 &  UBER_PID=$!
+    python3 src/ubernet_stub.py > /dev/null 2>&1 &  UBER_PID=$!
     MB_GAME_MODE=0 GAMESERVER_PORT="$GAMESERVER_PORT" \
-        python3 gs_stub.py > /dev/null 2>&1 &  GS_PID=$!
+        python3 src/gs_stub.py > /dev/null 2>&1 &  GS_PID=$!
     MB_GAME_MODE=2 GAMESERVER_PORT="$GAMESERVER_PORT_CTF" MB_GS_LOG="$SCRIPTDIR/gs_stub_ctf.log" \
-        python3 gs_stub.py > /dev/null 2>&1 &  GS_CTF_PID=$!
+        python3 src/gs_stub.py > /dev/null 2>&1 &  GS_CTF_PID=$!
     MB_GAME_MODE=1 GAMESERVER_PORT="$GAMESERVER_PORT_SAD" MB_GS_LOG="$SCRIPTDIR/gs_stub_sad.log" \
-        python3 gs_stub.py > /dev/null 2>&1 &  GS_SAD_PID=$!
+        python3 src/gs_stub.py > /dev/null 2>&1 &  GS_SAD_PID=$!
     sleep 1
     kill -0 "$UBER_PID"   2>/dev/null || { echo "ERROR: ubernet_stub failed to start" >&2; exit 1; }
     kill -0 "$GS_PID"     2>/dev/null || { echo "ERROR: gs_stub (CA) failed to start" >&2; exit 1; }
@@ -119,13 +119,13 @@ else
     echo "  GameSrv :$GAMESERVER_PORT  CA            ->  gs_stub.log"
     echo "  GameSrv :$GAMESERVER_PORT_CTF  CTF           ->  gs_stub_ctf.log"
     echo "  GameSrv :$GAMESERVER_PORT_SAD  S&D           ->  gs_stub_sad.log"
-    python3 ubernet_stub.py &  UBER_PID=$!
+    python3 src/ubernet_stub.py &  UBER_PID=$!
     MB_GAME_MODE=0 GAMESERVER_PORT="$GAMESERVER_PORT" \
-        python3 gs_stub.py &  GS_PID=$!
+        python3 src/gs_stub.py &  GS_PID=$!
     MB_GAME_MODE=2 GAMESERVER_PORT="$GAMESERVER_PORT_CTF" MB_GS_LOG="$SCRIPTDIR/gs_stub_ctf.log" \
-        python3 gs_stub.py &  GS_CTF_PID=$!
+        python3 src/gs_stub.py &  GS_CTF_PID=$!
     MB_GAME_MODE=1 GAMESERVER_PORT="$GAMESERVER_PORT_SAD" MB_GS_LOG="$SCRIPTDIR/gs_stub_sad.log" \
-        python3 gs_stub.py &  GS_SAD_PID=$!
+        python3 src/gs_stub.py &  GS_SAD_PID=$!
     trap "echo; echo 'Stopping stubs...'; kill $UBER_PID $GS_PID $GS_CTF_PID $GS_SAD_PID 2>/dev/null; wait; exit 0" INT TERM
     wait
 fi

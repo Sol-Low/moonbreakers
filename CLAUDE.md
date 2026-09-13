@@ -12,21 +12,21 @@ lives in project memory; what's-true-now tech detail lives in
 2. `ROADMAP.md` — what works / what's next per track.
 3. `docs/sessions/<topic>.md` — dated discovery logs; only when you need the
    how/why behind a conclusion (may contain superseded hypotheses).
-Avoid re-deriving from `gs_stub.py` wholesale (1.8k lines) — its config flags
+Avoid re-deriving from `src/gs_stub.py` wholesale (1.8k lines) — its config flags
 are grouped under `# ──` banners; grep those first.
 
 ## Run / test
 ```sh
 ./run_server.sh            # stubs up (--bg, --kill, --status); logs: gs_stub.log, ubernet_stub.log
 python3 -m unittest discover -s tests -t .   # player DB (mbdata) + ubernet HTTP flow, no GUI
-python3 mbdata.py players  # inspect the player DB (rename/grant/claim/backup/export)
+python3 src/mbdata.py players  # inspect the player DB (rename/grant/claim/backup/export)
 ./run_game.sh              # client via protontricks (--bg → logs/game.log)
 ./run_game.sh --exe mb_clientb.exe   # 2nd local client (byte-copy dodges pkill self-match)
 ./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt # winedbg inside the Proton container (ONLY working way)
 python3 wdbg/patch_url_permanent.py  # rebuild mb_server.exe from .orig
 ./build_lan_client.sh [ip]           # bake LAN IP → mb_lan.exe
-python3 launcher.py [--play ADDR --dry-run]  # player launcher GUI (docs/LAUNCHER.md)
-python3 server_manager.py [--headless]       # host GUI / dedicated box: supervises the stubs
+python3 src/launcher.py [--play ADDR --dry-run]  # player launcher GUI (docs/LAUNCHER.md)
+python3 src/server_manager.py [--headless]       # host GUI / dedicated box: supervises the stubs
 ```
 - Testing needs the GUI/hardware → the **user** runs the game and reports;
   don't expect to validate visually yourself. Restart gs_stub after edits

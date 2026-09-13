@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 import upgrades as up  # noqa: E402
 
 ENG, BOOST, SHIELD, TANK, PUMP, MAG, REGEN, MISS, TORP, BEAM = (

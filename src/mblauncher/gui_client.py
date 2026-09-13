@@ -9,7 +9,7 @@ import traceback
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import ROOT, VERSION, client, server, settings, steam
+from . import ROOT, SRC, VERSION, client, server, settings, steam
 from .gui_common import (C, Dispatcher, Header, ScrollFrame, append_text, apply_theme, copy_to_clipboard,
                          enable_dpi_awareness, modal, open_path, scrolled_text)
 
@@ -520,7 +520,7 @@ class LauncherApp:
         if getattr(sys, "frozen", False):
             messagebox.showinfo("Hosting needs Python", (
                 "This launcher build can join servers but not host them. To host, install Python 3 and run "
-                "server_manager.py from the Moon Breakers LAN folder."), parent=self.root)
+                "src/server_manager.py from the Moon Breakers LAN folder."), parent=self.root)
             return
         python = sys.executable
         kwargs = {}
@@ -530,7 +530,7 @@ class LauncherApp:
             kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
-        subprocess.Popen([python, os.path.join(ROOT, "server_manager.py")], cwd=ROOT, stdin=subprocess.DEVNULL,
+        subprocess.Popen([python, os.path.join(SRC, "server_manager.py")], cwd=ROOT, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
         self.set_status("Server Manager opened in its own window.")
         self.root.after(8000, self._refresh_local)
