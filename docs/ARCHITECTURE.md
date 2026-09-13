@@ -349,3 +349,20 @@ User-facing front ends over the same stubs; guide in `docs/LAUNCHER.md`.
   `<data>/backups/` on every Server Manager start.
 - gs_stub's per-packet hex log is off since s71 (it wrote ~1 GB per server in 18 min);
   `MB_LOG_PACKETS=1` restores it for protocol work.
+- Admin + monitoring API (s72, guide `docs/ADMIN_API.md`):
+  - **Gateway:** ubernet_stub `/api/v1` (`admin_api.py`) is dispatched on exact paths ahead of the
+    substring game routes and never header-logged. GETs are open; writes need `MB_ADMIN_TOKEN` or
+    `<data>/admin.token`.
+  - **Game servers:** each gs_stub serves a token-only control API on `127.0.0.1:GAMESERVER_PORT+1000`
+    (`gs_admin.py`, `MB_CONTROL_PORT`). Its port is published as `control_port` in the status file,
+    and the gateway proxies `/api/v1/modes/<ca|sad|ctf>/…` to it. Handlers get the live `__main__`
+    module (importing gs_stub would load a second copy).
+  - **Live config:** whitelisted module globals that gs_stub reads at call time. Boot-only ones apply
+    through `/restart` (`os.execve`: same pid, `MB_CONFIG_OVERRIDES`, log appended).
+  - **Front ends:** CLI `src/mbadmin.py`; Server Manager Players + Live match tabs.
+- Match records (schema v3):
+  - The row is opened at lobby → match (`_open_match_record`, with level and region `gs:<port>`) and
+    closed by `_record_match` with `end_reason` win | timeout | admin | abandoned.
+  - Leavers are kept (`extra.left_early`, no Cred, no W/L). An emptied server, an admin lobby or a
+    restart records `abandoned`, and a crashed server's open rows are closed at boot.
+  - `_declare_winner` latches once (`_winner_lock`).

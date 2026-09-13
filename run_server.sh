@@ -113,12 +113,14 @@ if [[ $BG -eq 1 ]]; then
     echo "gs_stub CA    PID=$GS_PID  :$GAMESERVER_PORT          log=gs_stub.log"
     echo "gs_stub CTF   PID=$GS_CTF_PID  :$GAMESERVER_PORT_CTF          log=gs_stub_ctf.log"
     echo "gs_stub S&D   PID=$GS_SAD_PID  :$GAMESERVER_PORT_SAD          log=gs_stub_sad.log"
+    echo "admin API     http://127.0.0.1:$UBERNET_PORT/api/v1/  (python3 src/mbadmin.py status; docs/ADMIN_API.md)"
 else
     echo "Starting stubs — Ctrl-C to stop all"
     echo "  UberNet :$UBERNET_PORT/:$WEBSOCKET_PORT  ->  ubernet_stub.log"
     echo "  GameSrv :$GAMESERVER_PORT  CA            ->  gs_stub.log"
     echo "  GameSrv :$GAMESERVER_PORT_CTF  CTF           ->  gs_stub_ctf.log"
     echo "  GameSrv :$GAMESERVER_PORT_SAD  S&D           ->  gs_stub_sad.log"
+    echo "  Admin API http://127.0.0.1:$UBERNET_PORT/api/v1/  ->  python3 src/mbadmin.py status"
     python3 src/ubernet_stub.py &  UBER_PID=$!
     MB_GAME_MODE=0 GAMESERVER_PORT="$GAMESERVER_PORT" \
         python3 src/gs_stub.py &  GS_PID=$!

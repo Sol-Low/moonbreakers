@@ -46,6 +46,7 @@ SERVER_DEFAULTS = {
     "target_dummies": False,     # practice bots; off for real matches
     "rematch": True,
     "auto_restart": True,
+    "admin_token": "",           # s72: admin API token; "" = the stubs generate <data>/admin.token
     "extra_env": "",             # KEY=VALUE lines: any other gs_stub / ubernet_stub knob
 }
 
@@ -200,6 +201,9 @@ def build_specs(cfg):
         "PYTHONUNBUFFERED": "1",
         "PYTHONIOENCODING": "utf-8",
     }
+    token = (cfg.get("admin_token") or "").strip()
+    if token:
+        base["MB_ADMIN_TOKEN"] = token
     gameplay = {
         "MB_MATCH_SECS": f"{float(cfg['match_minutes']) * 60:g}",
         "MB_LOBBY_SECS": f"{float(cfg['lobby_seconds']):g}",
@@ -223,6 +227,18 @@ def build_specs(cfg):
                                "MB_GS_LOG": os.path.join(data, m["log"])},
                               os.path.join(data, m["log"])))
     return specs
+
+
+def api_url(cfg):
+    """Where this host's admin / monitoring API answers (ubernet_stub /api/v1)."""
+    return f"http://127.0.0.1:{int(cfg['ubernet_port'])}"
+
+
+def api_client(cfg, timeout=5.0):
+    """An AdminClient for the local server: the settings' admin_token, else <data>/admin.token."""
+    from .admin_client import AdminClient, find_token
+    token = (cfg.get("admin_token") or "").strip() or find_token(data_dir(cfg), env={})
+    return AdminClient(api_url(cfg), token, timeout)
 
 
 def read_status(data, ports):

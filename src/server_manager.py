@@ -46,6 +46,10 @@ def run_headless(args):
     modes = ", ".join(m["name"] for m in server.enabled_modes(cfg))
     with print_lock:
         print(f"'{cfg['name']}' is up ({modes}). Players connect to {address}. Ctrl-C stops.", flush=True)
+        token_at = ("the admin_token setting" if (cfg.get("admin_token") or "").strip()
+                    else os.path.join(server.data_dir(cfg), "admin.token"))
+        print(f"Admin API: {server.api_url(cfg)}/api/v1/ (token in {token_at}); "
+              f"try: python3 src/mbadmin.py --server {ip}:{port} status", flush=True)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     try:

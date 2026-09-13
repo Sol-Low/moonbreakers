@@ -20,6 +20,7 @@ are grouped under `# ──` banners; grep those first.
 ./run_server.sh            # stubs up (--bg, --kill, --status); logs: gs_stub.log, ubernet_stub.log
 python3 -m unittest discover -s tests -t .   # player DB (mbdata) + ubernet HTTP flow, no GUI
 python3 src/mbdata.py players  # inspect the player DB (rename/grant/claim/backup/export)
+python3 src/mbadmin.py status  # live admin/monitoring API: state ca, match ca end, dummies, config (docs/ADMIN_API.md)
 ./run_game.sh              # client via protontricks (--bg → logs/game.log)
 ./run_game.sh --exe mb_clientb.exe   # 2nd local client (byte-copy dodges pkill self-match)
 ./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt # winedbg inside the Proton container (ONLY working way)

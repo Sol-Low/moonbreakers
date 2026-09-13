@@ -51,6 +51,15 @@ Agreed once the launcher (s71) worked end to end on one box. Code items are on b
 - **MP: opposite teams** (gov vs pirate by slot).
 - **MP: torpedo replication** (fired torpedoes visible to the other player).
 - **Launcher + Server Manager** (s71): players run `launcher.py`, the host `server_manager.py`.
+- **Admin + monitoring API** (s72, docs/ADMIN_API.md):
+  - `/api/v1` analytics: players, match history with real length / level / end reason, leaderboard,
+    economy.
+  - Admin edits: player data, currency, upgrades, bans.
+  - Live match control without restarts: start / end / lobby / next, clock, scores, HP / kill / kick,
+    dummies, chat, whitelisted config, in-place restart.
+  - Front ends: `mbadmin` CLI and the Server Manager Live match tab.
+  - ✋ Needs a GUI test with clients (match end → results, dummies appearing, kick, restart
+    reconnect).
 
 ---
 

@@ -101,6 +101,7 @@ launcher ──GET /launcher/info──▶ ubernet_stub ──reads──▶ <da
     │                                  ▲                        ▲ rewritten every 2 s
     └─ bakes http://host:port/ ────────┘ (game client)     gs_stub (one per mode)
 server_manager ── spawns + env ─▶ ubernet_stub, gs_stub×N ; reads the same status files
+server_manager / mbadmin ──/api/v1──▶ ubernet_stub ──proxy──▶ gs_stub control port (docs/ADMIN_API.md)
 ```
 
 - **`GET /launcher/info`** (ubernet_stub, not logged): `{name, motd, players_online,
@@ -113,7 +114,13 @@ server_manager ── spawns + env ─▶ ubernet_stub, gs_stub×N ; reads the s
   sets from `mblauncher.MIN_LAUNCHER_VERSION`) makes older launchers warn — bump it only for changes
   that break old launchers.
 - **Status file** (gs_stub, `MB_STATUS_FILE`, `0` = off): `{port, mode, mode_name, level, phase,
-  players, pid, updated}`; target dummies aren't listed.
+  players, player_ids, pid, control_port, updated}`; target dummies aren't listed.
+- **Admin API** (s72, `docs/ADMIN_API.md`):
+  - The Server Manager's **Players** tab edits go through `/api/v1` while the server runs, so renames
+    and bans reach live game servers.
+  - The **Live match** tab (match control, players, dummies) and **Live settings** tab (whitelisted
+    settings, restart one game server) drive each gs_stub's control API.
+  - Token: the `admin_token` setting (→ `MB_ADMIN_TOKEN`), else the stubs' `<data>/admin.token`.
 - **Settings → environment** (`mblauncher/server.py build_specs`): data folder → `MB_DATA_DIR`,
   game folder → `MB_SPECS_DIR`, address → `MB_SERVER_IP`, ports → `UBERNET_PORT`, `WEBSOCKET_PORT`,
   `GAMESERVER_PORT[_SAD|_CTF]`, enabled modes → one gs_stub each (`MB_GAME_MODE`, `MB_GS_LOG`) +
