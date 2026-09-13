@@ -523,5 +523,186 @@ class MigrationAndOps(unittest.TestCase):
         self.assertIn("CR=50000", text)
 
 
+class AdminAnalytics(unittest.TestCase):
+    """s72 admin/analytics Store API: match history, global ledger, economy, admin edits."""
+
+    def setUp(self):
+        self.s = mem_store(starting={"CR": 1000, "H3": 0})
+        self.a = self.s.player_for_steam("76561198000000001")
+        self.b = self.s.player_for_steam("76561198000000002")
+
+    def play(self, mode="CTF", winner=1, secs=600, reason="win"):
+        mid = self.s.match_start(mode, "gs:9092", "rock-field")
+        self.s.clock_obj.tick(secs)
+        self.s.match_end(mid, winner, players=[
+            {"player_id": self.a.id, "team": 1, "kills": 4, "deaths": 1, "score": 900,
+             "extra": {"flag_caps": 2}},
+            {"player_id": self.b.id, "team": 0, "kills": 1, "deaths": 4},
+        ], rewards=[{"player_id": self.a.id, "currency": "CR", "delta": 900, "reason": "match_win"}],
+            end_reason=reason)
+        return mid
+
+    def test_matches_listing_filters_and_detail(self):
+        m1 = self.play()
+        m2 = self.play(mode="CA", winner=None, secs=30, reason="admin")
+        open_mid = self.s.match_start("SaD", "gs:9093", "belt")
+        rows = self.s.matches()
+        self.assertEqual([r["id"] for r in rows], [open_mid, m2, m1])
+        self.assertEqual((rows[2]["duration_s"], rows[2]["players"], rows[2]["level"],
+                          rows[2]["end_reason"]), (600, 2, "rock-field", "win"))
+        self.assertIsNone(rows[0]["duration_s"])
+        self.assertEqual([r["id"] for r in self.s.matches(before_id=m2)], [m1])
+        self.assertEqual([r["id"] for r in self.s.matches(mode="CA")], [m2])
+        mine = self.s.matches(player_id=self.b.id)
+        self.assertEqual([(r["id"], r["won"], r["kills"]) for r in mine],
+                         [(m2, None, 1), (m1, False, 1)])
+        d = self.s.match_detail(m1)
+        self.assertEqual([p["display_name"] for p in d["players"]], ["Player2", "Player1"])
+        self.assertEqual(d["players"][1]["extra"], {"flag_caps": 2})
+        self.assertEqual(d["rewards"], [{"player_id": self.a.id, "currency": "CR", "delta": 900,
+                                         "reason": "match_win"}])
+        with self.assertRaises(NotFound):
+            self.s.match_detail(999)
+
+    def test_abandon_open_matches_per_server(self):
+        self.s.match_start("CA", "gs:9090"); self.s.match_start("CTF", "gs:9090")
+        other = self.s.match_start("CA", "gs:9093")
+        self.assertEqual(self.s.abandon_open_matches("gs:9090"), 2)
+        self.assertEqual(self.s.abandon_open_matches("gs:9090"), 0)
+        ended = {r["id"]: r["end_reason"] for r in self.s.matches()}
+        self.assertIsNone(ended[other])
+        self.assertEqual(sorted(v for v in ended.values() if v), ["abandoned", "abandoned"])
+
+    def test_global_ledger_paging_and_reason_prefix(self):
+        self.s.buy_item(self.a.id, "SHIPUPGRADE_1", "X_ENG_1", price=100)
+        self.s.grant(self.b.id, "CR", 5, "admin")
+        led = self.s.ledger()
+        self.assertEqual([(l["player_id"], l["reason"]) for l in led[:2]],
+                         [(self.b.id, "admin"), (self.a.id, "purchase:X_ENG_1")])
+        self.assertEqual(len(led), 4)                                   # + two 'starting'
+        self.assertEqual([l["id"] for l in self.s.ledger(before_id=led[1]["id"])],
+                         [l["id"] for l in led[2:]])
+        self.assertEqual([l["reason"] for l in self.s.ledger(reason="purchase:*")],
+                         ["purchase:X_ENG_1"])
+        self.assertEqual(self.s.ledger(reason="purchase:"), [])        # exact without '*'
+        self.assertEqual(len(self.s.ledger(self.a.id)), 2)             # positional form unchanged
+
+    def test_economy(self):
+        self.s.buy_item(self.a.id, "SHIPUPGRADE_1", "X_ENG_1", price=100)
+        self.s.buy_item(self.a.id, "SHIPUPGRADE_1", "X_MAG_1", price=50)
+        eco = self.s.economy()
+        self.assertEqual(eco["players"], 2)
+        self.assertEqual(eco["wallets"]["CR"], {"total": 1850, "players": 2, "max": 1000})
+        flows = {(f["currency"], f["kind"]): f for f in eco["flows"]}
+        self.assertEqual((flows["CR", "purchase"]["entries"], flows["CR", "purchase"]["spent"]),
+                         (2, 150))
+        self.assertEqual(flows["CR", "starting"]["earned"], 2000)
+        self.s.clock_obj.tick(10)
+        self.s.grant(self.b.id, "CR", 7, "admin")
+        self.assertEqual([f["kind"] for f in self.s.economy(since=self.s.now())["flows"]], ["admin"])
+
+    def test_set_balance(self):
+        self.assertEqual(self.s.set_balance(self.a.id, "CR", 250), 250)
+        self.assertEqual(self.s.balances(self.a.id)["CR"], 250)
+        self.assertEqual((self.s.ledger(self.a.id)[0]["delta"], self.s.ledger(self.a.id)[0]["reason"]),
+                         (-750, "admin"))
+        n = len(self.s.ledger())
+        self.s.set_balance(self.a.id, "CR", 250)                        # unchanged → no ledger row
+        self.assertEqual(len(self.s.ledger()), n)
+        with self.assertRaises(MbDataError):
+            self.s.set_balance(self.a.id, "CR", -1)
+        with self.assertRaises(MbDataError):
+            self.s.set_balance(self.a.id, "XX", 1)
+        with self.assertRaises(NotFound):
+            self.s.set_balance(99, "CR", 1)
+
+    def test_revoke_item_keeps_unit_ids_unique(self):
+        u1 = self.s.buy_item(self.a.id, "SHIPUPGRADE_1", "X_ENG_1")["ItemUnitId"]
+        u2 = self.s.buy_item(self.a.id, "SHIPUPGRADE_1", "X_MAG_1")["ItemUnitId"]
+        self.assertTrue(self.s.revoke_item(self.a.id, "SHIPUPGRADE_1", "X_ENG_1"))
+        self.assertFalse(self.s.revoke_item(self.a.id, "SHIPUPGRADE_1", "X_ENG_1"))
+        u3 = self.s.buy_item(self.a.id, "SHIPUPGRADE_1", "X_ENG_1")["ItemUnitId"]
+        self.assertEqual(len({u1, u2, u3}), 3)
+        self.assertNotEqual(u3, u2)
+        with self.assertRaises(NotFound):
+            self.s.revoke_item(99, "SHIPUPGRADE_1", "X")
+
+    def test_reset_and_rebuild_stats(self):
+        self.play(); self.play()
+        self.s.stat_add(self.a.id, "time_played_s", 42)
+        self.assertEqual(self.s.reset_stats(self.a.id), {})
+        st = self.s.reset_stats(self.a.id, rebuild=True)
+        self.assertEqual((st["kills"], st["wins"], st["flag_caps"], st["matches"]), (8, 2, 4, 2))
+        self.assertNotIn("time_played_s", st)
+        with self.assertRaises(NotFound):
+            self.s.reset_stats(99)
+
+    def test_summaries_detail_flags_profile(self):
+        self.play()
+        tok = self.s.new_session(self.a.id, "game", 60)
+        p = self.s.set_flags(self.a.id, is_admin=True, notes="host")
+        self.assertTrue(p.is_admin)
+        with self.assertRaises(NotFound):
+            self.s.set_flags(99, is_banned=True)
+        rows = {r["id"]: r for r in self.s.player_summaries()}
+        self.assertEqual(rows[self.a.id]["balances"], {"CR": 1900, "H3": 0})
+        self.assertEqual((rows[self.a.id]["stats"]["wins"], rows[self.b.id]["stats"]["losses"]), (1, 1))
+        self.assertTrue(rows[self.a.id]["is_admin"])
+        d = self.s.player_detail(self.a.id)
+        self.assertEqual((d["notes"], d["sessions"]["game"]["active"]), ("host", 1))
+        self.assertEqual(len(d["recent_matches"]), 1)
+        self.assertNotIn(tok, json.dumps(d))
+        with self.assertRaises(NotFound):
+            self.s.player_detail(99)
+        self.s.update_profile(self.a.id, custom={"k1": "1", "k2": "2"})
+        self.assertEqual(self.s.delete_profile_keys(self.a.id, ["k1", "nope"]), 1)
+        cd = self.s.profile(self.a.id)["CustomizationData"]
+        self.assertNotIn("k1", cd)
+        self.assertIn("k2", cd)
+
+    def test_export_includes_items(self):
+        self.s.buy_item(self.a.id, "SHIPUPGRADE_1", "X_ENG_1")
+        self.assertEqual(self.s.export()["item"][0]["annotation"], "X_ENG_1")
+
+
+class SchemaV3Migration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_v2_db_upgrades_in_place(self):
+        path = os.path.join(self.tmp.name, "v2.db")
+        c = sqlite3.connect(path)
+        c.executescript(mbdata.MIGRATIONS[0] + mbdata.MIGRATIONS[1] + "PRAGMA user_version=2;")
+        c.execute("INSERT INTO match (mode, started_at, ended_at) VALUES ('CA', 1, 2)")
+        c.commit(); c.close()
+        s = Store(path)
+        self.assertEqual(s.schema_version, mbdata.SCHEMA_VERSION)
+        row = s.matches()[0]
+        self.assertEqual((row["mode"], row["level"], row["end_reason"], row["duration_s"]),
+                         ("CA", None, None, 1))
+        s.close()
+
+    def test_concurrent_first_open(self):
+        # ubernet_stub + three gs_stubs opening a brand-new DB at the same moment.
+        path = os.path.join(self.tmp.name, "race.db")
+        errors, stores = [], []
+        go = threading.Event()
+
+        def open_store():
+            go.wait()
+            try:
+                stores.append(Store(path))
+            except Exception as e:                                       # pragma: no cover
+                errors.append(e)
+        ts = [threading.Thread(target=open_store) for _ in range(6)]
+        [t.start() for t in ts]; go.set(); [t.join() for t in ts]
+        self.assertEqual(errors, [])
+        self.assertTrue(all(s.schema_version == mbdata.SCHEMA_VERSION for s in stores))
+        [s.close() for s in stores]
+
+
 if __name__ == "__main__":
     unittest.main()

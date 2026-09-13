@@ -297,8 +297,19 @@ MIGRATIONS = [
       PRIMARY KEY (player_id, object_name, annotation)
     );
     """,
+    # v3 — match records for analytics/admin (s72): the level played and why the match ended
+    # (win|timeout|admin|abandoned). region = the hosting game server ("gs:<port>").
+    """
+    ALTER TABLE match ADD COLUMN level TEXT;
+    ALTER TABLE match ADD COLUMN end_reason TEXT;
+    CREATE INDEX match_mode ON match(mode, id);
+    CREATE INDEX match_player_player ON match_player(player_id, match_id);
+    CREATE INDEX ledger_reason ON ledger(reason, id);
+    """,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
+# Headline lifetime stats shown in player lists (all derived from match_player rows).
+SUMMARY_STATS = ("matches", "wins", "losses", "kills", "deaths", "assists", "score")
 
 
 def _hash_token(token: str) -> str:
@@ -386,21 +397,43 @@ class Store:
         rows = self._q(sql, args)
         return rows[0] if rows else None
 
+    @staticmethod
+    def _statements(script: str):
+        buf = ""
+        for line in script.splitlines(keepends=True):
+            buf += line
+            if sqlite3.complete_statement(buf):
+                if buf.strip():
+                    yield buf
+                buf = ""
+        if buf.strip():
+            yield buf
+
     def _migrate(self):
         with self._lock:
             v = self._db.execute("PRAGMA user_version").fetchone()[0]
             if v > SCHEMA_VERSION:
                 raise MbDataError(f"db schema v{v} is newer than this code (v{SCHEMA_VERSION})")
-            for i in range(v, SCHEMA_VERSION):
-                # executescript() commits any open tx first, so the BEGIN/COMMIT must
-                # live inside the script for the migration to be atomic.
-                try:
-                    self._db.executescript(
-                        f"BEGIN;\n{MIGRATIONS[i]}\nPRAGMA user_version={i + 1};\nCOMMIT;")
-                except Exception:
-                    if self._db.in_transaction:
-                        self._db.execute("ROLLBACK")
-                    raise
+            if v == SCHEMA_VERSION:
+                return
+            # ubernet_stub and every gs_stub open the DB at once: BEGIN IMMEDIATE takes the
+            # write lock first, and the version is re-read inside it, so a process that lost
+            # the race skips what the winner already applied. Statements run one by one
+            # (executescript would commit the open transaction).
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                v = self._db.execute("PRAGMA user_version").fetchone()[0]
+                if v > SCHEMA_VERSION:
+                    raise MbDataError(f"db schema v{v} is newer than this code (v{SCHEMA_VERSION})")
+                for i in range(v, SCHEMA_VERSION):
+                    for stmt in self._statements(MIGRATIONS[i]):
+                        self._db.execute(stmt)
+                    self._db.execute(f"PRAGMA user_version={i + 1}")
+                self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
 
     @property
     def schema_version(self) -> int:
@@ -426,6 +459,41 @@ class Store:
 
     def players(self) -> list[Player]:
         return [self._player(r) for r in self._q("SELECT * FROM player ORDER BY id")]
+
+    def player_summaries(self) -> list[dict]:
+        """Every player with balances and headline stats in one query (admin/analytics lists)."""
+        bal = ", ".join(f"COALESCE((SELECT balance FROM wallet w WHERE w.player_id=p.id "
+                        f"AND w.currency='{c}'), 0) AS bal_{c}" for c in CURRENCIES)
+        st = ", ".join(f"COALESCE((SELECT value FROM stat s WHERE s.player_id=p.id "
+                       f"AND s.name='{n}'), 0) AS st_{n}" for n in SUMMARY_STATS)
+        out = []
+        for r in self._q(f"SELECT p.id, p.steam_id, p.display_name, p.name_source, p.created_at, "
+                         f"p.last_seen_at, p.is_admin, p.is_banned, {bal}, {st} "
+                         f"FROM player p ORDER BY p.id"):
+            d = {k: r[k] for k in ("id", "steam_id", "display_name", "name_source", "created_at",
+                                   "last_seen_at")}
+            d["is_admin"], d["is_banned"] = bool(r["is_admin"]), bool(r["is_banned"])
+            d["balances"] = {c: r[f"bal_{c}"] for c in CURRENCIES}
+            d["stats"] = {n: r[f"st_{n}"] for n in SUMMARY_STATS}
+            out.append(d)
+        return out
+
+    def player_detail(self, player_id: int, recent: int = 10) -> dict:
+        """Everything an admin page shows for one player (no session tokens)."""
+        with self._lock:
+            row = self._one("SELECT * FROM player WHERE id=?", (player_id,))
+            if row is None:
+                raise NotFound(f"player {player_id}")
+            d = dict(row)
+            d["is_admin"], d["is_banned"] = bool(d["is_admin"]), bool(d["is_banned"])
+            d["balances"] = self.balances(player_id)
+            d["stats"] = self.stats(player_id)
+            d["items"] = self.items(player_id)
+            d["sessions"] = {r["kind"]: {"active": r["n"], "last_seen": r["last"]} for r in self._q(
+                "SELECT kind, COUNT(*) AS n, MAX(last_seen) AS last FROM session "
+                "WHERE player_id=? AND expires_at>? GROUP BY kind", (player_id, self.now()))}
+            d["recent_matches"] = self.matches(limit=recent, player_id=player_id)
+        return d
 
     def _create_player(self, db, steam_id: str, display_name: Optional[str] = None,
                        starting: Optional[dict] = None) -> Player:
@@ -507,14 +575,17 @@ class Store:
         return self.player(player_id)
 
     def set_flags(self, player_id: int, *, is_admin: Optional[bool] = None,
-                  is_banned: Optional[bool] = None, notes: Optional[str] = None):
+                  is_banned: Optional[bool] = None, notes: Optional[str] = None) -> Player:
         with self._tx() as db:
+            if not db.execute("SELECT 1 FROM player WHERE id=?", (player_id,)).fetchone():
+                raise NotFound(f"player {player_id}")
             if is_admin is not None:
                 db.execute("UPDATE player SET is_admin=? WHERE id=?", (int(is_admin), player_id))
             if is_banned is not None:
                 db.execute("UPDATE player SET is_banned=? WHERE id=?", (int(is_banned), player_id))
             if notes is not None:
                 db.execute("UPDATE player SET notes=? WHERE id=?", (notes, player_id))
+        return self.player(player_id)
 
     def record_steam_persona(self, player_id: int, persona: str,
                              avatar_url: Optional[str] = None):
@@ -645,6 +716,14 @@ class Store:
                         "ON CONFLICT(player_id, key) DO UPDATE SET json=excluded.json",
                         (player_id, key, json.dumps(val, separators=(",", ":"))))
 
+    def delete_profile_keys(self, player_id: int, names: Iterable[str]) -> int:
+        """Remove CustomizationData entries (update_profile can only upsert). Returns rows deleted."""
+        with self._tx() as db:
+            if not db.execute("SELECT 1 FROM player WHERE id=?", (player_id,)).fetchone():
+                raise NotFound(f"player {player_id}")
+            return sum(db.execute("DELETE FROM profile_kv WHERE player_id=? AND name=?",
+                                  (player_id, str(n))).rowcount for n in names)
+
     # -- economy ---------------------------------------------------------------------
     def balances(self, player_id: int) -> dict:
         rows = self._q("SELECT currency, balance FROM wallet WHERE player_id=?", (player_id,))
@@ -676,19 +755,126 @@ class Store:
                    "VALUES (?,?,?,?,?,?)", (player_id, currency, delta, reason, match_id, self.now()))
         return new
 
-    def ledger(self, player_id: int, limit: int = 50) -> list[dict]:
-        return [dict(r) for r in self._q(
-            "SELECT id, currency, delta, reason, match_id, ts FROM ledger "
-            "WHERE player_id=? ORDER BY id DESC LIMIT ?", (player_id, limit))]
+    def ledger(self, player_id: Optional[int] = None, limit: int = 50, *,
+               before_id: Optional[int] = None, reason: Optional[str] = None) -> list[dict]:
+        """Newest first. player_id None = every player. Page with before_id (the last id seen).
+        reason "purchase:*" matches a prefix, anything else exactly."""
+        where, args = [], []
+        if player_id is not None:
+            where.append("player_id=?"); args.append(int(player_id))
+        if before_id is not None:
+            where.append("id<?"); args.append(int(before_id))
+        if reason:
+            if reason.endswith("*"):
+                esc = reason[:-1].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                where.append("reason LIKE ? ESCAPE '\\'"); args.append(esc + "%")
+            else:
+                where.append("reason=?"); args.append(reason)
+        sql = "SELECT id, player_id, currency, delta, reason, match_id, ts FROM ledger"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        return [dict(r) for r in self._q(sql + " ORDER BY id DESC LIMIT ?", (*args, int(limit)))]
+
+    def set_balance(self, player_id: int, currency: str, value: int, reason: str = "admin") -> int:
+        """Set a balance outright; the difference goes in the ledger (no row if unchanged)."""
+        if currency not in CURRENCIES:
+            raise MbDataError(f"bad currency {currency!r}")
+        value = int(value)
+        if value < 0:
+            raise MbDataError("balance can't be negative")
+        with self._tx() as db:
+            row = db.execute("SELECT balance FROM wallet WHERE player_id=? AND currency=?",
+                             (player_id, currency)).fetchone()
+            if row is None:
+                raise NotFound(f"player {player_id}")
+            if value != row["balance"]:
+                self._grant(db, player_id, currency, value - row["balance"], reason, None)
+        return value
+
+    def economy(self, since: Optional[int] = None) -> dict:
+        """Money supply and flows: wallet totals per currency, and ledger sums per currency and
+        reason kind (the part before ':', so every 'purchase:<annotation>' counts as 'purchase')."""
+        kind = ("CASE WHEN instr(reason, ':') > 0 THEN substr(reason, 1, instr(reason, ':') - 1) "
+                "ELSE reason END")
+        where, args = ("", ()) if since is None else (" WHERE ts>=?", (int(since),))
+        with self._lock:
+            wallets = {r["currency"]: {"total": r["total"], "players": r["n"], "max": r["mx"]}
+                       for r in self._q("SELECT currency, SUM(balance) AS total, COUNT(*) AS n, "
+                                        "MAX(balance) AS mx FROM wallet GROUP BY currency "
+                                        "ORDER BY currency")}
+            flows = [dict(r) for r in self._q(
+                f"SELECT currency, {kind} AS kind, COUNT(*) AS entries, SUM(delta) AS net, "
+                f"SUM(CASE WHEN delta>0 THEN delta ELSE 0 END) AS earned, "
+                f"SUM(CASE WHEN delta<0 THEN -delta ELSE 0 END) AS spent "
+                f"FROM ledger{where} GROUP BY currency, kind ORDER BY currency, kind", args)]
+            players = self._one("SELECT COUNT(*) FROM player")[0]
+        return {"players": players, "since": since, "wallets": wallets, "flows": flows}
 
     # -- matches / stats -------------------------------------------------------------
-    def match_start(self, mode: str, region: Optional[str] = None) -> int:
+    def match_start(self, mode: str, region: Optional[str] = None,
+                    level: Optional[str] = None) -> int:
         with self._tx() as db:
-            return db.execute("INSERT INTO match (mode, region, started_at) VALUES (?,?,?)",
-                              (mode, region, self.now())).lastrowid
+            return db.execute("INSERT INTO match (mode, region, level, started_at) VALUES (?,?,?,?)",
+                              (mode, region, level, self.now())).lastrowid
+
+    def abandon_open_matches(self, region: str) -> int:
+        """Close the matches a crashed or restarted server (region) left open: no results,
+        end_reason 'abandoned'. Returns how many were closed."""
+        with self._tx() as db:
+            return db.execute("UPDATE match SET ended_at=?, end_reason='abandoned' "
+                              "WHERE region=? AND ended_at IS NULL", (self.now(), region)).rowcount
+
+    def matches(self, limit: int = 50, *, before_id: Optional[int] = None,
+                mode: Optional[str] = None, player_id: Optional[int] = None) -> list[dict]:
+        """Newest first, with duration_s (None while open) and player count. With player_id: only
+        that player's matches, plus their team/kills/deaths/assists/score and won (None = draw)."""
+        join, where, args = "", [], []
+        cols = ""
+        if player_id is not None:
+            join = " JOIN match_player me ON me.match_id=m.id AND me.player_id=?"
+            args.append(int(player_id))
+            cols = ", me.team, me.kills, me.deaths, me.assists, me.score"
+        if before_id is not None:
+            where.append("m.id<?"); args.append(int(before_id))
+        if mode:
+            where.append("m.mode=?"); args.append(mode)
+        sql = ("SELECT m.*, CASE WHEN m.ended_at IS NULL THEN NULL ELSE m.ended_at-m.started_at END "
+               "AS duration_s, (SELECT COUNT(*) FROM match_player mp WHERE mp.match_id=m.id) "
+               f"AS players{cols} FROM match m{join}")
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        out = []
+        for r in self._q(sql + " ORDER BY m.id DESC LIMIT ?", (*args, int(limit))):
+            d = dict(r)
+            if player_id is not None:
+                d["won"] = None if d["winner_team"] is None else d["team"] == d["winner_team"]
+            out.append(d)
+        return out
+
+    def match_detail(self, match_id: int) -> dict:
+        """One match: its row, every player's line (names, extra counters) and the rewards paid."""
+        with self._lock:
+            m = self._one("SELECT * FROM match WHERE id=?", (match_id,))
+            if m is None:
+                raise NotFound(f"match {match_id}")
+            d = dict(m)
+            d["duration_s"] = None if d["ended_at"] is None else d["ended_at"] - d["started_at"]
+            d["players"] = []
+            for r in self._q("SELECT mp.*, p.display_name FROM match_player mp "
+                             "JOIN player p ON p.id=mp.player_id WHERE mp.match_id=? "
+                             "ORDER BY mp.team, mp.score DESC, mp.player_id", (match_id,)):
+                pr = dict(r)
+                pr.pop("match_id")
+                pr["extra"] = json.loads(pr["extra"]) if pr["extra"] else {}
+                d["players"].append(pr)
+            d["rewards"] = [dict(r) for r in self._q(
+                "SELECT player_id, currency, delta, reason FROM ledger WHERE match_id=? ORDER BY id",
+                (match_id,))]
+        return d
 
     def match_end(self, match_id: int, winner_team: Optional[int],
-                  players: Iterable[dict] = (), rewards: Iterable[dict] = ()) -> None:
+                  players: Iterable[dict] = (), rewards: Iterable[dict] = (),
+                  end_reason: Optional[str] = None) -> None:
         """Close a match in one transaction.
 
         players: [{"player_id", "team", "ship_id"?, "kills"?, "deaths"?, "assists"?,
@@ -704,8 +890,8 @@ class Store:
                 raise NotFound(f"match {match_id}")
             if m["ended_at"] is not None:
                 raise MbDataError(f"match {match_id} already ended")
-            db.execute("UPDATE match SET ended_at=?, winner_team=? WHERE id=?",
-                       (now, winner_team, match_id))
+            db.execute("UPDATE match SET ended_at=?, winner_team=?, end_reason=? WHERE id=?",
+                       (now, winner_team, end_reason, match_id))
             for p in players:
                 pid = int(p["player_id"])
                 team = int(p["team"])
@@ -717,18 +903,39 @@ class Store:
                     "deaths, assists, score, extra) VALUES (?,?,?,?,?,?,?,?,?)",
                     (match_id, pid, team, p.get("ship_id"), k, d, a, s,
                      json.dumps(extra) if extra is not None else None))
-                self._stat_add(db, pid, {
-                    "matches": 1,
-                    "wins": 1 if winner_team is not None and team == winner_team else 0,
-                    "losses": 1 if winner_team is not None and team != winner_team else 0,
-                    "kills": k, "deaths": d, "assists": a, "score": s,
-                })
-                if isinstance(extra, dict):
-                    self._stat_add(db, pid, {kk: int(vv) for kk, vv in extra.items()
-                                             if isinstance(vv, (int, float))})
+                self._rollup(db, pid, team, winner_team, k, d, a, s, extra)
             for r in rewards:
                 self._grant(db, int(r["player_id"]), r["currency"], int(r["delta"]),
                             r.get("reason", "match"), match_id)
+
+    def _rollup(self, db, player_id, team, winner_team, k, d, a, s, extra):
+        """Add one match_player line to the lifetime stat cache."""
+        self._stat_add(db, player_id, {
+            "matches": 1,
+            "wins": 1 if winner_team is not None and team == winner_team else 0,
+            "losses": 1 if winner_team is not None and team != winner_team else 0,
+            "kills": k, "deaths": d, "assists": a, "score": s,
+        })
+        if isinstance(extra, dict):
+            self._stat_add(db, player_id, {kk: int(vv) for kk, vv in extra.items()
+                                           if isinstance(vv, (int, float))})
+
+    def reset_stats(self, player_id: int, *, rebuild: bool = False) -> dict:
+        """Wipe a player's lifetime stats. rebuild=True recomputes all of them, extra counters
+        included, from their match history instead of leaving them empty."""
+        with self._tx() as db:
+            if not db.execute("SELECT 1 FROM player WHERE id=?", (player_id,)).fetchone():
+                raise NotFound(f"player {player_id}")
+            db.execute("DELETE FROM stat WHERE player_id=?", (player_id,))
+            if rebuild:
+                for r in db.execute(
+                        "SELECT mp.team, mp.kills, mp.deaths, mp.assists, mp.score, mp.extra, "
+                        "m.winner_team FROM match_player mp JOIN match m ON m.id=mp.match_id "
+                        "WHERE mp.player_id=? AND m.ended_at IS NOT NULL", (player_id,)).fetchall():
+                    self._rollup(db, player_id, r["team"], r["winner_team"], r["kills"], r["deaths"],
+                                 r["assists"], r["score"],
+                                 json.loads(r["extra"]) if r["extra"] else None)
+        return self.stats(player_id)
 
     def _stat_add(self, db, player_id: int, deltas: dict):
         db.executemany(
@@ -798,11 +1005,23 @@ class Store:
             if price:
                 self._grant(db, player_id, currency, -int(price),
                             reason or f"purchase:{annotation or object_name}", None)
-            n = db.execute("SELECT COUNT(*) FROM item WHERE player_id=?", (player_id,)).fetchone()[0]
-            unit = f"item-{player_id}-{n + 1:05d}"
+            # Next unit number = highest so far + 1 (a row count would reuse ids after revoke_item).
+            prefix = f"item-{player_id}-"
+            n = db.execute("SELECT MAX(CAST(substr(unit_id, ?) AS INTEGER)) FROM item "
+                           "WHERE player_id=? AND unit_id LIKE ?",
+                           (len(prefix) + 1, player_id, prefix + "%")).fetchone()[0] or 0
+            unit = f"{prefix}{n + 1:05d}"
             db.execute("INSERT INTO item (player_id, object_name, annotation, unit_id, acquired_at) "
                        "VALUES (?,?,?,?,?)", (player_id, object_name, annotation, unit, self.now()))
         return {"ObjectName": object_name, "Annotation": annotation, "ItemUnitId": unit}
+
+    def revoke_item(self, player_id: int, object_name: str, annotation: str = "") -> bool:
+        """Take an owned item away (no refund). False if the player didn't own it."""
+        with self._tx() as db:
+            if not db.execute("SELECT 1 FROM player WHERE id=?", (player_id,)).fetchone():
+                raise NotFound(f"player {player_id}")
+            return db.execute("DELETE FROM item WHERE player_id=? AND object_name=? AND annotation=?",
+                              (player_id, object_name, annotation)).rowcount > 0
 
     # -- ship progression --------------------------------------------------------------
     def ship_progress(self, player_id: int) -> dict:
@@ -866,7 +1085,7 @@ class Store:
         """Full JSON-able dump (backup / debugging)."""
         with self._lock:
             tables = ["player", "wallet", "ledger", "stat", "match", "match_player",
-                      "profile_kv", "profile_blob", "ship_progress"]
+                      "profile_kv", "profile_blob", "ship_progress", "item"]
             return {"schema_version": self.schema_version,
                     **{t: [dict(r) for r in self._q(f"SELECT * FROM {t}")] for t in tables}}
 
