@@ -37,18 +37,21 @@ Agreed once the launcher (s71) worked end to end on one box. Code items are on b
 12. 🟡 **Docs cleanup.** ✅ README (accounts, Docker wording); ✅ stale ROADMAP entries below;
     ✅ Dockerfile copies every module + numpy and only offers the one mode it runs — ⬜ image build
     untested (no Docker daemon on the dev box).
-13. ⬜ **Found in the s72 GUI test** (not admin-API bugs):
-    - 🔜 **Asteroids missing after a level swap.** After the lobby rotated Rock Field → Broken Moon,
-      no asteroids rendered, but a fresh join of the same level had them.
-      - Cause: `_world_diff_msgs` destroys the old rocks and re-creates the same nids (200+) in one
-        burst, the same failure as the s69 black skybox.
-      - Fix like the skybox: fresh nids and/or a gap.
-      - Repro: `mbadmin match ca next --level broken-moon` then `match ca lobby`.
-    - Asteroids clip into the government carrier and sit in the launch path (`_rock_layout` only
-      clears a bubble around carrier centres; the broken-moon / broadsides layouts are provisional).
-    - The lobby screen shows no countdown, although the server sends the Lobby(2) timer.
-    - Consecutive server chat notices render on one line (no separator). Player ↔ player chat is
-      still unverified with two clients.
+13. 🟡 **Found in the s72 GUI test** (not admin-API bugs). All four are fixed and need a GUI re-test:
+    - **Asteroids missing after a level swap** (b7f9467). The swap destroyed the old rocks and
+      re-created the same nids (200+) in one burst, the s69 black-skybox failure. Rebuilds now
+      alternate rock nid bands (200.. / 6000..) and the creates go out `SKYBOX_GAP` after the
+      destroys. Repro: `mbadmin match ca next --level broken-moon` then `match ca lobby`.
+    - **Asteroids clipping the carrier / launch path** (b7f9467, `level_layout.py`). Every rock now
+      keeps its collision radius + 400 u off the carrier hull box and out of the launch corridors
+      along the carrier's long axis. Moons that don't fit move outward instead of landing on a
+      carrier.
+    - **No lobby countdown** (ffedbfb). The panel shows `clock − W+0x138` only when positive, so a
+      positive timer hid it. Lobby(2) now carries −(whole seconds left), re-sent every second
+      (`lobby_vote.wire_timer`).
+    - **Chat notices on one line** (ffedbfb). The lobby chat panel appends into one text buffer, so
+      lobby-screen lines are newline-terminated.
+    - ⬜ Player ↔ player chat is still unverified with two clients.
 
 ---
 
