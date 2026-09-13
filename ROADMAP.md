@@ -37,6 +37,18 @@ Agreed once the launcher (s71) worked end to end on one box. Code items are on b
 12. 🟡 **Docs cleanup.** ✅ README (accounts, Docker wording); ✅ stale ROADMAP entries below;
     ✅ Dockerfile copies every module + numpy and only offers the one mode it runs — ⬜ image build
     untested (no Docker daemon on the dev box).
+13. ⬜ **Found in the s72 GUI test** (not admin-API bugs):
+    - 🔜 **Asteroids missing after a level swap.** After the lobby rotated Rock Field → Broken Moon,
+      no asteroids rendered, but a fresh join of the same level had them.
+      - Cause: `_world_diff_msgs` destroys the old rocks and re-creates the same nids (200+) in one
+        burst, the same failure as the s69 black skybox.
+      - Fix like the skybox: fresh nids and/or a gap.
+      - Repro: `mbadmin match ca next --level broken-moon` then `match ca lobby`.
+    - Asteroids clip into the government carrier and sit in the launch path (`_rock_layout` only
+      clears a bubble around carrier centres; the broken-moon / broadsides layouts are provisional).
+    - The lobby screen shows no countdown, although the server sends the Lobby(2) timer.
+    - Consecutive server chat notices render on one line (no separator). Player ↔ player chat is
+      still unverified with two clients.
 
 ---
 
@@ -58,8 +70,13 @@ Agreed once the launcher (s71) worked end to end on one box. Code items are on b
   - Live match control without restarts: start / end / lobby / next, clock, scores, HP / kill / kick,
     dummies, chat, whitelisted config, in-place restart.
   - Front ends: `mbadmin` CLI and the Server Manager Live match tab.
-  - ✋ Needs a GUI test with clients (match end → results, dummies appearing, kick, restart
-    reconnect).
+  - GUI-tested with one client (2026-09-13), all passing:
+    - live config change, runtime dummies add / remove all, server chat broadcast;
+    - set HP, kill → respawn;
+    - CA carrier score, admin match end → results → rematch lobby, match records (admin /
+      abandoned / left_early);
+    - kick (the reason shows for 2 s), in-place restart (same pid, changed settings kept).
+  - ⬜ Server Manager Live match / Live settings tabs with a client in game; two-client checks.
 
 ---
 

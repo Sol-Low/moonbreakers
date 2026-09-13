@@ -245,5 +245,14 @@ How matches are recorded:
 - `test_mbadmin`: the CLI end to end in-process;
 - `test_mbdata`: schema v3 and the new Store API.
 
-The live gs_stub handlers need the game specs and were exercised against a running server. They
-still need a GUI test with real clients.
+The live gs_stub handlers need the game specs, so they were exercised against a running server and
+GUI-tested with one client (2026-09-13). Everything passed:
+
+- config, dummies, chat;
+- HP, kill → respawn;
+- carrier score;
+- admin end → results → rematch lobby, and the match records;
+- kick with the reason shown;
+- in-place restart.
+
+The Server Manager tabs with a client in game, and two-client checks, are still open.
