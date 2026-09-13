@@ -33,6 +33,7 @@ import match_stats
 import target_dummies
 import engine_quat
 import lobby_vote
+import level_layout
 import upgrades
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
@@ -1207,9 +1208,8 @@ MOON_DISTANCE    = 6000.0  # roughly how far out the moons sit
 ASTEROID_SPIN_MAX = 0.12  # max |rad/s| per axis, randomized per rock
 MOON_SPIN_MAX     = 0.02  # moons turn very slowly
 ASTEROID_SEED    = 1337  # deterministic layout so reconnects look identical
-# Rocks COLLIDE (confirmed 2026-06-04), so keep a generous clear bubble around BOTH
-# carriers' launch zones or the player gets boxed in at spawn.
-ASTEROID_CLEAR_BUBBLE = 1200.0  # min distance from each carrier
+# Rocks COLLIDE (confirmed 2026-06-04): level_layout.py keeps each rock's collision radius off both
+# carrier hulls and their launch corridors (s72 — the old 1200 u centre bubble let rocks clip the hull).
 
 # Experimental: replicate a Carrier after match entry to probe world+0xf8.
 CARRIER_PROBE = True
@@ -3589,6 +3589,7 @@ SKYBOX_SWAP  = os.environ.get("MB_SKYBOX_SWAP", "1") != "0"  # re-create the Sky
 SKYBOX_GAP   = float(os.environ.get("MB_SKYBOX_GAP", "1.0"))  # s69: seconds from destroy to create
 NID_SKYBOX_BASE = 900          # s69: a rebuilt level's Skybox gets a fresh net_id 900, 901, ... 999
 _sky_nid = NID_SKYBOX          # net_id of the Skybox every synced client has (guarded by _world_lock)
+_rock_base = NID_ROCK_BASE     # s72: first rock nid of the built level's band (guarded by _world_lock)
 PHASE_LOBBY, PHASE_MATCH, PHASE_POST = 2, 3, 4
 SPECS_ROOT = os.path.dirname(SPECS_DIR.rstrip("/"))
 _RETAIL_LEVELS = (             # levels.json order — used only if the specs can't be read
@@ -3634,52 +3635,19 @@ def _mode_name(mode):
 def _level_name(idx):
     return LEVELS[idx]["name"] if 0 <= idx < len(LEVELS) else f"level {idx}"
 
-def _rock_layout(level_idx):
-    """[(nid, create msg)] for a level's asteroid field: a wide asteroid slab kept clear of both
-    carriers' launch zones plus a few large moons placed separately. Deterministic per level, so
-    every client and every reconnect agree (and a level swap can destroy exactly these nids)."""
+def _rock_layout(level_idx, base=NID_ROCK_BASE):
+    """[(nid, create msg)] for a level's asteroid field (level_layout.py): a wide asteroid slab plus a
+    few large moons, every rock kept off both carrier hulls and launch corridors. Deterministic per
+    level, so every client and every reconnect agree; `base` = the nid band the world uses (s72: a
+    level swap moves to the other band so no nid is destroyed and re-created in one burst)."""
     if not ASTEROID_FIELD:
         return []
     key = LEVELS[level_idx]["key"] if 0 <= level_idx < len(LEVELS) else ""
-    p = LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"])
-    rng = random.Random(p["seed"])
-    ex, ey, ez = p["extent"]
-    bubble2 = ASTEROID_CLEAR_BUBBLE * ASTEROID_CLEAR_BUBBLE
-
-    def _clear(px, py, pz):
-        for cx, cy, cz in (GOV_CARRIER_POS, PIRATE_CARRIER_POS):
-            dx, dy, dz = px - cx, py - cy, pz - cz
-            if dx*dx + dy*dy + dz*dz < bubble2:
-                return False
-        return True
-
-    def _rand_quat():
-        q = [rng.gauss(0, 1) for _ in range(4)]
-        qn = math.sqrt(sum(c*c for c in q)) or 1.0
-        return tuple(c/qn for c in q)
-
-    def _spin(mx):
-        return tuple(rng.uniform(-mx, mx) for _ in range(3))
-
-    out, nid = [], NID_ROCK_BASE
-    for _ in range(p["count"]):          # asteroid slab (specSel 1..6)
-        rx, ry, rz = rng.uniform(-ex, ex), rng.uniform(-ey, ey), rng.uniform(-ez, ez)
-        if not _clear(rx, ry, rz):
-            continue
-        out.append((nid, repl_create_rock(nid, spec_sel=rng.randint(1, 6), pos=(rx, ry, rz),
-                                          quat=_rand_quat(), scale=_spin(ASTEROID_SPIN_MAX))))
-        nid += 1
-    for _ in range(p["moons"]):          # large moons (specSel 0), far out
-        for _try in range(20):
-            ang = rng.uniform(0, 2 * math.pi)
-            dist = p["moon_distance"] * rng.uniform(0.8, 1.2)
-            mx, my, mz = math.cos(ang) * dist, math.sin(ang) * dist, rng.uniform(-ez, ez)
-            if _clear(mx, my, mz):
-                break
-        out.append((nid, repl_create_rock(nid, spec_sel=0, pos=(mx, my, mz), quat=_rand_quat(),
-                                          scale=_spin(MOON_SPIN_MAX))))
-        nid += 1
-    return out
+    params = dict(LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"]),
+                  spin_max=ASTEROID_SPIN_MAX, moon_spin_max=MOON_SPIN_MAX)
+    carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
+    return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
+            for nid, sel, pos, quat, spin in level_layout.rock_layout(params, carriers, base)]
 
 def _next_sky_nid(nid):
     """A fresh Skybox net_id for a rebuilt level: 900, 901, ... 999, then 900 again."""
@@ -3687,43 +3655,50 @@ def _next_sky_nid(nid):
         return NID_SKYBOX_BASE
     return NID_SKYBOX_BASE + (nid - NID_SKYBOX_BASE + 1) % 100
 
-def _world_diff_msgs(old, new, old_sky=NID_SKYBOX, new_sky=NID_SKYBOX):
-    """Messages that turn a world built for (mode, level) `old` into `new`. When the Skybox net_id
-    changes, the old Skybox is destroyed FIRST and the new level's Skybox is created LAST.
-    s69: re-creating nid 2 right after destroying it left clients with a black sky (GUI test: only
-    the client that went through the swap). Retail never did that: each match builds a new level
+def _world_diff_msgs(old, new, old_sky=NID_SKYBOX, new_sky=NID_SKYBOX,
+                     old_rocks=NID_ROCK_BASE, new_rocks=NID_ROCK_BASE):
+    """(destroys, creates) that turn a world built for (mode, level) `old` into `new`; send them with
+    _send_world_diff (creates SKYBOX_GAP s after the destroys).
+    s69: re-creating Skybox nid 2 right after destroying it left clients with a black sky (GUI test:
+    only the client that went through the swap). Retail never did that: each match builds a new level
     object whose Skybox gets a fresh net_id (FUN_0045ccf0 -> FUN_0055b140 with id -1), and the old
-    level (and its Skybox) died at lobby start, a whole lobby earlier."""
+    level (and its Skybox) died at lobby start, a whole lobby earlier.
+    s72: the rocks had the same problem — a Rock Field -> Broken Moon swap destroyed nids 200.. and
+    re-created 200.. at once, and the new level had no asteroids (a fresh join showed them). The new
+    level's rocks now use the other nid band (level_layout.other_band) and arrive after the gap too."""
     (old_mode, old_level), (new_mode, new_level) = old, new
     old_flags = old_mode == MODE_CAPTURE_THE_FLAG
     new_flags = new_mode == MODE_CAPTURE_THE_FLAG
     swap_sky = new_sky != old_sky
-    msgs = [repl_destroy(old_sky)] if swap_sky else []
+    destroys = [repl_destroy(old_sky)] if swap_sky else []
+    creates = []
     if old_flags and not new_flags:
-        msgs += [repl_destroy(fnid) for fnid in sorted(FLAGS)]
-    if new_level != old_level:
-        msgs += [repl_destroy(nid) for nid, _ in _rock_layout(old_level)]
-        msgs += [m for _, m in _rock_layout(new_level)]
+        destroys += [repl_destroy(fnid) for fnid in sorted(FLAGS)]
+    if new_level != old_level or new_rocks != old_rocks:
+        destroys += [repl_destroy(nid) for nid, _ in _rock_layout(old_level, old_rocks)]
+        creates += [m for _, m in _rock_layout(new_level, new_rocks)]
     if new_flags and not old_flags:
-        msgs += [repl_create_flag(fnid, team=FLAGS[fnid]["team"], pos=FLAGS[fnid]["pos"])
-                 for fnid in sorted(FLAGS)]
+        creates += [repl_create_flag(fnid, team=FLAGS[fnid]["team"], pos=FLAGS[fnid]["pos"])
+                    for fnid in sorted(FLAGS)]
     if swap_sky:
-        msgs.append(repl_create_skybox(new_sky, LEVELS[new_level]["skybox"] or "starcube3"))
-    return msgs
+        creates.append(repl_create_skybox(new_sky, LEVELS[new_level]["skybox"] or "starcube3"))
+    return destroys, creates
 
-def _send_world_diff(send, msgs, sky_swapped):
-    """Send a world diff; a swapped Skybox's create (always last) goes SKYBOX_GAP s after the rest."""
-    for m in (msgs[:-1] if sky_swapped else msgs):
+def _send_world_diff(send, destroys, creates):
+    """Send a world diff: the destroys, then — SKYBOX_GAP s later when anything was destroyed — the
+    creates, so no replacement lands in the same burst as the removal of what it replaces."""
+    for m in destroys:
         send(m)
-    if sky_swapped:
+    if destroys and creates:
         time.sleep(SKYBOX_GAP)
-        send(msgs[-1])
+    for m in creates:
+        send(m)
 
 def _apply_vote_to_world(mode, level):
     """Match start: switch the shared world to the voted mode + level on every client."""
-    global _built, _sky_nid, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
+    global _built, _sky_nid, _rock_base, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
     with _world_lock:
-        old, old_sky = _built, _sky_nid
+        old, old_sky, old_rocks = _built, _sky_nid, _rock_base
         new = (mode, level if LEVEL_SWAP else old[1])
         if new == old:
             return
@@ -3733,13 +3708,16 @@ def _apply_vote_to_world(mode, level):
             SCORING_SPEC = _load_scoring_spec()
             _reset_flags()
         new_sky = _next_sky_nid(old_sky) if SKYBOX_SWAP and new[1] != old[1] else old_sky
-        msgs = _world_diff_msgs(old, new, old_sky, new_sky)
-        _built, _sky_nid = new, new_sky
-        # still under _world_lock: a joiner's catch-up waits until the Skybox create went out
-        _send_world_diff(_broadcast_all, msgs, new_sky != old_sky)
+        new_rocks = level_layout.other_band(old_rocks) if new[1] != old[1] else old_rocks
+        destroys, creates = _world_diff_msgs(old, new, old_sky, new_sky, old_rocks, new_rocks)
+        _built, _sky_nid, _rock_base = new, new_sky, new_rocks
+        # still under _world_lock: a joiner's catch-up waits until the creates went out
+        _send_world_diff(_broadcast_all, destroys, creates)
     sky = f", skybox nid {old_sky} -> {new_sky}" if new_sky != old_sky else ""
+    rocks = f", rock nids {old_rocks}.. -> {new_rocks}.." if new_rocks != old_rocks else ""
     log(f"  [lobby] world: {_mode_name(old[0])} on {_level_name(old[1])} -> "
-        f"{_mode_name(new[0])} on {_level_name(new[1])} ({len(msgs)} msgs{sky})")
+        f"{_mode_name(new[0])} on {_level_name(new[1])} ({len(destroys)} destroys, "
+        f"{len(creates)} creates{sky}{rocks})")
 
 def _mco_state(state, winner=-1, timer=300.0):
     """MCO world-state carrying the lobby's next mode + level and their veto counts."""
@@ -4515,6 +4493,7 @@ def handle(conn, addr):
         with _world_lock:
             built_at_join = _built               # s68: the voted mode + level this world is built for
             sky_at_join = _sky_nid               # s69: the current Skybox's net_id
+            rocks_at_join = _rock_base           # s72: the current rock nid band
         sky_msg = repl_create_skybox(sky_at_join, LEVELS[built_at_join[1]]["skybox"] or "starcube3")
         log(f"  [repl] creating Skybox net_id={sky_at_join}: {sky_msg.hex()}")
         send_msg(conn, sky_msg)
@@ -4596,11 +4575,11 @@ def handle(conn, addr):
         # Deterministic RNG so the layout is stable across reconnects; rocks are kept
         # clear of both carriers' launch zones.
         if ASTEROID_FIELD:
-            rocks = _rock_layout(built_at_join[1])
+            rocks = _rock_layout(built_at_join[1], rocks_at_join)
             for _rnid, rock in rocks:
                 send_msg(conn, rock)
             log(f"  [repl] {_level_name(built_at_join[1])} rocks: {len(rocks)} "
-                f"(nid {NID_ROCK_BASE}..{NID_ROCK_BASE + len(rocks) - 1})")
+                f"(nid {rocks_at_join}..{rocks_at_join + len(rocks) - 1})")
             time.sleep(0.3)
 
         # Step 4d: target dummies — enemy-visual Ships parked in the arena so we can
@@ -4666,10 +4645,11 @@ def handle(conn, addr):
         with _world_lock:
             with _clients_lock:
                 cl.synced = True
-            if (_built, _sky_nid) != (built_at_join, sky_at_join):   # s68: rebuilt during the join
+            if (_built, _sky_nid, _rock_base) != (built_at_join, sky_at_join, rocks_at_join):
+                # s68: rebuilt during the join
                 _send_world_diff(lambda m: send_msg(conn, m),
-                                 _world_diff_msgs(built_at_join, _built, sky_at_join, _sky_nid),
-                                 _sky_nid != sky_at_join)
+                                 *_world_diff_msgs(built_at_join, _built, sky_at_join, _sky_nid,
+                                                   rocks_at_join, _rock_base))
 
         # Step 7: MCO world-state. The HumanUI screen state machine expects the
         # phase progression Idle->Lobby->Match (each transition fires
