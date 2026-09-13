@@ -14,6 +14,10 @@ shutdown() {
 
 trap shutdown INT TERM
 
+# This image runs a single gs_stub (Carrier Assault), so ubernet_stub should only offer that
+# region; picking another mode would route to a port nobody listens on.
+export MB_ENABLED_MODES="${MB_ENABLED_MODES:-0}"
+
 python3 ubernet_stub.py &
 ubernet_pid=$!
 python3 gs_stub.py &

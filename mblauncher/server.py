@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -12,7 +13,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
-from . import ROOT, settings, steam
+from . import MIN_LAUNCHER_VERSION, ROOT, settings, steam
 
 SETTINGS_FILE = "server.json"
 PIDFILE = "server_manager.pids.json"
@@ -21,6 +22,7 @@ RESTART_LIMIT = 5            # crashes inside RESTART_WINDOW_S before auto-resta
 RESTART_WINDOW_S = 300.0
 RESTART_DELAY_S = 2.0
 LOG_LINES = 3000             # per-process output kept in memory for the GUI
+BACKUPS_KEPT = 10            # player-DB copies kept in <data>/backups (one per server start)
 UBERNET_LABEL = "UberNet (login + matchmaking)"
 
 # Game modes = UberNet "regions" (ubernet_stub GAME_REGIONS); ids = gs_stub MB_GAME_MODE.
@@ -41,7 +43,7 @@ SERVER_DEFAULTS = {
     "data_dir": "",              # player DB, logs, status files; "" = the repo folder
     "match_minutes": 15,         # 0 = no match clock
     "lobby_seconds": 120,
-    "target_dummies": True,
+    "target_dummies": False,     # practice bots; off for real matches
     "rematch": True,
     "auto_restart": True,
     "extra_env": "",             # KEY=VALUE lines: any other gs_stub / ubernet_stub knob
@@ -210,6 +212,7 @@ def build_specs(cfg):
                       {**base, **gameplay, **extra,
                        "MB_SERVER_NAME": cfg.get("name") or SERVER_DEFAULTS["name"],
                        "MB_SERVER_MOTD": cfg.get("motd") or "",
+                       "MB_MIN_LAUNCHER_VERSION": MIN_LAUNCHER_VERSION,
                        "MB_ENABLED_MODES": ",".join(str(m["mode"]) for m in modes)},
                       os.path.join(data, "ubernet_stub.log"))]
     for m in modes:
@@ -234,6 +237,31 @@ def read_status(data, ports):
         if isinstance(st, dict) and now - float(st.get("updated", 0)) <= STATUS_FRESH_S:
             out[port] = st
     return out
+
+
+def backup_player_db(data):
+    """Copy <data>/moonbreakers.db into <data>/backups/ with SQLite's online backup (safe while
+    stubs use it), keeping the newest BACKUPS_KEPT. Returns the copy's path, or None if there's
+    no database yet."""
+    src_path = os.path.join(data, "moonbreakers.db")
+    if not os.path.isfile(src_path):
+        return None
+    folder = os.path.join(data, "backups")
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.join(folder, time.strftime("moonbreakers-%Y%m%d-%H%M%S.db"))
+    src = sqlite3.connect(src_path)
+    try:
+        out = sqlite3.connect(dest)
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+    finally:
+        src.close()
+    copies = sorted(f for f in os.listdir(folder) if f.startswith("moonbreakers-") and f.endswith(".db"))
+    for name in copies[:-BACKUPS_KEPT]:
+        os.remove(os.path.join(folder, name))
+    return dest
 
 
 def open_player_store(cfg):
@@ -333,9 +361,16 @@ class Supervisor:
             if busy:
                 raise ServerError("Ports already in use: " + ", ".join(busy) +
                                   ". Stop the other server (e.g. ./run_server.sh --kill) or change the ports.")
+            try:
+                backup = backup_player_db(data)
+                note = f"[manager] player database backed up to {backup}" if backup else None
+            except (OSError, sqlite3.Error) as e:
+                note = f"[manager] WARNING: player database backup failed: {e}"
             self.procs = [ManagedProcess(s) for s in specs]
             for p in self.procs:
                 self._spawn(p)
+            if note:
+                self._emit(self.procs[0], note)
             self.running = True
             self._write_pidfile()
             self._stop_evt.clear()

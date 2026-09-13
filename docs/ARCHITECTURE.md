@@ -341,3 +341,9 @@ User-facing front ends over the same stubs; guide in `docs/LAUNCHER.md`.
   `0` = off); ubernet_stub serves them at `GET /launcher/info` (not logged) with `MB_SERVER_NAME`,
   `MB_SERVER_MOTD` and `client.sad_kills` (= `MB_SAD_KILL_LIMIT`, which the launcher bakes as
   patch 7). `MB_ENABLED_MODES` limits the regions ubernet_stub offers.
+- Names: the ticket carries no persona, so before launching the launcher sends
+  `POST /launcher/name {steam_id, name}` (Steam's `config/loginusers.vdf` MostRecent account, or its
+  Settings override) → `record_steam_persona` (a manual rename wins). Player-DB backup to
+  `<data>/backups/` on every Server Manager start.
+- gs_stub's per-packet hex log is off since s71 (it wrote ~1 GB per server in 18 min);
+  `MB_LOG_PACKETS=1` restores it for protocol work.

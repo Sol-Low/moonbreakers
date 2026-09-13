@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def play_headless(address, dry_run):
-    from mblauncher import client, steam
+    from mblauncher import VERSION, client, steam
     prefs = client.load_settings()
     game_dir = prefs.get("game_dir") if steam.is_game_dir(prefs.get("game_dir")) else next(iter(steam.find_game_dirs()), "")
     try:
@@ -33,12 +33,19 @@ def play_headless(address, dry_run):
         print(f"source exe  : {os.path.basename(src)} ({'Steam build' if sha == client.PRISTINE_SHA256 else 'unknown build ' + sha[:12]})")
         print(f"server      : {url} — {state}")
         print(f"patching    : {options}")
+        ident = client.player_name(prefs)
+        print(f"player name : {f'{ident[1]} (Steam {ident[0]})' if ident else 'unknown (no Steam login found)'}")
+        if client.needs_update(st.info):
+            print(f"warning     : this server wants launcher {st.info['launcher']['min_version']}+ (this is {VERSION})")
         exe = os.path.join(game_dir, client.CLIENT_EXE)
         argv, env, desc = client.build_launch(prefs, game_dir, exe)
         print(f"launch      : {desc}: {' '.join(argv)}")
         print(f"  env       : {' '.join(f'{k}={v}' for k, v in env.items())}")
         if dry_run:
             return 0
+        shown = client.announce_name(address, prefs, st.info)
+        if shown:
+            print(f"server shows you as {shown}")
         client.ensure_steam_appid(game_dir)
         exe, _ = client.ensure_client(game_dir, url, options)
         proc, _ = client.launch(prefs, game_dir, exe, os.path.join(client.settings.config_dir(), "logs", "game.log"))

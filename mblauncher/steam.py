@@ -13,6 +13,21 @@ GAME_FOLDER = "Moon Breakers"
 SOURCE_EXES = ("mb_debug.exe.orig", "mb_debug.exe")
 
 ProtonBuild = namedtuple("ProtonBuild", "name script")
+SteamAccount = namedtuple("SteamAccount", "steam_id persona")
+
+
+def steam_account(roots=None):
+    """The Steam account last signed in on this machine (config/loginusers.vdf), or None."""
+    for root in steam_roots() if roots is None else roots:
+        try:
+            users = vdf.get(vdf.load(os.path.join(root, "config", "loginusers.vdf")), "users") or {}
+        except (OSError, ValueError):
+            continue
+        accounts = [(sid, u) for sid, u in users.items() if isinstance(u, dict) and sid.isdigit()]
+        if accounts:
+            sid, user = next((a for a in accounts if vdf.get(a[1], "MostRecent") == "1"), accounts[0])
+            return SteamAccount(sid, vdf.get(user, "PersonaName") or "")
+    return None
 
 
 def candidate_roots():

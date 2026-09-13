@@ -3,9 +3,40 @@
 Goal: a delisted game (Steam appid 208030) running playable LAN multiplayer **with
 persistent accounts and progression** via local stubs (`ubernet_stub.py` :8080/:9091
 auth+matchmake+profile+economy, `gs_stub.py` :9090 in-match) against the patched
-`mb_server.exe` client. Launch with `./run_server.sh` then `./run_game.sh`.
+`mb_server.exe` client. Players run `python3 launcher.py`, the host `python3 server_manager.py`
+(docs/PLAYING.md, docs/LAUNCHER.md); dev loop: `./run_server.sh` + `./run_game.sh`.
 
 Status legend: ✅ done · 🔜 next / quick win · ⬜ todo · 🟡 partial/approx · ❓ needs research
+
+---
+
+## 🎯 Before inviting players (2026-09-12)
+Agreed once the launcher (s71) worked end to end on one box. Code items are on branch `launcher`;
+✋ = needs people or hardware. Branches other than `launcher` / master are stale — ignore them.
+
+1. 🔜 **Merge `launcher` into master.**
+2. ✅ **Server log growth.** gs_stub logged every sent packet in hex — 0.7–1 GB per server in 18 min.
+   Now opt-in (`MB_LOG_PACKETS=1`): an idle server wrote 8.7 KB in 15 s, vs 10 MB with it on.
+3. 🟡 **Real-game defaults.** ✅ CTF ends at 10 captures (was the dev value 3; `MB_CTF_CAPTURE_LIMIT`).
+   ✅ The Server Manager starts with target dummies off. ⬜ Turret range 2000 u vs the guide's ~3 km —
+   tune in play.
+4. ✅ **Player names.** Before launching, the launcher sends the Steam persona (`config/loginusers.vdf`,
+   or its Settings override) via `POST /launcher/name`; a name the host set by hand wins.
+5. ✋ **Second machine via the launcher** — a Windows PC (native launch and Steam registry detection are
+   untested) and another Linux box.
+6. ✋ **3–4 player rehearsal.** More than 2 players was never verified (slots, teams, tubes). Play a full
+   match → rematch → level rotation (the s69 skybox fix needs this too).
+7. ✋ **Strict login.** With `MB_STRICT_AUTH=0` (default) an unknown session falls back to the last player
+   who logged in, so real players could land on each other's accounts. Test `MB_STRICT_AUTH=1` (the
+   client's reaction to a 401 is unknown); if it's fine, make it the default.
+8. ✅ **Network safety note** — never port-forward; VPN for internet friends (docs/PLAYING.md).
+9. ✅ **Player DB backup** on every Server Manager start (`<data>/backups/`, newest 10 kept).
+10. 🟡 **Distribution.** ⬜ Decide how friends get the code (public repo, or a zip of the launcher files).
+    ✅ Servers advertise a minimum launcher version; older launchers warn before playing.
+11. ✅ **Player guide** — docs/PLAYING.md.
+12. 🟡 **Docs cleanup.** ✅ README (accounts, Docker wording); ✅ stale ROADMAP entries below;
+    ✅ Dockerfile copies every module + numpy and only offers the one mode it runs — ⬜ image build
+    untested (no Docker daemon on the dev box).
 
 ---
 
@@ -19,6 +50,7 @@ Status legend: ✅ done · 🔜 next / quick win · ⬜ todo · 🟡 partial/app
 - **MP: remote-ship motion sync** (is_local binary patch + interp timestamp + computed velocity).
 - **MP: opposite teams** (gov vs pirate by slot).
 - **MP: torpedo replication** (fired torpedoes visible to the other player).
+- **Launcher + Server Manager** (s71): players run `launcher.py`, the host `server_manager.py`.
 
 ---
 
@@ -31,8 +63,8 @@ authoritative game values to match**, not our current stub values.
 | System | Guide value | Stub now | Where |
 |---|---|---|---|
 | Turret range | ~3 km from turret / 3.1 km from carrier | `TURRET_RANGE=2000` | gs_stub |
-| CTF win | first to **10** captures | `CTF_CAPTURE_LIMIT=3` | gs_stub |
-| Respawn | **waves every ~15 s** (not per-player) | `RESPAWN_DELAY=4.0` | gs_stub |
+| CTF win | first to **10** captures | ✅ default 10 (s71) | gs_stub |
+| Respawn | **waves every ~15 s** (not per-player) | ✅ 15 s waves (s54, `MB_WAVE`) | gs_stub |
 | MG range | 800–900 m | flat `COMBAT_MAX_RANGE=9000` | per-weapon |
 | Fast cannon range | ~1500 m | flat | per-weapon |
 | Beam | ~2 km reach, **3.5 km/s**, **400** flat dmg | flat scale | per-weapon |
@@ -65,7 +97,7 @@ authoritative game values to match**, not our current stub values.
   torpedo hits, flag pickups/retrievals/returns/caps/carrier kills) fill the real Tab table
   (Player stats block, dirty 0x04) in BOTH modes and `_record_match` Cred.
   NEEDS GUI TEST. Open: draw resolution, bounty streaks.
-- ⬜ **Search & Destroy mode** (third mode): first to **70 kills**, timeout→higher score;
+- ✅ **Search & Destroy mode** (third mode, s69 — see Track C): first to **70 kills**, timeout→higher score;
   kill/assist **100**, turret **50**.
 - ⬜ **Carrier Assault scoring + carrier HP**: carrier dies to **15 armed torpedoes** (torpedo-only
   damage); kill/assist **25**, turret **150**, torpedo-shot-down **100**, torpedo-hits-carrier **200**,
@@ -101,12 +133,8 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
 - ✅ **Replicator DESTROY wire decoded + validated (s42): `[3][net_id]`** (dispatcher
   `FUN_00734400` case 3). Used for spent shots (TTL), corpses, and leaver cleanup
   (disconnect removes rship+rplayer on others — Track C item done too).
-- 🟡 **Primary fire not replicated.** `[2][nid][01]` is client-predicted hitscan — no
-  projectile object — so the other player doesn't see incoming gun fire. ⚠ Machine-gun
-  pool 0 is `Simulated` (server-spawning it asserts shot.cpp:565); rocket 20/21 stand-in
-  tracers enabled (`TRACER_PRIMARY=True`) but **did not render** in the s42 test —
-  `_spawn_tracers` has no diag log; first step is logging whether it even fires
-  (needs `cl.last_pos`; fire msgs may only arrive on hits).
+- ✅ **Primary fire visible to other players** (user-confirmed 2026-09-12; the s42 "not replicated"
+  note was stale). ⚠ Still true: never server-spawn machine-gun pool 0 (`Simulated`, asserts shot.cpp:565).
 - ✅ **Player health bars (own dashboard + enemy HealthBar) — WORKING on hw (s58).**
   Health = `ship+0x3d8`, replicated by Ship UPDATE dirty `0x80` (the real server's wire).
   gs_stub sends `repl_update_ship_health` on every hit + while regenerating, and the
@@ -139,7 +167,8 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
 - 🟡 **Projectile despawn (s42).** Spent shots now destroyed via `[3][nid]` after the
   weapon's `shotLifetime` — rockets clean. BUT the nuke torpedo lingers ~15 s after its
   visual detonation (lifetime is 20 s): cap the TTL or destroy-on-detonate.
-- ⬜ **Win/score conditions.** MCO state carries `winner` + match-state enum; track score → end.
+- ✅ **Win/score conditions** (s52/s69): CA carrier kill, CTF 10 captures, S&D 70 kills, otherwise the
+  leader when the 15-minute clock runs out.
 
 # Track B — Accounts, progression & economy (meta-game, mostly UberNet side)
 Persistent player identity and the XP / credits / He3 / upgrade loop.
@@ -173,8 +202,7 @@ Persistent player identity and the XP / credits / He3 / upgrade loop.
 # Track C — Match lifecycle & robustness
 Make a session survive normal play.
 
-- ⬜ **Disconnect cleanup.** Leaver's remote ship currently freezes in the arena; destroy it.
-  ❓ replicator destroy wire format unknown — research the RepObj teardown path (shared with death).
+- ✅ **Disconnect cleanup** (s42): a leaver's remote ship + player are destroyed on the others (`[3][nid]`).
 - 🟡 **Match end → return to lobby → rematch** without restarting stubs. s64: after the win
   gs_stub runs Post-match(4) 8 s → Match over(5) 1 s → in-place world reset (ships destroyed,
   HP/stats/flags/turrets/carrier health reset, destroyed turrets re-created) → shared Lobby(2)
@@ -252,8 +280,8 @@ Make a session survive normal play.
   IP into `mb_lan.exe` + `mb_lan.bat` (URL is a hardcoded literal, not argv). Stubs bind
   `0.0.0.0`; all client DLLs incl. debug CRT ship in the depot. **Must open ufw ports
   8080 (login) AND 9090/9091 (match) for the LAN subnet.** See README "LAN play".
-- 🔬 **Carrier turrets missing.** Carriers should have defensive turrets. The carrier spec has
-  `turret` bones (and Beacon/hangar bones), s17. *(Issue: "missing turrets on the carriers".)*
+- ✅ **Carrier turrets** — spawn, aim, MG/laser types, real fire, line of sight, server-simulated
+  rounds (s47–s61, merged a17df7b, GUI-tested). History:
   - s47 (2026-06-15, GhydraMCP): **Turret replication wire fully decoded.** obj_type **6**,
     factory case 6 = `FUN_00568fb0` (base RepObj ctor), `roids::Turret::vftable` @0x925f6c,
     Deserialize = vtable[5] = `FUN_0056a970`, which calls turret ctor `FUN_0056a070`. Wire:
@@ -278,8 +306,8 @@ Make a session survive normal play.
   a parked Mamba, strafing Stingray and orbiting Rhino on the other team, 1200 u out; render,
   move, take all weapons (homing locks too), respawn after 6 s; turrets ignore them; no kill
   credit unless `MB_DUMMY_CREDIT=1`. `MB_DUMMIES=0` disables. NEEDS GUI TEST.
-- ⬜ **Maps / game modes.** Currently fixed. Real maps are procedural server recipes
-  (`FUN_0045ccf0`: broken-moon / rock-field / broadsides); reproduce in the stub.
+- 🟡 **Maps / game modes** — 3 modes × 3 levels with lobby veto + rotation (s68/s69); retail level
+  layouts are still provisional (Track C).
 - ⬜ **Ship variety pass.** Confirm all 18 ships load + per-ship stats (mostly done s10).
 
 ---

@@ -56,10 +56,15 @@ def _send_lock_for(conn):
             _conn_locks[conn] = lk
         return lk
 
+# s71: per-packet hex logging is OFF by default — it wrote 0.7–1 GB per server in 18 min (mostly
+# target-dummy traffic nobody reads). MB_LOG_PACKETS=1 brings it back for protocol work.
+LOG_PACKETS = os.environ.get("MB_LOG_PACKETS", "0") == "1"
+
 def send_msg(conn, payload: bytes):
     """Send a length-prefixed message (serialized per-connection)."""
     msg = bytes([len(payload)]) + payload
-    log(f"  → send {len(msg)}b: {msg.hex()} {msg!r}")
+    if LOG_PACKETS:
+        log(f"  → send {len(msg)}b: {msg.hex()} {msg!r}")
     with _send_lock_for(conn):
         conn.sendall(msg)
 
@@ -1908,7 +1913,7 @@ FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long bef
 # centre sits right in the chase-cam's view; drop it below the ship so it stops blocking
 # the screen. Tune freely (refine to ship-local once a good magnitude is found).
 FLAG_CARRY_OFFSET   = (0.0, 0.0, -80.0)
-CTF_CAPTURE_LIMIT   = int(os.environ.get("MB_CTF_CAPTURE_LIMIT", "3"))   # dev knob: 1 = quick win
+CTF_CAPTURE_LIMIT   = int(os.environ.get("MB_CTF_CAPTURE_LIMIT", "10"))  # retail: first to 10 (guide; HUD meter /10); 1 = quick win for tests
                               # first team to this many captures wins. NOTE: the client's
                               # HUD team-progress meter is hard-calibrated to 10 (FUN_004959e0
                               # returns score/10.0), so at 3 the bar only fills ~30% on win —

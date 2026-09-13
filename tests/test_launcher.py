@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,6 +23,11 @@ def _write(path, text="", mode="w"):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, mode) as fh:
         fh.write(text)
+
+
+LOGINUSERS = ('"users"\n{\n "76561198000000001"\n {\n  "AccountName" "acc1"\n  "PersonaName" "Old Name"\n'
+              '  "MostRecent" "0"\n }\n "76561198000000002"\n {\n  "AccountName" "acc2"\n'
+              '  "PersonaName" "Ace Pilot"\n  "MostRecent" "1"\n }\n}\n')
 
 
 class EnvPatch:
@@ -94,6 +100,11 @@ class SteamDiscoveryTest(unittest.TestCase):
                ' "208030" { "name" "GE-Proton9-27" } } } } } }')
         self.assertEqual(steam.pick_proton().name, "GE-Proton9-27")       # Steam's per-game choice
 
+    def test_steam_account(self):
+        self.assertIsNone(steam.steam_account())
+        _write(os.path.join(self.root, "config", "loginusers.vdf"), LOGINUSERS)
+        self.assertEqual(steam.steam_account(), ("76561198000000002", "Ace Pilot"))   # MostRecent wins
+
 
 class AddressTest(unittest.TestCase):
     def test_parse(self):
@@ -107,6 +118,13 @@ class AddressTest(unittest.TestCase):
         self.assertEqual(client.server_url("192.168.100.200"), "http://192.168.100.200:8080/")
         with self.assertRaises(ValueError):
             client.server_url("a-very-long-hostname.example.lan")
+
+    def test_version_check(self):
+        self.assertEqual(client.version_tuple("1.0"), (1, 0, 0))
+        self.assertTrue(client.needs_update({"launcher": {"min_version": "99.0"}}))
+        self.assertFalse(client.needs_update({"launcher": {"min_version": "1.0"}}))
+        self.assertFalse(client.needs_update({"launcher": {"min_version": None}}))
+        self.assertFalse(client.needs_update(None))
 
 
 def _fake_client(path, corrupt=False):
@@ -205,6 +223,27 @@ class ServerSpecTest(unittest.TestCase):
         self.assertEqual(sad["MB_GS_LOG"], os.path.join(self.data, "gs_stub_sad.log"))
         self.assertEqual(sad["MB_SPECS_DIR"], server.specs_dir(self.game))
         self.assertEqual((sad["MB_MATCH_SECS"], sad["MB_WAVE"]), ("900", "0"))
+        self.assertEqual(sad["MB_DUMMIES"], "0")                                 # off unless the host ticks it
+        self.assertEqual(ub["MB_MIN_LAUNCHER_VERSION"], server.MIN_LAUNCHER_VERSION)
+
+    def test_backup_keeps_newest(self):
+        os.makedirs(self.data)
+        self.assertIsNone(server.backup_player_db(self.data))                    # no DB yet
+        import sqlite3
+        db = sqlite3.connect(os.path.join(self.data, "moonbreakers.db"))
+        db.execute("CREATE TABLE t (x)")
+        db.execute("INSERT INTO t VALUES (42)")
+        db.commit()
+        db.close()
+        for i in range(12):
+            _write(os.path.join(self.data, "backups", f"moonbreakers-2020010{i:02d}-000000.db"), "old")
+        path = server.backup_player_db(self.data)
+        copies = sorted(os.listdir(os.path.join(self.data, "backups")))
+        self.assertEqual(len(copies), server.BACKUPS_KEPT)
+        self.assertEqual(copies[-1], os.path.basename(path))
+        check = sqlite3.connect(path)
+        self.assertEqual(check.execute("SELECT x FROM t").fetchone(), (42,))
+        check.close()
 
     def test_validation(self):
         bad = settings.merge(self.cfg, {"modes": {"sad": {"port": 9090}}, "extra_env": "oops",
@@ -233,8 +272,12 @@ class LauncherInfoHttpTest(unittest.TestCase):
                json.dumps({"updated": now, "players": ["Ace"], "phase": "Match", "mode_name": "Carrier Assault",
                            "level": "rock-field"}))
         _write(os.path.join(cls.tmp.name, "status", "gs_9092.json"), json.dumps({"updated": now - 120, "players": ["Old"]}))
+        cls.steam_root = os.path.join(cls.tmp.name, "Steam")
+        os.makedirs(os.path.join(cls.steam_root, "steamapps"))
+        _write(os.path.join(cls.steam_root, "config", "loginusers.vdf"), LOGINUSERS)
         env = dict(os.environ, UBERNET_PORT=str(cls.PORT), WEBSOCKET_PORT=str(cls.WS_PORT), MB_DATA_DIR=cls.tmp.name,
-                   MB_SERVER_NAME="Test Server", MB_SERVER_MOTD="hi", MB_ENABLED_MODES="0,2")
+                   MB_SERVER_NAME="Test Server", MB_SERVER_MOTD="hi", MB_ENABLED_MODES="0,2",
+                   MB_MIN_LAUNCHER_VERSION="1.0")
         cls.proc = subprocess.Popen([sys.executable, "ubernet_stub.py"], cwd=ROOT, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cls.status = None
@@ -267,6 +310,31 @@ class LauncherInfoHttpTest(unittest.TestCase):
         self.assertEqual([r["Name"] for r in regions], ["Carrier Assault", "Capture the Flag"])
         with open(os.path.join(self.tmp.name, "ubernet_stub.log")) as fh:
             self.assertNotIn("/launcher/info", fh.read())                 # polling isn't logged
+
+    def test_names(self):
+        info = self.status.info
+        self.assertIn("names", info["features"])
+        self.assertEqual(info["launcher"]["min_version"], "1.0")
+        self.assertFalse(client.needs_update(info))
+        address = f"127.0.0.1:{self.PORT}"
+        with EnvPatch(MB_STEAM_ROOTS=self.steam_root):
+            self.assertEqual(client.announce_name(address, {}, info), "Ace Pilot")          # Steam persona
+            self.assertEqual(client.announce_name(address, {"player_name": "  Mav  erick "}, info), "Mav erick")
+            import mbdata
+            store = mbdata.Store(os.path.join(self.tmp.name, "moonbreakers.db"))
+            try:
+                pid = store.player_by_steam("76561198000000002").id
+                store.set_display_name(pid, "HostPick")                                    # host rename wins
+            finally:
+                store.close()
+            self.assertEqual(client.announce_name(address, {}, info), "HostPick")
+            self.assertIsNone(client.announce_name(address, {}, {"features": []}))         # older server
+        req = urllib.request.Request(f"http://{address}/launcher/name", data=b'{"steam_id": "abc", "name": "x"}',
+                                     method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=3)
+        self.assertEqual(cm.exception.code, 400)
+        cm.exception.close()
 
     def test_offline_server(self):
         st = client.query_server("127.0.0.1:1", timeout=1)

@@ -8,6 +8,7 @@ mb_lan.exe (build_lan_client.sh) are left alone.
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
-from . import APPID, ROOT, settings, steam
+from . import APPID, ROOT, VERSION, settings, steam
 
 sys.path.insert(0, os.path.join(ROOT, "wdbg"))
 import patch_url_permanent as patcher  # noqa: E402
@@ -46,6 +47,7 @@ CLIENT_DEFAULTS = {
     "send_hz": 30,                                  # patch 4: ship state-send rate
     "launch_countdown": True,                       # patch 3 off = real "Launching in N"
     "close_on_launch": False,
+    "player_name": "",                              # "" = the Steam persona name
 }
 
 
@@ -123,6 +125,45 @@ def query_server(address, timeout=2.5):
     if not isinstance(info, dict) or not isinstance(info.get("modes"), list):
         info = None          # an older ubernet_stub answers unknown GETs with {"result":"Success"}
     return ServerStatus(True, info, ms)
+
+
+def version_tuple(text):
+    nums = [int(n) for n in re.findall(r"\d+", str(text or ""))][:3]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+
+def needs_update(info):
+    """True when the server asks for a newer launcher than this one."""
+    want = ((info or {}).get("launcher") or {}).get("min_version")
+    return bool(want) and version_tuple(VERSION) < version_tuple(want)
+
+
+def player_name(prefs):
+    """(steam_id, name) this machine's player should appear as, or None: the Settings name,
+    else the Steam persona of the account last signed in to Steam."""
+    account = steam.steam_account()
+    if account is None:
+        return None
+    name = " ".join((prefs.get("player_name") or account.persona or "").split())[:32]
+    return (account.steam_id, name) if name else None
+
+
+def announce_name(address, prefs, info, timeout=2.5):
+    """Tell a server that supports it which name to show for this Steam account (the game's
+    login carries no name). Returns the name the server will use, or None."""
+    if "names" not in ((info or {}).get("features") or []):
+        return None
+    ident = player_name(prefs)
+    if ident is None:
+        return None
+    req = urllib.request.Request(server_url(address) + "launcher/name", method="POST",
+                                 data=json.dumps({"steam_id": ident[0], "name": ident[1]}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with _NO_PROXY.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read() or b"{}").get("display_name")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
 
 
 # ── client exe ────────────────────────────────────────────────────────────────

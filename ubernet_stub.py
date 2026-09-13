@@ -54,6 +54,7 @@ GAME_REGIONS = [r for r in _ALL_REGIONS if not _ENABLED_MODES or r["mode"] in _E
 SERVER_NAME = os.environ.get("MB_SERVER_NAME", "Moon Breakers server")
 SERVER_MOTD = os.environ.get("MB_SERVER_MOTD", "")
 SAD_KILL_LIMIT = int(os.environ.get("MB_SAD_KILL_LIMIT", "70"))   # = gs_stub (match_stats); HUD meter, patch 7
+MIN_LAUNCHER_VERSION = os.environ.get("MB_MIN_LAUNCHER_VERSION", "")   # older launchers warn; "" = no check
 STATUS_FRESH_S = 10.0
 
 def _launcher_info():
@@ -73,6 +74,7 @@ def _launcher_info():
                       "level": st.get("level") if up else None})
     return {"result": "Success", "api": 1, "name": SERVER_NAME, "motd": SERVER_MOTD,
             "players_online": sum(len(m["players"]) for m in modes), "modes": modes,
+            "features": ["names"], "launcher": {"min_version": MIN_LAUNCHER_VERSION or None},
             "client": {"sad_kills": SAD_KILL_LIMIT}}
 
 def _port_for_region(region_name):
@@ -457,6 +459,32 @@ class UberNetStub(BaseHTTPRequestHandler):
         _log(f"  ── response #{seq:04d} bytes ({len(body)}b) ──\n{_hex_dump(body)}")
         self._send_body(code, body)
 
+    def _launcher_name(self, body: bytes, seq: int):
+        """s71: POST /launcher/name {steam_id, name} — the player launcher reports the persona name
+        from the player's Steam client (the session ticket carries no name). Same LAN trust as the
+        unsigned ticket; a name the host set by hand (name_source 'manual') is kept."""
+        try:
+            req = json.loads(body or b"{}")
+            steam_id = str(req.get("steam_id", "")).strip()
+            name = " ".join(str(req.get("name", "")).split())[:32]
+            if not (steam_id.isdigit() and len(steam_id) == 17) or not name:
+                raise ValueError("need a 17-digit steam_id and a name")
+        except (ValueError, AttributeError) as e:
+            self.send_json(400, {"result": "Error", "error": str(e)}, seq)
+            return
+        player = STORE.player_by_steam(steam_id)
+        if player is None:
+            try:
+                player = STORE.create_player(steam_id, name)
+            except mbdata.MbDataError:                 # created by a login in the meantime
+                player = STORE.player_by_steam(steam_id)
+        STORE.record_steam_persona(player.id, name)
+        player = STORE.player(player.id)
+        _log(f"  [launcher] steam {steam_id} -> player {player.id} shown as {player.display_name!r} "
+             f"({player.name_source})")
+        self.send_json(200, {"result": "Success", "display_name": player.display_name,
+                             "name_source": player.name_source}, seq)
+
     def _send_body(self, code: int, body: bytes):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -469,6 +497,10 @@ class UberNetStub(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.read_body()
         seq = self._log_request(body)
+
+        if self.path.split("?", 1)[0].rstrip("/") == "/launcher/name":
+            self._launcher_name(body, seq)
+            return
 
         if "Authenticate" in self.path:
             player, token = _authenticate(self, body)

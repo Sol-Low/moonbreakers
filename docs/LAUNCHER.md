@@ -37,6 +37,9 @@ What PLAY does:
   modified; `steam_appid.txt` is added if missing so the exe runs outside Steam;
 - the S&D kill target the HUD meter divides by comes from the server (`client.sad_kills`), so it
   always matches the server's win limit;
+- tells the server your name — the Steam persona of the account signed in on this machine
+  (`config/loginusers.vdf`), or *Player name* from Settings; a name the host set by hand wins;
+- warns if the server wants a newer launcher than yours;
 - starts the game detached (the launcher can close) with output in `game.log` in the settings folder.
 
 No window? `python3 launcher.py --play 192.168.1.50` does the same from a terminal;
@@ -55,7 +58,7 @@ python3 server_manager.py --headless --quiet --config /srv/mb/server.json
 
 **Settings tab** → name + message of the day (shown in players' server lists), address to
 advertise (Automatic = this machine's LAN IP), ports, which game modes run, match length, lobby
-time, target dummies, rematch, auto-restart, the game folder (ship specs and collision meshes are
+time, target dummies (off by default), rematch, auto-restart, the game folder (ship specs and collision meshes are
 read from `media/`), the data folder (player DB + logs; default = this repo folder, same as
 `run_server.sh`), and *Advanced*: extra `KEY=VALUE` lines for any `MB_*` knob in `gs_stub.py` /
 `ubernet_stub.py`. **Start** → share the address shown on the Overview tab. Open the ports
@@ -69,7 +72,8 @@ still writes its usual log (`ubernet_stub.log`, `gs_stub*.log`).
 Closing the window stops the server (it asks first). A manager that was killed leaves its stubs
 behind; the next Start stops them (recorded in `<data>/server_manager.pids.json`, Linux) and
 refuses if that other manager is still alive. Crashing services are restarted after 2 s, up to 5
-times in 5 minutes.
+times in 5 minutes. Every Start first copies the player database to `<data>/backups/` (newest 10
+kept; restore by stopping the server and copying one back over `moonbreakers.db`).
 
 Dedicated box with systemd:
 
@@ -103,6 +107,11 @@ server_manager ── spawns + env ─▶ ubernet_stub, gs_stub×N ; reads the s
   modes: [{name, mode, port, online, players, phase, now_playing, level}], client: {sad_kills}}`.
   A mode is online when its gs_stub's status file is < 10 s old. Older stubs answer the route with
   `{"result":"Success"}`; the launcher shows them as online without details.
+- **`POST /launcher/name`** `{steam_id, name}` → display name via `mbdata.record_steam_persona`
+  (kept if the host renamed the player by hand); advertised in `/launcher/info` as
+  `features: ["names"]`. `launcher.min_version` (`MB_MIN_LAUNCHER_VERSION`, which the Server Manager
+  sets from `mblauncher.MIN_LAUNCHER_VERSION`) makes older launchers warn — bump it only for changes
+  that break old launchers.
 - **Status file** (gs_stub, `MB_STATUS_FILE`, `0` = off): `{port, mode, mode_name, level, phase,
   players, pid, updated}`; target dummies aren't listed.
 - **Settings → environment** (`mblauncher/server.py build_specs`): data folder → `MB_DATA_DIR`,

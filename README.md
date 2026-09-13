@@ -43,13 +43,14 @@ Players run **`python3 launcher.py`**: it finds the game in your Steam libraries
 list with live status (who's playing which mode), patches its own copy of the client for the
 server you pick, and starts the game. Whoever hosts runs **`python3 server_manager.py`** — a
 window, or `--headless` on a dedicated box — which runs and supervises the backend, then shares
-the address it shows. Guide: [docs/LAUNCHER.md](docs/LAUNCHER.md).
+the address it shows. Guides: [docs/PLAYING.md](docs/PLAYING.md) (for players) and
+[docs/LAUNCHER.md](docs/LAUNCHER.md) (details, hosting).
 
 The rest of this README is the manual / developer route.
 
 ## Quick start — one machine
 
-### Backend (Docker — recommended)
+### Backend (Docker)
 
 ```sh
 cp .env.example .env    # set MB_MEDIA_DIR to your Steam install's media/ folder
@@ -115,8 +116,8 @@ and run **`mb_lan.bat`**. It prompts for the server IP (Enter keeps the last one
 re-points the exe, and launches — so you can change the server later without
 rebuilding on Linux. All needed DLLs (including the debug CRT) ship in the depot.
 
-Accounts are assigned by login order (first client in → Player1). Start the
-server box's client first, then the second machine; both Play → Matchmake.
+Each player is their Steam account: progress is stored per SteamID in the server's
+`moonbreakers.db`, whatever order people log in. Both players Play → Matchmake.
 
 ## Repo layout
 

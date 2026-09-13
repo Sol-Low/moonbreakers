@@ -185,7 +185,15 @@ class LauncherApp:
         self.close_var = tk.BooleanVar(value=bool(self.prefs.get("close_on_launch", False)))
         ttk.Checkbutton(opts, text="Close the launcher once the game starts",
                         variable=self.close_var).grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        for var in (self.send_hz_var, self.countdown_var, self.close_var):
+        ttk.Label(opts, text="Player name").grid(row=3, column=0, sticky="w", pady=(12, 0))
+        self.name_var = tk.StringVar(value=self.prefs.get("player_name", ""))
+        ttk.Entry(opts, textvariable=self.name_var, width=22).grid(row=3, column=1, sticky="w", padx=10, pady=(12, 0))
+        account = steam.steam_account()
+        persona = f" ({account.persona})" if account and account.persona else ""
+        ttk.Label(opts, style="Muted.TLabel", text=f"Blank = your Steam name{persona}. "
+                                                   "A name the host sets for you wins.").grid(
+            row=3, column=2, sticky="w", pady=(12, 0))
+        for var in (self.send_hz_var, self.countdown_var, self.close_var, self.name_var):
             var.trace_add("write", lambda *_: self._save_soon())
 
         ttk.Label(tab, text=f"Settings are saved automatically to {os.path.join(settings.config_dir(), client.SETTINGS_FILE)}",
@@ -328,6 +336,10 @@ class LauncherApp:
             ttk.Label(self.details, text=info["motd"], style="Panel.TLabel", wraplength=wrap).pack(anchor="w", pady=(4, 8))
         ttk.Label(self.details, text=f"Online · {st.ping_ms:.0f} ms · {info.get('players_online', 0)} playing",
                   style="PanelOk.TLabel").pack(anchor="w", pady=(0, 10))
+        if client.needs_update(info):
+            ttk.Label(self.details, style="PanelBad.TLabel", wraplength=wrap, text=(
+                f"This server wants launcher {info['launcher']['min_version']} or newer (you have {VERSION}). "
+                "Update your copy of the launcher.")).pack(anchor="w", pady=(0, 10))
         for mode in info.get("modes", []):
             ttk.Label(self.details, text=mode.get("name", "?"), style="Panel.TLabel",
                       font=self.fonts["bold"]).pack(anchor="w", pady=(6, 0))
@@ -488,6 +500,7 @@ class LauncherApp:
             prefs["send_hz"] = 30
         prefs["launch_countdown"] = bool(self.countdown_var.get())
         prefs["close_on_launch"] = bool(self.close_var.get())
+        prefs["player_name"] = " ".join(self.name_var.get().split())[:32]
         return prefs
 
     def _save_soon(self):
@@ -552,6 +565,14 @@ class LauncherApp:
                 return
             if st.info and not any(m.get("online") for m in st.info.get("modes", [])):
                 self.log("Warning: the server is up but none of its game modes are running.")
+            if client.needs_update(st.info) and not self._ask("Launcher update recommended", (
+                    f"{entry['name']} wants launcher {st.info['launcher']['min_version']} or newer; this is "
+                    f"{VERSION}. Things may break until you update.\n\nPlay anyway?")):
+                self.ui(self._play_done, "Cancelled")
+                return
+            shown = client.announce_name(entry["address"], prefs, st.info)
+            if shown:
+                self.log(f"{entry['name']} will show you as “{shown}”.")
             self.ui(self.set_status, "Preparing the game…")
             client.ensure_steam_appid(game_dir)
             exe, rebuilt = client.ensure_client(game_dir, url, client.patch_options(prefs, st.info),
