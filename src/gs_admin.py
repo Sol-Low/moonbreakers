@@ -505,14 +505,24 @@ def kill_player(req):
     return {"killed": True, **_player_json(c)}
 
 
-def _kick(gs, c, reason=""):
+KICK_NOTICE_SECS = 2.0         # GUI test: closing at once showed "Lost connection" before the chat line
+
+
+def _kick(gs, c, reason="", delay=None):
     if reason:
         gs._chat_notice([c], f"[server] kicked: {reason}")
     gs.log(f"[admin] kick {c.name} (slot {c.slot}){': ' + reason if reason else ''}")
-    try:
-        c.conn.shutdown(socket.SHUT_RDWR)          # handle()'s finally does the cleanup
-    except OSError:
-        pass
+
+    def close():
+        try:
+            c.conn.shutdown(socket.SHUT_RDWR)      # handle()'s finally does the cleanup
+        except OSError:
+            pass
+    wait = KICK_NOTICE_SECS if delay is None else delay
+    if reason and wait > 0:
+        threading.Timer(wait, close).start()       # let the client show the reason first
+    else:
+        close()
 
 
 @ROUTER.post("/players/{slot:int}/kick")

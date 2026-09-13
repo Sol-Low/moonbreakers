@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -93,7 +94,9 @@ class Cli(unittest.TestCase):
     def run_cli(self, *args, token=TOKEN):
         out, err = io.StringIO(), io.StringIO()
         argv = ["--server", self.url] + (["--token", token] if token else []) + list(args)
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        # a real server running from this checkout leaves admin.token at the repo root; keep it out
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(mbadmin, "find_token", return_value=None):
             code = mbadmin.main(argv)
         return code, out.getvalue(), err.getvalue()
 

@@ -3,6 +3,7 @@ control server needs the game specs, so the live handlers are exercised by the G
 import json
 import os
 import sys
+import time
 import types
 import unittest
 
@@ -90,6 +91,23 @@ class Arguments(unittest.TestCase):
         for bad in ("broadsides", 2, "-1"):
             with self.assertRaises(ApiError):
                 lv(LEVELS, bad)
+
+
+class Kick(unittest.TestCase):
+    def test_reason_goes_out_before_the_disconnect(self):
+        events = []
+        c = types.SimpleNamespace(name="P", slot=0,
+                                  conn=types.SimpleNamespace(shutdown=lambda how: events.append("shutdown")))
+        gs = types.SimpleNamespace(log=lambda m: None, _chat_notice=lambda players, text: events.append(text))
+        gs_admin._kick(gs, c, "afk", delay=0.05)
+        self.assertEqual(events, ["[server] kicked: afk"])                 # socket still open
+        deadline = time.time() + 2
+        while len(events) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(events, ["[server] kicked: afk", "shutdown"])
+        events.clear()
+        gs_admin._kick(gs, c)                                               # no reason: at once
+        self.assertEqual(events, ["shutdown"])
 
 
 class Routes(unittest.TestCase):

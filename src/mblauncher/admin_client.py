@@ -88,6 +88,8 @@ class AdminClient:
                 msg = raw.decode("utf-8", "replace") or e.reason
             if e.code == 401 and not self.token:
                 msg += " (no admin token: pass --token, set MB_ADMIN_TOKEN, or run on the server)"
+            elif e.code == 401:
+                msg += " (the admin token was rejected: pass --token with this server's admin.token)"
             raise AdminError(e.code, msg)
         except (urllib.error.URLError, OSError) as e:
             raise AdminError(0, f"can't reach {self.base}: {getattr(e, 'reason', e)}")
