@@ -2,7 +2,11 @@ FROM python:3.12-slim-bookworm
 
 WORKDIR /app
 
-COPY gs_stub.py ubernet_stub.py mbdata.py ./
+# collision_mesh.py (carrier hull hits + turret line of sight) needs numpy.
+RUN pip install --no-cache-dir numpy
+
+# gs_stub imports its sibling modules (turret_ballistics, secondary_sim, lobby_vote, ...).
+COPY *.py ./
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 

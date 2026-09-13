@@ -85,7 +85,7 @@ if [[ "$GAME_EXE" == "mb_server.exe" ]]; then
     if [[ ! -f "$GAMEDIR/$GAME_EXE" || "$HAVE" != "$WANT" ]]; then
         if [[ -f "$ORIG" ]]; then
             echo "Baking server address into $GAME_EXE -> $TARGET_URL (send ${MB_SEND_HZ}Hz, countdown ${MB_LAUNCH_COUNTDOWN}, health ${MB_HEALTH}@${MB_HEALTH_OFF}, S&D kills ${MB_SAD_KILLS})"
-            if MB_PATCH_OUT="$GAME_EXE" MB_PATCH_URL="$TARGET_URL" MB_SEND_HZ="$MB_SEND_HZ" \
+            if MB_GAMEDIR="$GAMEDIR" MB_PATCH_OUT="$GAME_EXE" MB_PATCH_URL="$TARGET_URL" MB_SEND_HZ="$MB_SEND_HZ" \
                  MB_LAUNCH_COUNTDOWN="$MB_LAUNCH_COUNTDOWN" \
                  MB_HEALTH="$MB_HEALTH" MB_HEALTH_OFF="$MB_HEALTH_OFF" MB_SAD_KILLS="$MB_SAD_KILLS" \
                  python3 "$SCRIPTDIR/wdbg/patch_url_permanent.py"; then

@@ -25,6 +25,8 @@ python3 mbdata.py players  # inspect the player DB (rename/grant/claim/backup/ex
 ./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt # winedbg inside the Proton container (ONLY working way)
 python3 wdbg/patch_url_permanent.py  # rebuild mb_server.exe from .orig
 ./build_lan_client.sh [ip]           # bake LAN IP → mb_lan.exe
+python3 launcher.py [--play ADDR --dry-run]  # player launcher GUI (docs/LAUNCHER.md)
+python3 server_manager.py [--headless]       # host GUI / dedicated box: supervises the stubs
 ```
 - Testing needs the GUI/hardware → the **user** runs the game and reports;
   don't expect to validate visually yourself. Restart gs_stub after edits
