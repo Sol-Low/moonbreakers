@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Moon Breakers LAN launcher — for players.
 
-    python3 launcher.py                          open the launcher window
-    python3 launcher.py --play 192.168.1.50      patch + start the game for that server, no window
-    python3 launcher.py --play localhost --dry-run   show what --play would do
+    python3 src/launcher.py                          open the launcher window
+    python3 src/launcher.py --play 192.168.1.50      patch + start the game for that server, no window
+    python3 src/launcher.py --play localhost --dry-run   show what --play would do
 
 Settings live in the per-user config folder (~/.config/moonbreakers/launcher.json,
 %APPDATA%\\MoonBreakers on Windows). Hosting is server_manager.py. See docs/LAUNCHER.md.

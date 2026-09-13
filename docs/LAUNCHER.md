@@ -5,8 +5,8 @@ launcher, **one person** (or a spare box) runs the Server Manager.
 
 | Program | Who | What it does |
 |---|---|---|
-| `launcher.py` | players | finds Moon Breakers in your Steam libraries, keeps a list of servers with live status, patches a private copy of the client for the server you pick, starts the game |
-| `server_manager.py` | the host | runs the backend (`ubernet_stub.py` + one `gs_stub.py` per game mode) as child processes, restarts them if they crash, shows who's online, edits settings; `--headless` for a dedicated box |
+| `src/launcher.py` | players | finds Moon Breakers in your Steam libraries, keeps a list of servers with live status, patches a private copy of the client for the server you pick, starts the game |
+| `src/server_manager.py` | the host | runs the backend (`ubernet_stub.py` + one `gs_stub.py` per game mode) as child processes, restarts them if they crash, shows who's online, edits settings; `--headless` for a dedicated box |
 
 Both are plain Python 3 + tkinter (standard library only) and work on Linux and Windows.
 The shell tooling (`run_server.sh`, `run_game.sh`, `build_lan_client.sh`) still works and is
@@ -19,7 +19,7 @@ installer; Debian/Ubuntu: `sudo apt install python3-tk`), and on Linux one of Pr
 Proton build in Steam), protontricks, or Wine. Copy this repo folder to your machine.
 
 ```sh
-python3 launcher.py          # Windows: py launcher.py (or double-click it)
+python3 src/launcher.py          # Windows: py src\launcher.py (or double-click it)
 ```
 
 1. **Settings** — the game folder is filled in automatically from your Steam libraries (Browse… if
@@ -42,7 +42,7 @@ What PLAY does:
 - warns if the server wants a newer launcher than yours;
 - starts the game detached (the launcher can close) with output in `game.log` in the settings folder.
 
-No window? `python3 launcher.py --play 192.168.1.50` does the same from a terminal;
+No window? `python3 src/launcher.py --play 192.168.1.50` does the same from a terminal;
 add `--dry-run` to only print the plan (game folder, source build, server state, command).
 
 Limits: the address must fit the client's 31-character URL slot (`http://host:port/`) — use IPs,
@@ -51,9 +51,9 @@ not long hostnames. IPv4 only. Internet play needs a VPN (Tailscale, ZeroTier…
 ## Hosts
 
 ```sh
-python3 server_manager.py                  # window
-python3 server_manager.py --headless       # dedicated: runs until Ctrl-C / SIGTERM
-python3 server_manager.py --headless --quiet --config /srv/mb/server.json
+python3 src/server_manager.py                  # window
+python3 src/server_manager.py --headless       # dedicated: runs until Ctrl-C / SIGTERM
+python3 src/server_manager.py --headless --quiet --config /srv/mb/server.json
 ```
 
 **Settings tab** → name + message of the day (shown in players' server lists), address to
@@ -84,14 +84,14 @@ After=network-online.target
 
 [Service]
 User=moonbreakers
-ExecStart=/usr/bin/python3 /opt/moonbreakers/server_manager.py --headless --quiet
+ExecStart=/usr/bin/python3 /opt/moonbreakers/src/server_manager.py --headless --quiet
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-Run `server_manager.py --headless` once by hand first: it writes the default settings file and
+Run `src/server_manager.py --headless` once by hand first: it writes the default settings file and
 prints where; edit `game_dir` if the game isn't in a Steam library on that box.
 
 ## How the pieces fit
@@ -122,7 +122,7 @@ server_manager ── spawns + env ─▶ ubernet_stub, gs_stub×N ; reads the s
   rematch → `MB_REMATCH`; Advanced lines are applied on top.
 - **Settings files**: `~/.config/moonbreakers/{launcher,server}.json` (`%APPDATA%\MoonBreakers`
   on Windows; `MB_LAUNCHER_HOME` overrides). A corrupt file is moved to `*.bad` and defaults are used.
-- Code: `mblauncher/` — `steam.py` (Steam roots, `libraryfolders.vdf`, app manifest, Proton builds,
+- Code: `src/mblauncher/` — `steam.py` (Steam roots, `libraryfolders.vdf`, app manifest, Proton builds,
   Steam's per-game compat tool), `client.py` (addresses, status query, bake, launch commands),
   `server.py` (settings → process specs, Supervisor), `gui_*.py` (tkinter). Tests:
   `tests/test_launcher.py`.
@@ -145,7 +145,7 @@ A player without Python can use a frozen build (made on Windows; untested so far
 
 ```bat
 py -m pip install pyinstaller
-py -m PyInstaller --onefile --windowed --name MoonBreakersLauncher --paths wdbg launcher.py
+py -m PyInstaller --onefile --windowed --name MoonBreakersLauncher --paths src --paths wdbg src\launcher.py
 ```
 
 The frozen launcher can join servers but can't host — the Server Manager runs the stubs with a

@@ -19,7 +19,7 @@ Storage: one SQLite file, WAL mode, multi-process safe (ubernet + one gs_stub pe
 mode). One connection per Store, serialised by a lock — throughput is irrelevant at
 LAN scale, simplicity is not.
 
-CLI:  python3 mbdata.py [--db PATH] players|rename|grant|claim|migrate-json|backup|export
+CLI:  python3 src/mbdata.py [--db PATH] players|rename|grant|claim|migrate-json|backup|export
 """
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ NAME_SOURCES = ("default", "steam", "manual")
 BLOB_KEYS = ("KeyBindings", "ProfileItems")
 
 DEFAULT_DB = os.path.join(
-    os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file__))),
+    os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     "moonbreakers.db")
 
 # Fresh-profile defaults: every known first-time/help prompt already seen, so a

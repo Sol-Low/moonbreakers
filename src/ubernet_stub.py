@@ -25,7 +25,8 @@ GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
 # MB_GAME_MODE=1 (Search and Destroy); CA stays on GAMESERVER_PORT with MB_GAME_MODE=0.
 GAMESERVER_PORT_CTF = int(os.environ.get("GAMESERVER_PORT_CTF", "9092"))
 GAMESERVER_PORT_SAD = int(os.environ.get("GAMESERVER_PORT_SAD", "9093"))
-_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+# Player DB, logs and status/ default to the repo root (this file lives in src/).
+_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # ── Game-mode-as-region routing ──────────────────────────────────────────────
 # The game has no client-side mode picker we can drive, but the matchmaker DOES
@@ -307,7 +308,7 @@ _ORDER_SEQ = [0]
 # player "<sid>#2" (MB_ALLOW_DUP_STEAM=1, default). Set 0 on a real LAN if you ever
 # want a relaunch within 2 min to be treated as the same player regardless.
 #
-# Legacy ubernet_profile.json is NOT auto-imported; `python3 mbdata.py migrate-json
+# Legacy ubernet_profile.json is NOT auto-imported; `python3 src/mbdata.py migrate-json
 # ubernet_profile.json` then `mbdata.py claim <id> <steam_id>` if that progress matters.
 import mbdata
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))

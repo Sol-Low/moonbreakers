@@ -1,12 +1,22 @@
+# Keep the build context small — the Dockerfile only uses src/ and docker/. Without this, a
+# dev checkout sends gigabytes of logs and .claude/worktrees copies to the daemon.
 .git
+.claude
 .env
-*.log
-__pycache__
-*.pyc
 moonbreakers.conf
 ubernet_profile.json
-legacy/
-wdbg/
-docs/
+*.log
+*.log.prev
+logs/
+status/
+backups/
+moonbreakers.db*
+__pycache__
+**/__pycache__/
+*.pyc
 mb_*.exe
 *.orig
+legacy/
+docs/
+tests/
+wdbg/

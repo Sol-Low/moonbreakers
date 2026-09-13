@@ -13,7 +13,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
-from . import MIN_LAUNCHER_VERSION, ROOT, settings, steam
+from . import MIN_LAUNCHER_VERSION, ROOT, SRC, settings, steam
 
 SETTINGS_FILE = "server.json"
 PIDFILE = "server_manager.pids.json"
@@ -265,8 +265,8 @@ def backup_player_db(data):
 
 
 def open_player_store(cfg):
-    if ROOT not in sys.path:
-        sys.path.insert(0, ROOT)
+    if SRC not in sys.path:
+        sys.path.insert(0, SRC)
     import mbdata
     return mbdata.Store(os.path.join(data_dir(cfg), "moonbreakers.db"))
 
@@ -421,7 +421,7 @@ class Supervisor:
         env = dict(os.environ)
         env.update(p.spec.env)
         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-        p.popen = subprocess.Popen([self.python, "-u", os.path.join(ROOT, p.spec.script)], cwd=ROOT, env=env,
+        p.popen = subprocess.Popen([self.python, "-u", os.path.join(SRC, p.spec.script)], cwd=ROOT, env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
         p.state, p.exit_code, p.started_at = "running", None, time.time()
         errlog = open(os.path.join(data_dir(self.cfg), "logs", f"{p.spec.key}.stderr.log"), "a",

@@ -221,7 +221,7 @@ store.stats(player_id) -> {name: value}
 store.leaderboard(stat, n=20)
 ```
 
-CLI (`python3 mbdata.py …`): `migrate-json ubernet_profile.json`, `players`,
+CLI (`python3 src/mbdata.py …`): `migrate-json ubernet_profile.json`, `players`,
 `rename <id> <name>`, `grant <id> CR 500 admin`, `sync-steam`, `backup`, `export`.
 
 ## 5. The same record as a MongoDB document (if the choice is ever revisited)

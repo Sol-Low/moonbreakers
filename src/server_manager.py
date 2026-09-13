@@ -4,9 +4,9 @@
 Runs the backend as child processes (ubernet_stub.py + one gs_stub.py per enabled game mode),
 restarts them if they crash, and stops them on exit.
 
-    python3 server_manager.py                    open the manager window
-    python3 server_manager.py --headless         dedicated server: run until Ctrl-C / SIGTERM
-    python3 server_manager.py --headless --config /srv/mb/server.json
+    python3 src/server_manager.py                    open the manager window
+    python3 src/server_manager.py --headless         dedicated server: run until Ctrl-C / SIGTERM
+    python3 src/server_manager.py --headless --config /srv/mb/server.json
 
 Settings: ~/.config/moonbreakers/server.json (%APPDATA%\\MoonBreakers on Windows), created
 with defaults on first run; --config uses another file. See docs/LAUNCHER.md.

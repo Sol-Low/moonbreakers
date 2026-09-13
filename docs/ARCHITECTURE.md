@@ -36,13 +36,15 @@ Binary addresses refer to `mb_debug.exe` (== patched `mb_server.exe`), image bas
   `X-Authorization`); Matchmake mints a single-use `Ticket` that the client sends
   verbatim as its first TCP message to gs_stub → player name/id from the DB. Two
   clients on one box (same SteamID) get a shadow player `<sid>#2`. Design + schema:
-  `docs/design/PLAYER_DATA.md`. CLI: `python3 mbdata.py players|rename|grant|…`.
+  `docs/design/PLAYER_DATA.md`. CLI: `python3 src/mbdata.py players|rename|grant|…`.
 - **gs_stub.py** is the in-match game server. The engine's client/server split is
   real: clients never simulate authority. gs_stub replicates the whole world
   (MCO, skybox, carriers, asteroids, players, ships, shots) and adjudicates
   combat. All tuning flags are constants near the top of the file (search the
   `# ──` section banners).
 - **Both stubs bind 0.0.0.0.** LAN play = open ports 8080/9090/9091 to the subnet.
+- **Layout:** all Python lives in `src/` (stubs, gameplay modules, `mblauncher/`); data files
+  (`moonbreakers.db`, logs, `status/`, `backups/`) default to the repo root.
 
 ## 2. Why the client is patched
 

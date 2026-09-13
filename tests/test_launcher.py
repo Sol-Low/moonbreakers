@@ -14,7 +14,8 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
+SRC = os.path.join(ROOT, "src")
+sys.path.insert(0, SRC)
 from mblauncher import client, server, settings, steam, vdf  # noqa: E402
 from mblauncher.client import patcher  # noqa: E402
 
@@ -278,7 +279,7 @@ class LauncherInfoHttpTest(unittest.TestCase):
         env = dict(os.environ, UBERNET_PORT=str(cls.PORT), WEBSOCKET_PORT=str(cls.WS_PORT), MB_DATA_DIR=cls.tmp.name,
                    MB_SERVER_NAME="Test Server", MB_SERVER_MOTD="hi", MB_ENABLED_MODES="0,2",
                    MB_MIN_LAUNCHER_VERSION="1.0")
-        cls.proc = subprocess.Popen([sys.executable, "ubernet_stub.py"], cwd=ROOT, env=env,
+        cls.proc = subprocess.Popen([sys.executable, os.path.join(SRC, "ubernet_stub.py")], cwd=ROOT, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cls.status = None
         deadline = time.time() + 10

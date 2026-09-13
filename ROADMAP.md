@@ -3,7 +3,7 @@
 Goal: a delisted game (Steam appid 208030) running playable LAN multiplayer **with
 persistent accounts and progression** via local stubs (`ubernet_stub.py` :8080/:9091
 auth+matchmake+profile+economy, `gs_stub.py` :9090 in-match) against the patched
-`mb_server.exe` client. Players run `python3 launcher.py`, the host `python3 server_manager.py`
+`mb_server.exe` client. Players run `python3 src/launcher.py`, the host `python3 src/server_manager.py`
 (docs/PLAYING.md, docs/LAUNCHER.md); dev loop: `./run_server.sh` + `./run_game.sh`.
 
 Status legend: ✅ done · 🔜 next / quick win · ⬜ todo · 🟡 partial/approx · ❓ needs research
