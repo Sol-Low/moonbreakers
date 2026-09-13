@@ -144,3 +144,16 @@ class LobbyVote:
     def clear(self):
         for votes in self.vetoes.values():
             votes.clear()
+
+
+def wire_timer(remaining):
+    """MCO Lobby(2) timer that makes the lobby panel show its countdown (s72 RE).
+
+    The panel (FUN_00467460, run every frame by HumanUI FUN_0044f5b0) prints "Match starts in m:ss"
+    with value = world clock - W+0x138 (FUN_00468ca0: FLD +0x130, FSUB +0x138), and only when that
+    is > 0; the world clock W+0x130 counts up (RoidsWorld_Update FUN_00493a10: += dt) and the client
+    sets W+0x138 = clock + timer (SetPhase FUN_00494630). A positive remaining time — what gs_stub
+    sent, like retail's SetPhase(2, 120) — keeps the countdown hidden for the whole lobby. -(whole
+    seconds left) shows exactly that, drifting up until the next update, so the server re-sends the
+    lobby state every second."""
+    return -float(int(max(0.0, remaining)))

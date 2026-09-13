@@ -3540,6 +3540,15 @@ def repl_player_chat(player_nid, text):
     b = text.encode("utf-8", "replace")
     return repl_submsg(player_nid, bytes([0x04]) + vle(len(b)) + b)
 
+def _chat_line_for(c, text):
+    """s72: the lobby chat panel appends every message to ONE text buffer with no break (client
+    0x47a760 case 4 -> HumanUI vtable+0x48 FUN_00451dd0 -> FUN_004679d0 -> FUN_0057a530), so two
+    notices ran together ("...Rock FieldVeto passed..."). A player on the lobby screen (not in the
+    match, not on the results) gets each line newline-terminated; the in-match HUD path
+    (FUN_00421200) already shows each message as its own line."""
+    lobby_screen = not c.in_match and _phase != PHASE_POST
+    return text + "\n" if lobby_screen else text
+
 def _chat_command(cl, text):
     """Hook for "!" chat commands (map / mode voting). True = handled, don't relay."""
     return False
@@ -3564,7 +3573,7 @@ def _relay_chat(cl, text, team_only, now=None):
                       and (not team_only or c.carrier_idx == cl.carrier_idx)]
     for c in recipients:
         try:
-            send_msg(c.conn, repl_player_chat(c.player_nid, line))
+            send_msg(c.conn, repl_player_chat(c.player_nid, _chat_line_for(c, line)))
         except Exception as e:
             log(f"  [chat] -> {c.name} failed: {e}")
     log(f"  [chat] {'team ' if team_only else ''}from {cl.name}: {text!r} -> {len(recipients)}")
@@ -3741,7 +3750,7 @@ def _send_safe(c, msg, what):
 
 def _chat_notice(players, text):
     for c in players:
-        _send_safe(c, repl_player_chat(c.player_nid, text), "notice")
+        _send_safe(c, repl_player_chat(c.player_nid, _chat_line_for(c, text)), "notice")
 
 def _lobby_timer():
     with _lobby_lock:
@@ -3758,10 +3767,10 @@ def _lobby_join_timer():
         now = time.monotonic()
         if _lobby_deadline is None:
             _lobby_deadline = now + LOBBY_SECS
-        return max(0.0, _lobby_deadline - now)
+        return lobby_vote.wire_timer(_lobby_deadline - now)   # s72: countdown the panel can show
 
 def _broadcast_lobby_state():
-    msg = _mco_state(2, -1, _lobby_timer())
+    msg = _mco_state(2, -1, lobby_vote.wire_timer(_lobby_timer()))
     for c in _lobby_humans():
         _send_safe(c, msg, "Lobby(2)")
 
@@ -3837,7 +3846,9 @@ def _lobby_check(now=None):
                 c.in_match, c.ready = True, False
             start = (humans, _vote.mode, _vote.level, ready)
         else:
-            view = (_vote.counts(), _vote.mode, _vote.level)
+            # s72: the whole seconds left are part of the view, so the lobby state (and with it the
+            # panel's "Match starts in" countdown, lobby_vote.wire_timer) is re-sent every second
+            view = (_vote.counts(), _vote.mode, _vote.level, int(max(0.0, _lobby_deadline - now)))
             push = view != _lobby_sent
             _lobby_sent = view
     _announce_vote_changes(changes)
@@ -3915,10 +3926,10 @@ def _begin_lobby(secs, rotate):
         with _clients_lock:
             for c in _clients:
                 c.in_match, c.ready = False, False
-        _lobby_sent = (_vote.counts(), _vote.mode, _vote.level)
+        _lobby_sent = (_vote.counts(), _vote.mode, _vote.level, int(secs))
         mode, level = _vote.mode, _vote.level
     log(f"  [lobby] -> Lobby(2) for {secs:g}s: next {_mode_name(mode)} on {_level_name(level)}")
-    _broadcast_all(_mco_state(2, -1, secs))
+    _broadcast_all(_mco_state(2, -1, lobby_vote.wire_timer(secs)))
 
 def _lobby_reset_empty():
     """The last real player left: an empty server waits in the lobby with no vetoes."""
