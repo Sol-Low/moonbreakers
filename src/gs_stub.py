@@ -3870,6 +3870,7 @@ def _lobby_check(now=None):
         log(f"  [lobby] starting {_mode_name(mode)} on {_level_name(level)} "
             f"({ready}/{len(humans)} ready)")
         _apply_vote_to_world(mode, level)
+        _open_match_record()                     # s72: the match row starts with the match
         _enter_match(humans)
 
 def _lobby_loop():
@@ -3999,7 +4000,7 @@ def _match_clock_check(now=None):
     tie = " (tie: random team)" if match_stats.leader(scores) is None else ""
     log(f"  [match] clock ran out ({MATCH_SECS:g}s): {_mode_name(GAME_MODE)} "
         f"{scores.get(0, 0):g}-{scores.get(1, 0):g} -> team {team}{tie}")
-    _declare_winner(team)
+    _declare_winner(team, "timeout")
 
 # ── s64: MATCH RESTART — rematch without restarting the stubs ─────────────────────────────
 # Retail (RoidsWorld_Update 0x493a10, server-gated; SetPhase FUN_00494630): Post-match(4) 8 s ->
@@ -4100,16 +4101,22 @@ def _reset_world_for_rematch():
     log(f"  [rematch] world reset: {len(players)} player(s), {len(shots)} shot(s) cleared, "
         f"{len(dead_turrets)} turret(s) re-created, {len(damaged_turrets)} refilled")
 
-def _declare_winner(team):
+_winner_lock = threading.Lock()   # s72: two win triggers in the same instant declare ONE winner
+
+def _declare_winner(team, reason="win"):
     """Broadcast the match-over MCO world-state so every client shows the result.
     The phase machine (RoidsWorld_Update switch) is server-gated (Replicator_IsServer),
     so a pure client NEVER computes the winner itself — phase + winner arrive entirely
     over the wire. The original server's MatchStep, on win, calls SetPhase(4, 8.0) =
     'Post-match wrapup' with the winner already in W+0x148; we mirror that: state=4 +
     winner=team (svarint -> world+0x10c[team]). The MCO state-change fires the client's
-    match-end UI transition (W+0x104 vtable[0x2c])."""
+    match-end UI transition (W+0x104 vtable[0x2c]). s72: returns False (and does nothing) when the
+    match was already won; reason = match.end_reason (win | timeout | admin)."""
     global _match_over, _phase, _match_start_t
-    _match_over = True
+    with _winner_lock:
+        if _match_over:
+            return False
+        _match_over = True
     with _lobby_lock:
         _match_start_t = None                    # s69: the match clock stops
     if REMATCH:
@@ -4117,8 +4124,9 @@ def _declare_winner(team):
             _phase = PHASE_POST                  # s68: no Ready/veto until the next lobby
     log(f"  [match] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
     _broadcast_all(_mco_state(4, team, REMATCH_POSTMATCH_SECS))
-    _record_match(team)
+    _record_match(team, reason)
     _start_rematch(team)                         # s64: 4 -> 5 -> reset -> 2 -> 3
+    return True
 
 def _load_scoring_spec():
     """Per-mode scoring table from media/roids/specs/scoring/<mode>.json (sibling of
@@ -4137,40 +4145,109 @@ def _load_scoring_spec():
 
 SCORING_SPEC = _load_scoring_spec()
 
-def _record_match(winner_team):
+# s72: the match row is opened when the match starts (real start time + level) and closed by
+# _record_match with end_reason; region = the server that hosted it, so a restarted server can
+# close the rows it left open. Players who leave mid-match keep their line (extra.left_early,
+# no Cred, no win/loss), summed with a later return.
+MODE_CODES = {MODE_CARRIER_ASSAULT: "CA", MODE_SEARCH_AND_DESTROY: "SaD", MODE_CAPTURE_THE_FLAG: "CTF"}
+MATCH_REGION = f"gs:{GAMESERVER_PORT}"
+_match_id = None               # DB row of the running match
+_match_leavers = {}            # player_id -> {"team", "ship", "stats"} of players who left it
+
+def _mode_code(mode):
+    return MODE_CODES.get(mode, str(mode))
+
+def _level_key(idx):
+    return LEVELS[idx]["key"] if 0 <= idx < len(LEVELS) else str(idx)
+
+def _open_match_record():
+    """Lobby -> match: open the match row (after _apply_vote_to_world, so _built is the real world)."""
+    global _match_id
+    _match_leavers.clear()
+    if _match_id is not None:
+        try:
+            STORE.match_end(_match_id, None, end_reason="abandoned")
+        except Exception as e:
+            log(f"  [stats] closing stale match {_match_id} failed: {e}")
+        _match_id = None
+    mode, level = _built
+    try:
+        _match_id = STORE.match_start(_mode_code(mode), MATCH_REGION, _level_key(level))
+    except Exception as e:
+        log(f"  [stats] match start record failed: {e}")
+
+def _note_leaver(cl):
+    """A player leaving a running match: keep their counters for the match record."""
+    if cl.is_dummy or cl.player_id is None or not cl.in_match or _match_id is None or _match_over:
+        return
+    stats = dict(cl.stats)
+    prev = _match_leavers.get(cl.player_id)
+    if prev:
+        for k, v in prev["stats"].items():
+            stats[k] = stats.get(k, 0) + v
+    _match_leavers[cl.player_id] = {"team": cl.carrier_idx, "ship": cl.spec, "stats": stats}
+
+def _abandon_match_record(reason="abandoned"):
+    """Close the running match's row with no winner and no Cred (server emptied, admin reset,
+    restart). No-op when no match row is open or the match was already won."""
+    if _match_id is not None and not _match_over:
+        _record_match(None, reason, pay=False)
+
+def _match_line(pid, team, ship, stats, won, left=False):
+    counters = {k: v for k, v in stats.items() if k in mbdata.SCORING_EVENTS}
+    score = mbdata.match_score(SCORING_SPEC, counters, won and not left, played=not left)
+    extra = {k: v for k, v in counters.items() if k not in ("kills", "assists")}
+    if left:
+        extra["left_early"] = 1
+    return counters, score, {"player_id": pid, "team": team, "ship_id": ship, "score": score,
+                             "kills": stats.get("kills", 0), "deaths": stats.get("deaths", 0),
+                             "assists": stats.get("assists", 0), "extra": extra or None}
+
+def _record_match(winner_team, end_reason="win", pay=True):
     """Persist the match outcome for every identified player and pay Cred = match
     score per the mode's scoring spec (play + win bonuses, flag captures; kill/assist/
     turret/torpedo counters are 0 until Track A tracks them). Rolls matches/wins/
     losses/score (+flag_caps) into lifetime stats. Never lets a DB problem disturb
     the match-end wire."""
+    global _match_id
     try:
+        mid, _match_id = _match_id, None
+        leavers = dict(_match_leavers)
+        _match_leavers.clear()
         with _clients_lock:
-            present = [c for c in _clients if c.player_id is not None]
-        if not present:
-            return
-        mode = {MODE_CARRIER_ASSAULT: "CA", MODE_SEARCH_AND_DESTROY: "SaD",
-                MODE_CAPTURE_THE_FLAG: "CTF"}.get(GAME_MODE, str(GAME_MODE))
-        mid = STORE.match_start(mode)
-        players, rewards = [], []
+            present = [c for c in _clients if c.player_id is not None and not c.is_dummy]
+        mode = _mode_code(GAME_MODE)
+        if mid is None:
+            if not present and not leavers:
+                return
+            mid = STORE.match_start(mode, MATCH_REGION, _level_key(_built[1]))
+        players, rewards, seen = [], [], set()
         for c in present:
+            if c.player_id in seen:
+                continue
+            seen.add(c.player_id)
+            stats = dict(c.stats)
+            back = leavers.pop(c.player_id, None)          # left earlier and came back
+            if back:
+                for k, v in back["stats"].items():
+                    stats[k] = stats.get(k, 0) + v
             won = winner_team is not None and c.carrier_idx == winner_team
-            counters = {k: v for k, v in c.stats.items() if k in mbdata.SCORING_EVENTS}
-            score = mbdata.match_score(SCORING_SPEC, counters, won)
-            extra = {k: v for k, v in counters.items() if k not in ("kills", "assists")}
-            players.append({"player_id": c.player_id, "team": c.carrier_idx,
-                            "ship_id": c.spec, "score": score,
-                            "kills": c.stats.get("kills", 0),
-                            "deaths": c.stats.get("deaths", 0),
-                            "assists": c.stats.get("assists", 0),
-                            "extra": extra or None})
-            if score > 0:
+            counters, score, line = _match_line(c.player_id, c.carrier_idx, c.spec, stats, won)
+            players.append(line)
+            if pay and score > 0:
                 rewards.append({"player_id": c.player_id, "currency": mbdata.CUR_CRED,
                                 "delta": score, "reason": "match_win" if won else "match_play"})
             log(f"  [stats] {c.name}: {'WIN' if won else 'loss'} counters={counters} "
-                f"-> score/Cred +{score}")
-        STORE.match_end(mid, winner_team, players=players, rewards=rewards)
-        log(f"  [stats] match {mid} ({mode}) recorded for {len(present)} player(s), "
-            f"winner team {winner_team}")
+                f"-> score {score}{'' if pay else ' (no Cred)'}")
+        for pid, lv in leavers.items():
+            if pid in seen:
+                continue
+            counters, score, line = _match_line(pid, lv["team"], lv["ship"], lv["stats"], False, left=True)
+            players.append(line)
+            log(f"  [stats] player {pid} left early: counters={counters}")
+        STORE.match_end(mid, winner_team, players=players, rewards=rewards, end_reason=end_reason)
+        log(f"  [stats] match {mid} ({mode}) recorded for {len(players)} player(s), "
+            f"winner team {winner_team}, {end_reason}")
     except Exception as e:
         log(f"  [stats] match record failed: {e}")
 
@@ -5137,6 +5214,7 @@ def handle(conn, addr):
             empty = not any(not c.is_dummy for c in _clients)   # s66: dummies don't count
         with _kill_log_lock:
             _kill_log.forget(cl)           # s63: no kill credit to / from a player who left
+        _note_leaver(cl)                   # s72: their counters still go in the match record
         if not empty:
             _broadcast_scoreboard()        # s63: drop the leaver's Tab row for everyone else
         # If this client was carrying a flag, hand it off: drop it where they were so
@@ -5147,6 +5225,7 @@ def handle(conn, addr):
         if empty and SPAWN_FLAGS:
             _reset_flags()             # fresh match next time -> flags home, score 0
         if empty:
+            _abandon_match_record()    # s72: close the match row (no winner, no Cred)
             _reset_carriers()          # s59: carriers + turrets back to full for the next match
             _lobby_reset_empty()       # s68: next arrival starts a fresh lobby
         if DESTROY_ON_DISCONNECT:
@@ -5160,6 +5239,40 @@ def handle(conn, addr):
         conn.close()
         log(f"[CONN] {addr} done")
 
+# ── s72: ADMIN CONTROL — live match control + monitoring API (gs_admin.py, docs/ADMIN_API.md) ──
+# gs_admin serves a token-protected JSON API on 127.0.0.1:CONTROL_PORT (ubernet_stub's /api/v1
+# proxies to it) whose handlers act on this module: match start/end/lobby, scores, player HP /
+# stats / kick, target dummies, whitelisted config and an in-place restart. The port is published
+# in the status file. MB_CONFIG_OVERRIDES (JSON) re-applies settings changed through the API when
+# /restart re-executes this process.
+CONTROL_PORT = int(os.environ.get("MB_CONTROL_PORT", str(GAMESERVER_PORT + 1000)))   # 0 = off
+_control_port_live = None      # the port actually serving (None = off or failed to bind)
+
+def _admin_boot():
+    """main(): config overrides from a /restart, stale match rows, then the control API."""
+    global _control_port_live
+    try:
+        import gs_admin
+    except Exception as e:
+        log(f"[admin] control API unavailable: {e}")
+        return
+    mod = sys.modules[__name__]
+    for name, value in gs_admin.apply_boot_overrides(mod).items():
+        log(f"[admin] config override {name} = {value!r}")
+    try:
+        n = STORE.abandon_open_matches(MATCH_REGION)
+        if n:
+            log(f"[stats] closed {n} match record(s) a previous run left open")
+    except Exception as e:
+        log(f"[stats] can't close stale match records: {e}")
+    if CONTROL_PORT:
+        try:
+            gs_admin.start(mod, CONTROL_PORT)
+            _control_port_live = CONTROL_PORT
+            log(f"[*] admin control API on 127.0.0.1:{CONTROL_PORT} (token: MB_ADMIN_TOKEN or admin.token)")
+        except Exception as e:
+            log(f"[admin] control API failed to start on :{CONTROL_PORT}: {e}")
+
 # ── s71: live status file (launcher server list + server manager) ───────────────────────────
 # Every STATUS_PERIOD s this server writes {port, mode, level, phase, players, updated} to
 # $MB_DATA_DIR/status/gs_<port>.json (atomic replace). ubernet_stub's GET /launcher/info serves
@@ -5171,11 +5284,12 @@ _PHASE_NAMES  = {PHASE_LOBBY: "Lobby", PHASE_MATCH: "Match", PHASE_POST: "Post-m
 
 def _status_snapshot():
     with _clients_lock:
-        players = [c.name for c in _clients if not c.is_dummy]
+        humans = [c for c in _clients if not c.is_dummy]
     mode, level = _built
     return {"port": GAMESERVER_PORT, "mode": mode, "mode_name": _mode_name(mode),
             "level": _level_name(level), "phase": _PHASE_NAMES.get(_phase, str(_phase)),
-            "players": players, "pid": os.getpid(), "updated": time.time()}
+            "players": [c.name for c in humans], "player_ids": [c.player_id for c in humans],
+            "pid": os.getpid(), "control_port": _control_port_live, "updated": time.time()}
 
 def _status_loop():
     last_err = None
@@ -5194,8 +5308,10 @@ def _status_loop():
         time.sleep(STATUS_PERIOD)
 
 def main():
-    with open(LOG, "w") as f:
-        f.write(f"# gs_stub started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    restarted = os.environ.get("MB_GS_RESTARTED") == "1"    # s72: an admin /restart keeps the log
+    with open(LOG, "a" if restarted else "w") as f:
+        f.write(f"# gs_stub {'re' if restarted else ''}started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    _admin_boot()                  # s72: before anything reads the boot-only settings
 
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

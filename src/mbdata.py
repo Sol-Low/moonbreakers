@@ -339,12 +339,22 @@ class Store:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None,
                                    timeout=5.0)
         self._db.row_factory = sqlite3.Row
-        if path != ":memory:":
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=NORMAL")
-        self._db.execute("PRAGMA foreign_keys=ON")
         self._db.execute("PRAGMA busy_timeout=5000")
-        self._migrate()
+        # ubernet_stub and every gs_stub open a brand-new DB at the same moment. Switching it to WAL
+        # and migrating need exclusive locks, and SQLite answers a lock-upgrade deadlock with an
+        # immediate "database is locked" (no busy wait) — so retry the setup with jitter.
+        for attempt in range(60):
+            try:
+                if path != ":memory:":
+                    self._db.execute("PRAGMA journal_mode=WAL")
+                    self._db.execute("PRAGMA synchronous=NORMAL")
+                self._db.execute("PRAGMA foreign_keys=ON")
+                self._migrate()
+                break
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) or attempt == 59:
+                    raise
+                time.sleep(0.02 + secrets.randbelow(80) / 1000)
 
     # -- plumbing ------------------------------------------------------------------
     def close(self):
@@ -909,11 +919,13 @@ class Store:
                             r.get("reason", "match"), match_id)
 
     def _rollup(self, db, player_id, team, winner_team, k, d, a, s, extra):
-        """Add one match_player line to the lifetime stat cache."""
+        """Add one match_player line to the lifetime stat cache. A player who left before the end
+        (extra.left_early) gets no win or loss."""
+        decided = winner_team is not None and not (isinstance(extra, dict) and extra.get("left_early"))
         self._stat_add(db, player_id, {
             "matches": 1,
-            "wins": 1 if winner_team is not None and team == winner_team else 0,
-            "losses": 1 if winner_team is not None and team != winner_team else 0,
+            "wins": 1 if decided and team == winner_team else 0,
+            "losses": 1 if decided and team != winner_team else 0,
             "kills": k, "deaths": d, "assists": a, "score": s,
         })
         if isinstance(extra, dict):

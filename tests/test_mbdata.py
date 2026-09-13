@@ -660,6 +660,16 @@ class AdminAnalytics(unittest.TestCase):
         self.assertNotIn("k1", cd)
         self.assertIn("k2", cd)
 
+    def test_left_early_gets_no_win_or_loss(self):
+        mid = self.s.match_start("CA", "gs:9090", "rock-field")
+        self.s.match_end(mid, 1, players=[
+            {"player_id": self.a.id, "team": 1, "kills": 2, "extra": {"left_early": 1}},
+            {"player_id": self.b.id, "team": 0, "kills": 1}], end_reason="win")
+        self.assertEqual(self.s.stats(self.a.id), {"kills": 2, "left_early": 1, "matches": 1})
+        self.assertEqual(self.s.stats(self.b.id)["losses"], 1)
+        self.assertEqual(self.s.reset_stats(self.a.id, rebuild=True),
+                         {"kills": 2, "left_early": 1, "matches": 1})
+
     def test_export_includes_items(self):
         self.s.buy_item(self.a.id, "SHIPUPGRADE_1", "X_ENG_1")
         self.assertEqual(self.s.export()["item"][0]["annotation"], "X_ENG_1")
@@ -686,22 +696,24 @@ class SchemaV3Migration(unittest.TestCase):
         s.close()
 
     def test_concurrent_first_open(self):
-        # ubernet_stub + three gs_stubs opening a brand-new DB at the same moment.
-        path = os.path.join(self.tmp.name, "race.db")
-        errors, stores = [], []
-        go = threading.Event()
+        # ubernet_stub + three gs_stubs opening a brand-new DB at the same moment (a lock-upgrade
+        # deadlock used to surface as "database is locked"); a few rounds since it's a race.
+        for rnd in range(5):
+            path = os.path.join(self.tmp.name, f"race{rnd}.db")
+            errors, stores = [], []
+            go = threading.Event()
 
-        def open_store():
-            go.wait()
-            try:
-                stores.append(Store(path))
-            except Exception as e:                                       # pragma: no cover
-                errors.append(e)
-        ts = [threading.Thread(target=open_store) for _ in range(6)]
-        [t.start() for t in ts]; go.set(); [t.join() for t in ts]
-        self.assertEqual(errors, [])
-        self.assertTrue(all(s.schema_version == mbdata.SCHEMA_VERSION for s in stores))
-        [s.close() for s in stores]
+            def open_store():
+                go.wait()
+                try:
+                    stores.append(Store(path))
+                except Exception as e:                                   # pragma: no cover
+                    errors.append(e)
+            ts = [threading.Thread(target=open_store) for _ in range(6)]
+            [t.start() for t in ts]; go.set(); [t.join() for t in ts]
+            self.assertEqual(errors, [], f"round {rnd}")
+            self.assertTrue(all(s.schema_version == mbdata.SCHEMA_VERSION for s in stores))
+            [s.close() for s in stores]
 
 
 if __name__ == "__main__":
