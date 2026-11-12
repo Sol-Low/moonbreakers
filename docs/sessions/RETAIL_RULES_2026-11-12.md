@@ -112,3 +112,8 @@ Open question: the size of rocks in world units. Carriers and turrets render at 
 a ring at 2500–3000, carriers at 3536) only makes sense if the moon is 1×. The port uses the 2×
 radius for carrier clearance (safe either way) and 0.35× of it for rock-vs-rock overlap. One look
 at Broken Moon in the client settles it.
+Checked so far: a Rock's model instance gets the identity matrix (`FUN_0048a130` →
+`FUN_004851a0(world, model, &DAT_009f7000, 0)`), the Carrier's gets quat + position
+(`FUN_0040f1d0` → `FUN_007a5ec0`) and gs_stub sends a unit quat, and no .papa model matrix carries
+a scale — so the 2× is not in either create path. The carrier, ships and turrets are boned models
+and the 2× was measured from bone positions; rocks have no bones. That points to rocks at 1×.
