@@ -166,7 +166,11 @@ interpolation does not exist — so the server must feed it a sample every frame
 
 Server-authoritative; gs_stub owns HP in Python (`SHIP_HP` from the 36 ship spec
 JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
-- Primary: client reports target — `[2][rship_nid][01]` → `apply_damage(victim)`.
+- Primary: client reports target — `[2][rship_nid][01]` → `apply_damage(victim)`. Damage per
+  message = Σ over the burst's bullets of `POOL_DMG[weaponSpecIdx]` × `COMBAT_PRIMARY_SCALE`; against
+  ships each bullet is max(damage, health left × `bonusDamagePercent`) like retail takeDamage
+  (s73, `weapon_damage.py`: machine guns flat, cannons 0.35; `MB_PRIMARY_BONUS_DMG=0` = flat).
+  Gun range is the client's: guns are `Simulated` shots it flies itself (speed × `shotLifetime`).
 - Secondary: shot-event `[2][ship][02]` → spawn `NetPersistentShot` (straight line from create
   pos/vel on every client; client `[4][nid]` = lifetime expiry only). s62: gs_stub flies it
   (`secondary_sim.SecondarySim`, 30 Hz swept vs ship hull + shot collision radius, enemy
@@ -197,7 +201,12 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   turret kills, torpedo kills, torpedo hits, (unused +0x88), flag pickups, flag kills, flag
   retrievals, flag returns, flag captures (UI `FUN_00526d30`; client Score = Σ slot × spec
   weight, `FUN_0047b220`). Pushed on every event and on join, both modes. MCO op1 text =
-  centre-screen toast only (`MB_SCOREBOARD_TOAST=1`).
+  centre-screen toast only (`MB_SCOREBOARD_TOAST=1`). Match score = Cred = `mbdata.match_score`
+  over the mode's `scoring/<mode>.json` (per-event weights × `xpBase`, play / win bonuses,
+  `xpBonusPerMinuteRemaining` for the winners). Bounty (s73, `match_stats.bounty`, `MB_BOUNTIES`):
+  killing a player who scored `highValueTargetList[i].xpThreshold × xpBase` in one life adds
+  `xpBounty × xpBase` to the killer's `bounty` counter — server score, match record and Cred
+  only; the client's own Score and HUD don't show it.
 - Quaternions (s67): zu::Quatf = (x,y,z,w); an object's nose = local **−Y** (forward =
   `FUN_0042cf00` negate ∘ `FUN_007a62c0` rotated +Y; turret barrels, ship guns, shots). Use
   `engine_quat.forward/retarget/facing` — the old `quat_forward` (w,x,y,z)/+Z guess was wrong.
@@ -257,8 +266,7 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one
   **asserts/crashes the client**, e.g. machine-gun poolID 0) vs `networked`
   (rocket 20/21, torpedoes — safe). Tracers disabled for this reason.
-- Open: per-ship weapon mapping, RepObj destroy wire (corpses/spent shots linger),
-  damage balance. See ROADMAP Track A.
+- Open: damage balance, rocket remote detonation, turret target priority. See ROADMAP.
 
 ## 6. Key binary anchors (most-reused)
 

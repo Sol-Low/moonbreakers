@@ -10,33 +10,34 @@ Status legend: ✅ done · 🔜 next / quick win · ⬜ todo · 🟡 partial/app
 
 ---
 
-## 🎯 Before inviting players (2026-09-12)
-Agreed once the launcher (s71) worked end to end on one box. Code items are on branch `launcher`;
-✋ = needs people or hardware. Branches other than `launcher` / master are stale — ignore them.
+## 🎯 Before inviting players (2026-09-12, audited 2026-11-12)
+Agreed once the launcher (s71) worked end to end on one box. ✋ = needs people or hardware — those
+are all that is left; everything a dev box can settle is done.
 
-1. 🔜 **Merge `launcher` into master.**
+1. ✅ **Merge `launcher` into master** (c69341e). The admin API (s72) and the s73 audit sit on branch
+   `todo-cleanup`, ready to merge.
 2. ✅ **Server log growth.** gs_stub logged every sent packet in hex — 0.7–1 GB per server in 18 min.
    Now opt-in (`MB_LOG_PACKETS=1`): an idle server wrote 8.7 KB in 15 s, vs 10 MB with it on.
-3. 🟡 **Real-game defaults.** ✅ CTF ends at 10 captures (was the dev value 3; `MB_CTF_CAPTURE_LIMIT`).
-   ✅ The Server Manager starts with target dummies off. ⬜ Turret range 2000 u vs the guide's ~3 km —
-   tune in play.
+3. ✅ **Real-game defaults.** CTF ends at 10 captures (`MB_CTF_CAPTURE_LIMIT`); the Server Manager
+   starts with target dummies off; turrets engage at their MG round's reach from the weapon spec
+   (500 u/s × 5 s = 2500 u, `MB_TURRET_RANGE`; the guide's "~3 km" is further than the round flies).
 4. ✅ **Player names.** Before launching, the launcher sends the Steam persona (`config/loginusers.vdf`,
    or its Settings override) via `POST /launcher/name`; a name the host set by hand wins.
 5. ✋ **Second machine via the launcher** — a Windows PC (native launch and Steam registry detection are
    untested) and another Linux box.
 6. ✋ **3–4 player rehearsal.** More than 2 players was never verified (slots, teams, tubes). Play a full
-   match → rematch → level rotation (the s69 skybox fix needs this too).
+   match → rematch → level rotation (the s69 skybox fix and item 13 need this too).
 7. ✋ **Strict login.** With `MB_STRICT_AUTH=0` (default) an unknown session falls back to the last player
    who logged in, so real players could land on each other's accounts. Test `MB_STRICT_AUTH=1` (the
    client's reaction to a 401 is unknown); if it's fine, make it the default.
 8. ✅ **Network safety note** — never port-forward; VPN for internet friends (docs/PLAYING.md).
 9. ✅ **Player DB backup** on every Server Manager start (`<data>/backups/`, newest 10 kept).
-10. 🟡 **Distribution.** ⬜ Decide how friends get the code (public repo, or a zip of the launcher files).
+10. 🟡 **Distribution.** ✋ Decide how friends get the code (public repo, or a zip of the launcher files).
     ✅ Servers advertise a minimum launcher version; older launchers warn before playing.
 11. ✅ **Player guide** — docs/PLAYING.md.
-12. 🟡 **Docs cleanup.** ✅ README (accounts, Docker wording); ✅ stale ROADMAP entries below;
-    ✅ Dockerfile copies every module + numpy and only offers the one mode it runs — ⬜ image build
-    untested (no Docker daemon on the dev box).
+12. ✅ **Docs cleanup.** README, ROADMAP audit (s73). Docker image builds and runs (2026-11-12: `/ping`
+    answers, gs_stub loads the mounted specs; the entrypoint now creates `MB_DATA_DIR` and exits
+    non-zero when a stub dies).
 13. 🟡 **Found in the s72 GUI test** (not admin-API bugs). All four are fixed and need a GUI re-test:
     - **Asteroids missing after a level swap** (b7f9467). The swap destroyed the old rocks and
       re-created the same nids (200+) in one burst, the s69 black-skybox failure. Rebuilds now
@@ -83,67 +84,67 @@ Agreed once the launcher (s71) worked end to end on one box. Code items are on b
 
 ---
 
-# Guide-derived gaps (community player guide, reviewed 2026-06-21)
-A community "how to play" guide for the original game supplies exact constants and
-mechanics we were guessing at. Items cross-ref the tracks below; **numbers here are
-authoritative game values to match**, not our current stub values.
+# Guide-derived gaps (community player guide, reviewed 2026-06-21, audited 2026-11-12)
+A community "how to play" guide for the original game supplies constants and mechanics. Nearly all of
+them turned out to be in the game's own spec JSONs (`media/roids/specs/`), which gs_stub now reads —
+so the specs, not the guide, are the source of truth.
 
-### Tuning constants to plug in (pure value swaps)
-| System | Guide value | Stub now | Where |
-|---|---|---|---|
-| Turret range | ~3 km from turret / 3.1 km from carrier | `TURRET_RANGE=2000` | gs_stub |
-| CTF win | first to **10** captures | ✅ default 10 (s71) | gs_stub |
-| Respawn | **waves every ~15 s** (not per-player) | ✅ 15 s waves (s54, `MB_WAVE`) | gs_stub |
-| MG range | 800–900 m | flat `COMBAT_MAX_RANGE=9000` | per-weapon |
-| Fast cannon range | ~1500 m | flat | per-weapon |
-| Beam | ~2 km reach, **3.5 km/s**, **400** flat dmg | flat scale | per-weapon |
-| Rocket | flies 1.2–1.4 km, **200 m** remote-det radius | n/a | new |
-| Torpedo fireball | **500 m** radius on impact | n/a | new |
-| Bounty (single life) | 500→250, 800→500, 1500→1000 | none | new |
+| Guide figure | Where it comes from | Status |
+|---|---|---|
+| Turret range ~3 km | MG round reach 500 u/s × 5 s = 2500 u (turret weapon spec) | ✅ `TURRET_RANGE` = spec reach (s73) |
+| CTF: first to 10 captures | — | ✅ `MB_CTF_CAPTURE_LIMIT` (s71) |
+| Respawn in ~15 s waves | — | ✅ `MB_WAVE` (s54) |
+| MG 800–900 m, cannon ~1500 m, beam ~2 km | shot speed × lifetime = 900 / 1608 / 1750 u | ✅ client-side: guns are `Simulated` shots the client flies itself and reports hits for |
+| Beam 3.5 km/s, 400 dmg | `beam_cannon_*.json` | ✅ `POOL_DMG` |
+| Rocket flies 1.2–1.4 km | 400 u/s × 3.5 s | ✅ `SHIP_WEAPONS` + `secondary_sim.py` (s62) |
+| Torpedo fireball | spec `explosionRadius`, (R−d)/R falloff | 🟡 s62, NEEDS GUI TEST |
+| Carrier dies to 15 torpedoes | 30,000,000 HP / 2,000,000 per armed torpedo | ✅ s59 |
+| CA / CTF / S&D score per event | `scoring/<mode>.json` × `xpBase` 100 | ✅ `mbdata.match_score` (s63) |
+| Bounty 500→250, 800→500, 1500→1000 | scoring spec `highValueTargetList` | 🟡 s73 `match_stats.bounty`, server score + Cred only |
 
-### New combat mechanics (Track A)
-- ⬜ **Per-weapon-class damage model.** MG = flat; **cannons & rockets scale** (cannon by
-  target size/range, rocket ∝ target's current health). We use one flat `COMBAT_PRIMARY_SCALE`.
-- 🟡 **Kill credit / assist.** Last shot = kill; death within **30 s** of your damage = credit;
-  one assist + one claimer; ramming = no credit. s63: `match_stats.DamageLog` (last enemy
-  player to damage within 30 s = kill, previous = assist, friendly damage never credits).
-  NEEDS GUI TEST.
-- ⬜ **Bounty system** (thresholds above; HUD yellow triangle).
-- ⬜ **Rocket remote detonation** (same button launches & detonates). ⚠ Guide IDs this as the
-  "pure virtual method" crash vector: short-lived spawnable + 2 players + latency — relevant to
-  our shot-TTL / relay-before-create handling.
-- ⬜ **Projectiles shootable**: rockets absorb gunfire; missiles/torps die to *any* damage.
-- ⬜ **Torpedo rules**: 4–5 s arm fuse (useless before armed); **only weapon that damages carriers**;
-  advanced torps = 20% faster arm/fly, 10% longer life, 75% player dmg.
+### Combat mechanics (Track A)
+- 🟡 **Per-weapon-class damage** (s73). Retail takeDamage = max(damage, target health ×
+  `bonusDamagePercent`): machine guns have none (flat), cannons 0.35, beams and rockets / missiles
+  scale with the target. Secondaries did this since s62; guns now do too (`weapon_damage.py`,
+  `MB_PRIMARY_BONUS_DMG`, on top of `COMBAT_PRIMARY_SCALE`). NEEDS GUI TEST (cannon time-to-kill).
+- 🟡 **Kill credit / assist.** s63 `match_stats.DamageLog`: last enemy player to damage within 30 s =
+  kill, the one before = assist, friendly damage never credits. NEEDS GUI TEST.
+- 🟡 **Bounty** (s73). A player who scored 500 / 800 / 1500 in one life is worth 250 / 500 / 1000 to
+  their killer (`MB_BOUNTIES`); it lands in the server's score, the match record and Cred. ⬜ The HUD
+  marker (yellow triangle) and the client's own Tab score don't know about it — needs RE.
+- ⬜ **Rocket remote detonation** (spec `useTrigger`: the fire button detonates a rocket in flight).
+  ⚠ Guide IDs this as the "pure virtual method" crash vector: short-lived spawnable + 2 players +
+  latency — relevant to our shot-TTL / relay-before-create handling.
+- 🟡 **Projectiles shootable.** ✅ Torpedoes (s59, `MB_TORPEDO_HP`, GUI-confirmed). ⬜ Rockets and
+  missiles (spec `ignoreBullets` / `ignoreMissiles` say what passes through them).
+- ✅ **Torpedo rules** (s59/s62): arming fuse from the spec, the only weapon that damages carriers,
+  advanced torpedoes from their own spec.
 - ❓ **Weapon heat** (overheat locks primary fire; per-ship capacity/dissipation). Likely client-side —
   **verify it's not server-gated** before assuming free.
-- ⬜ **Afterburner speed boost** — currently no boost (`0x428` pinned 1.0, see
-  `ship-0x428-afterburner-mult` memory; field is dual-use with launch fling).
+- ✅ **Afterburner speed boost** (s48: config slot `0x428` = the real `afterBurnerMultiplier`; s53
+  tube timing follows it).
 
-### Scoring engine + game modes
-- 🟡 **Per-event scoring ledger** (kills/assists/turret/objective) → scoreboard + draw resolution.
-  s63: `ClientState.stats` counters (kills, deaths, assists, turret/carrier/torpedo kills,
-  torpedo hits, flag pickups/retrievals/returns/caps/carrier kills) fill the real Tab table
-  (Player stats block, dirty 0x04) in BOTH modes and `_record_match` Cred.
-  NEEDS GUI TEST. Open: draw resolution, bounty streaks.
-- ✅ **Search & Destroy mode** (third mode, s69 — see Track C): first to **70 kills**, timeout→higher score;
-  kill/assist **100**, turret **50**.
-- ⬜ **Carrier Assault scoring + carrier HP**: carrier dies to **15 armed torpedoes** (torpedo-only
-  damage); kill/assist **25**, turret **150**, torpedo-shot-down **100**, torpedo-hits-carrier **200**,
-  destroy-carrier **300**. (Carrier HP/death already flagged NEXT in memory — guide gives the numbers.)
-- ⬜ **CTF granular scoring**: steal **150**, pickup-in-space **100**, kill-carrier **75**,
-  non-carrier kill/assist **50**, capture **200**, turret **25** (return=25 but original never awards
-  it — do NOT replicate the quirk). Plus: flag carrier accel penalty + throttle capped 90% (stays 100%
-  if untouched); any touch on a dropped flag resets its auto-return timer (verify `_flag_tick`).
+### Scoring + game modes
+- ✅ **Per-event scoring** (s63): `ClientState.stats` counters fill the Tab table (Player stats block,
+  dirty 0x04) and, weighted by the mode's scoring spec, the match record and Cred (`_record_match`).
+  s73: the winner's `xpBonusPerMinuteRemaining` (Carrier Assault: 100 per minute left on the clock)
+  is paid. Open: a drawn clock picks a random winner like retail.
+- ✅ **Search & Destroy** (s69), ✅ **Carrier Assault scoring + carrier HP** (s59/s63), ✅ **CTF
+  scoring** (s63; a dropped flag is returned or re-grabbed on touch, else it goes home after
+  `FLAG_RETURN_SECS`).
+- ⬜ **CTF flag-carrier handling**: accel penalty + throttle capped at 90 % while carrying. Client
+  flight model — needs RE for the wire that sets it.
 
 ### Turret behavior (Track E)
 - ⬜ **Target priority**: rockets/missiles **>** players **>** torpedoes (rockets = deliberate bait).
+  Turrets only ever target players; shooting projectiles also needs the round sim to hit shots.
+  Deliberately left alone until Carrier Assault balance has been played (15 torpedoes must get through).
 - 🟡 **Lead only on linear motion** (non-linear flight = ~95% safe — the core dodge mechanic).
   s61: turret rounds are server-simulated projectiles (`turret_ballistics.py`) aimed with a
-  one-step linear lead; damage only on a real hit. NEEDS GUI TEST (hit rate, balance via
-  `TURRET_DPS`/`MB_TURRET_ROUND_HIT_PAD`).
-- Layout confirm: 16 MG turrets (3×4 faces + 2×2 sides) + 4 interior **beam** turrets (anti-spawn-camp);
-  reinforces the open per-bone TYPE work. Turrets don't respawn once destroyed.
+  one-step linear lead; damage only on a real hit. GUI-tested with the merge (a17df7b); balance via
+  `TURRET_DPS`/`MB_TURRET_ROUND_HIT_PAD`.
+- ✅ Layout: 16 MG turrets + 4 interior beam turrets per carrier, typed per mount; hangar turrets are
+  indestructible (spec); destroyed turrets stay dead until the next match.
 
 ---
 
@@ -168,8 +169,8 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   Health = `ship+0x3d8`, replicated by Ship UPDATE dirty `0x80` (the real server's wire).
   gs_stub sends `repl_update_ship_health` on every hit + while regenerating, and the
   create's config floats carry real maxHealth/regenRate (were AB values → 30 HP ships).
-  Patch 6 is OFF. Probe: `wdbg/cmds_hp3d8.txt`. Uncommitted at end of s58.
-- 🟡 **Turret + carrier health bars — wires implemented s59, NEEDS GUI TEST.** Turret:
+  Patch 6 is OFF. Probe: `wdbg/cmds_hp3d8.txt`.
+- ✅ **Turret + carrier health bars (s59/s60, GUI-confirmed, 4859963).** Turret:
   UPDATE dirty `0x01` f32 → `turret+0xf8` (sent on the spec scale: 10000 heavy / 20000
   hangar). Carrier: UPDATE dirty `0x01` zigzag-int → `carrier+0xd4`, max hardcoded
   30,000,000. Carrier Assault now has a carrier damage model: armed secondaries (torpedo
@@ -183,8 +184,9 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   world scale 2.0) for torpedo impact + turret line-of-sight. Open: asteroid meshes (rock
   field needs a server-side table), ship hulls still spheres. Facts: HEALTHBAR doc §s59/§s60.
 - 🟡 **Primary damage tuning.** Real per-bullet dmg = `POOL_DMG[widx]` from the burst's
-  weaponSpecIdx × `COMBAT_PRIMARY_SCALE=0.5` (wire's own f32 dmg is always 1.0). TTK
-  mamba ≈ 2 s sustained — hot; tune the scale.
+  weaponSpecIdx × `COMBAT_PRIMARY_SCALE=0.5` (wire's own f32 dmg is always 1.0), plus the spec's
+  health-scaling bonus for cannons / beams (s73, `_primary_damage`). TTK mamba ≈ 2 s sustained —
+  hot; tune the scale in play.
 - ✅ **Per-ship secondary weapons (s42).** Weapon spec jsons carry explicit `shot.poolID`;
   `SHIP_WEAPONS` maps each ship → its real secondary (pool/speed/lifetime/damage). Mamba
   fires rockets, bombers nukes, heavies tracking missiles. 🟡 remaining: cobra beam secondary
@@ -193,9 +195,9 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   = full spec damage), honour arming, blast with (R−d)/R falloff + hull line-of-sight; lock-on
   missiles home server-side with course UPDATEs. NEEDS GUI TEST (esp. missile turn rate
   `MB_MISSILE_TURN_HZ`, and whether clients glitch on shot UPDATEs).
-- 🟡 **Projectile despawn (s42).** Spent shots now destroyed via `[3][nid]` after the
-  weapon's `shotLifetime` — rockets clean. BUT the nuke torpedo lingers ~15 s after its
-  visual detonation (lifetime is 20 s): cap the TTL or destroy-on-detonate.
+- ✅ **Projectile despawn.** Spent shots are destroyed via `[3][nid]` after the weapon's
+  `shotLifetime` (s42); a torpedo that hits is detonated and removed at the impact (s59e
+  `_detonate_shot`), so the nuke no longer lingers.
 - ✅ **Win/score conditions** (s52/s69): CA carrier kill, CTF 10 captures, S&D 70 kills, otherwise the
   leader when the 15-minute clock runs out.
 
@@ -211,8 +213,8 @@ Persistent player identity and the XP / credits / He3 / upgrade loop.
   read. Per-player, persistent, starting CR 50000 / H3 5000, atomic `STORE.grant` + ledger.
 - 🟡 **Match results → stats/rewards.** `gs_stub._record_match` (on `_declare_winner`) writes
   match + per-player rows and rolls up matches/wins/losses (+CTF `flag_caps`) into lifetime
-  stats, surfaced as `UserTitleData`. ⬜ Rewards: pass a `rewards=` list to `match_end` once the
-  scoring formula is settled; kill/assist counters need Track A.
+  stats, surfaced as `UserTitleData`. ✅ Rewards: Cred = match score from the mode's scoring spec
+  (s63), incl. bounties and the minutes-remaining win bonus (s73). NEEDS GUI TEST with real players.
 - 🟡 **Ship upgrades (s70).** Not lost after all: the definitions are compiled into the client
   (`FUN_008e1260`: Engine, Boost, Fuel Tank, Fuel Pump, Shielding, Shield Regen, Magazine, Missile
   Fuel, Torpedo Fuel, Beam Range; every owned level adds 1/2/2/3/4 % to its stat, `FUN_00532a30`).
@@ -225,8 +227,9 @@ Persistent player identity and the XP / credits / He3 / upgrade loop.
   a purchase goes through, stats turn green, the ship is faster). Open: whether the missile /
   torpedo / beam mults change range or reload (server secondary sim unchanged); He-3 Cred boosts
   not built.
-- ⬜ **Unlocks / store.** Ships + items gated by progression. `_CATALOG` / `_INVENTORY` exist as
-  static lists; wire purchase (spend currency → grant item) + ownership checks.
+- 🟡 **Unlocks / store.** ✅ The purchase flow exists (s70: cart → `buy_item`, used by ship
+  upgrades). ⬜ Ships gated by progression: every ship is free to fly; which ships retail locked,
+  and at what price, is unknown.
 
 # Track C — Match lifecycle & robustness
 Make a session survive normal play.
@@ -266,7 +269,9 @@ Make a session survive normal play.
   0:00 with the leader winning (`MB_MATCH_SECS`, 0 = off).
 - 🟡 **N-player (>2) support.** Stub mostly parameterized (slots, remote ids, teams);
   verify 3–4 players, tube assignment, team balance.
-- ⬜ **Reconnect handling** (client drops and rejoins mid-match).
+- 🟡 **Reconnect handling.** A dropped client is cleaned up on the others (s42) and can log in and
+  join the running match again as a new connection; the match record adds their earlier counters
+  back (s72 `_match_leavers`). ⬜ Untested on hardware; the live Tab counters restart at 0.
 
 # Track D — Sync & feel polish
 - ✅ **Remote-ship motion sync (position + rotation).** Server-side snapshot interpolation:
@@ -327,10 +332,6 @@ Make a session survive normal play.
     `FUN_004269f0` → turret list `spec+0x84`). 20 mounts/carrier, carrier-local (X ±453,
     Y ±787, Z ±192); gov/pir share 16, differ on 4 hangar turrets' X. Baked into gs_stub
     as `CARRIER_TURRETS_GOV/_PIR` (net-ids 700..739). Awaiting visual confirm on the hull.
-  - Open: per-bone turret TYPE (all spawn TURRET_TYPE=0 now; real types via `FUN_004613c0`
-    in spawner `FUN_00460290`); per-bone barrel ORIENTATION (names encode dn/up/front/back);
-    wire turrets into combat (server-side damage apply `FUN_0056ade0` + op0/op1 death + a
-    serverProcessMessage for firing already exist).
 - 🟡 **Target dummies** (s66): bot players (`TARGET_DUMMIES`, `target_dummies.py`) — per carrier
   a parked Mamba, strafing Stingray and orbiting Rhino on the other team, 1200 u out; render,
   move, take all weapons (homing locks too), respawn after 6 s; turrets ignore them; no kill
@@ -342,14 +343,14 @@ Make a session survive normal play.
 ---
 
 ## Known technical anchors
-- Patches in `wdbg/patch_url_permanent.py` (rebuilds `mb_server.exe` from `.orig`: URL +
-  is_local normalize). VA→file `.text`: `file = VA - 0x400c00`.
+- Patches in `wdbg/patch_url_permanent.py` (rebuilds `mb_server.exe` from `.orig`; the full patch
+  list is in docs/ARCHITECTURE.md). VA→file `.text`: `file = VA - 0x400c00`.
 - Ship submsg dispatcher `FUN_005339f0`: sub0 state (`FUN_00533c10`), sub1 primary
   (`FUN_0042fbb0`), sub2 shot-event (`FUN_00535a90`).
 - Per-ship tick `FUN_00531590` → `FUN_00531350` integrator; remote/local gate = `ship+0x110`
   (= owner `+0x4a`); motion via interp ring + `0x294` dead-reckon buffer.
 - Teams: `carrier_idx → world+0xf8[idx]`. Net ids: self 1/5, remote players 2000+slot,
   remote ships 2100+slot, shots 1000+slot*100.
-- Economy/account hooks (`ubernet_stub.py`): `_VIRTUAL_CURRENCY`, `_INVENTORY`, `_CATALOG`,
-  Profile `CustomizationData` JSON store (`ubernet_profile.json`), `UserTitleData` (stats, empty).
-- Detailed session history in project memory (`project_moonbreakers.md`, s1–s26).
+- Accounts / economy: `src/mbdata.py` (SQLite `moonbreakers.db`, shared by ubernet_stub and every
+  gs_stub; design in `docs/design/PLAYER_DATA.md`).
+- Discovery logs per topic: `docs/sessions/` (index in its README).
