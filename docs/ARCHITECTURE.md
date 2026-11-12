@@ -313,6 +313,20 @@ time-to-hull ≥ spec `armingTime`, damage/detonation on an ETA timer (the clien
 `[4][shotNid]` is lifetime-only, never a collision report). Turret AI uses the same
 mesh for line-of-sight (`TURRET_LOS_MESH`).
 
+## 6b. The debug build's in-process dev harness (s60 — boots to main menu; in-match untested)
+
+`mb_debug.exe` links `roids::RoidsStandaloneGame` (ctor `FUN_0051fb00`, **zero callers**):
+one process = a real `roids::RoidsServer` (+`ServerUI`) + 8 `RoidsClientShell` views over an
+in-process fake UberNet (`StandaloneUberNetBackend`, no HTTP/TCP). `main` (`FUN_004d1e60`)
+only ever builds `RoidsSteamClientGame`; there is **no argv mode** — `standalone-build` /
+`standalone-server` are internal tags, and the only positional argv is the UberNet URL.
+`wdbg/patch_standalone.py` rewrites the ctor call in `main` (@0x4d22fe) →
+`mb_standalone.exe`; run with `./run_game.sh --exe mb_standalone.exe` (stubs not needed). The manifest entry for
+`/roids/standalone/catalog.json` must match the on-disk file (`wdbg/fix_manifest_entry.py`).
+Keys: **F3..F9 = client views, F10 = server view** (keycodes F1=0x100; the banner text is
+off by one). `FUN_00461070` is string-equals, not an init guard (s31 note was wrong).
+Full map + catalog of other debug bits: `docs/sessions/STANDALONE_HARNESS_2026-09-10.md`.
+
 ## 7. Debugging workflow
 
 - **winedbg in the SLR container**: `./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt` — feeds a
