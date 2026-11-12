@@ -22,8 +22,7 @@ against a client.
 - Shot-vs-shot collision `FUN_00557710`: a shot with `ignoreMissiles` (`+0x9a`) ignores other
   persistent shots; the hit only counts once the shot has armed.
 - Shot takeDamage `FUN_00558960` (server only): no health — **any** damage sends the op0 hit FX and
-  destroys the shot. If `shotSpec+0x99` is set (written where `damageType` is parsed; the
-  torpedoes) and the instigator is not the owner → `FUN_00478b60`: `player+0x80`++ (torpedo
+  destroys the shot. If `shotSpec+0x99` is set (spec key `awardsTorpedoKill`) and the instigator is not the owner → `FUN_00478b60`: `player+0x80`++ (torpedo
   kills) and the line `!LOC0106:%0% has taken out a torpedo!`.
 - So: torpedoes and tracking missiles die to one bullet; rockets cannot be shot at all.
 - gs_stub: `_hit_shot` ignores `ignore_bullets` shots, `MB_TORPEDO_HP` default 0 (one hit),

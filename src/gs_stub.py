@@ -423,6 +423,7 @@ def _load_ship_weapons(specs_dir=SPECS_DIR):
                     "turn": float(shot.get("rotationRate", 0.0)),     # s62: homing rad/server tick
                     "lock": bool(wd.get("requiresLockOn", False)),    # s62: fired at a lock target
                     "trigger": bool(shot.get("useTrigger", False)),   # s74: fire again = detonate
+                    "awards_kill": bool(shot.get("awardsTorpedoKill", False)),  # spec+0x99
                     "ignore_bullets": bool(shot.get("ignoreBullets", False)),  # s74: guns and
                     #   turret rounds pass through it (rockets) — spec+0x9b, FUN_00556b10
                     "count": int(w.get("weaponCount", 1)) * int(w.get("shots", 1)),
@@ -2267,8 +2268,8 @@ def _hit_shot(snid, shooter, dmg):
     _detonate_shot(snid)
     by = shooter.name if shooter is not None else "a turret"
     log(f"  [combat] {by} SHOT DOWN {w.get('name', 'shot')} nid={snid} (fired by {firer.name})")
-    if shooter is not None and shooter is not firer and w.get("dmgtype", "torpedo") == "torpedo":
-        _stat(shooter, "torpedo_kills")              # s63; retail counts torpedoes only (spec+0x99)
+    if shooter is not None and shooter is not firer and w.get("awards_kill", True):
+        _stat(shooter, "torpedo_kills")              # s63; retail: spec awardsTorpedoKill (+0x99)
         _toast("!LOC0106:%0% has taken out a torpedo!\n", shooter.name)
         _broadcast_scoreboard()
 
