@@ -143,11 +143,14 @@ SCORING_EVENTS = {           # counter name -> spec key
 }
 
 
+BOUNTY_COUNTER = "bounty"   # Cred, not an event count (highValueTargetList)
+
+
 def match_score(scoring: dict, counters: dict, won: bool, played: bool = True,
                 minutes_remaining: float = 0.0) -> int:
     """Score (= Cred) for one player from a scoring spec dict and event counters.
-    Unknown counters are ignored; missing spec keys count as 0. High-value-target
-    bounties (per-life streaks) are not modelled here."""
+    Unknown counters are ignored; missing spec keys count as 0. `bounty` is the Cred
+    already won by killing high-value targets (match_stats.bounty), added as is."""
     base = float(scoring.get("xpBase", 100.0))
     total = 0.0
     for name, key in SCORING_EVENTS.items():
@@ -159,7 +162,7 @@ def match_score(scoring: dict, counters: dict, won: bool, played: bool = True,
     if won:
         total += float(scoring.get("xpBonusForWinning", 0.0))
         total += float(scoring.get("xpBonusPerMinuteRemaining", 0.0)) * max(0.0, minutes_remaining)
-    return int(round(base * total))
+    return int(round(base * total)) + int(counters.get(BOUNTY_COUNTER, 0) or 0)
 
 
 # ── Rows ─────────────────────────────────────────────────────────────────────────

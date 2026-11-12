@@ -35,6 +35,7 @@ import engine_quat
 import lobby_vote
 import level_layout
 import upgrades
+import weapon_damage
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -485,10 +486,12 @@ def _load_pool_dmg(specs_dir=SPECS_DIR):
                 shot = json.load(f).get("shot", {})
             if "poolID" in shot:
                 table[int(shot["poolID"])] = float(shot.get("damage", 0.0))
+                POOL_BONUS[int(shot["poolID"])] = float(shot.get("bonusDamagePercent", 0.0))
         except Exception:
             pass
     print(f"[cfg] loaded dmg for {len(table)} shot pools")
     return table
+POOL_BONUS = {}     # {poolID: bonusDamagePercent} — ships take max(damage, health × this) per hit
 POOL_DMG = _load_pool_dmg()
 
 def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
@@ -1174,7 +1177,7 @@ PIRATE_CARRIER     = True
 # other right after launch instead of flying across the map every test. Bump back up
 # (e.g. 8000) for "real match" spacing.
 CARRIER_SEPARATION = 5000.0   # s48: proper match spacing — far enough that enemy carrier
-                              # turrets (TURRET_RANGE ~2200) can't spawn-camp the other team's
+                              # turrets (TURRET_RANGE 2500) can't spawn-camp the other team's
                               # launch point. Was 1000 for close-range combat confirmation.
 GOV_CARRIER_POS    = (-CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 0, left
 PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
@@ -1389,6 +1392,10 @@ PER_SHIP_WEAPONS = True       # use SHIP_WEAPONS (pool/speed/lifetime/damage fro
 COMBAT_SECONDARY_DMG_CAP = 2500.0  # clamp spec damage (torpedo = 2,000,000 raw "nuke" —
                               # cap still one-shots every fighter, which is its role, but
                               # keeps the number sane for logs/balance tweaks).
+PRIMARY_BONUS_DMG = os.environ.get("MB_PRIMARY_BONUS_DMG", "1") != "0"  # guns apply the shot
+                              # spec's bonusDamagePercent to ships like retail takeDamage
+                              # (weapon_damage.py): cannons / beams scale with the target's
+                              # health, machine guns stay flat. 0 = flat damage for every gun.
 COMBAT_PRIMARY_SCALE = 0.5    # primary dmg per fire-MESSAGE = spec_dmg * weaponCount *
                               # this. The client streams several hit msgs/sec while the
                               # trigger is held on-target; 0.5 approximates per-bullet
@@ -1661,7 +1668,9 @@ TURRET_FIRE           = True
 TURRET_AIM_TARGET    = True     # send the dirty&0x10 target REF (repl_turret_target). Doesn't drive
                                 # the barrel (aim is +0x10c), but it's part of the full retail fire
                                 # state the client tick reads when firing (turret+0x14c). Per-recipient.
-TURRET_RANGE         = 2000.0   # heavy/MG engage radius (world units); < CARRIER_SEPARATION
+TURRET_RANGE         = float(os.environ.get("MB_TURRET_RANGE", "0"))   # heavy/MG engage radius
+                                # (world units); 0 = the MG round's reach from its weapon spec
+                                # (speed × lifetime = 2500 u; set below). < CARRIER_SEPARATION
 TURRET_RANGE_HANGAR  = 600.0    # interior/hangar LASER engage radius — SHORT (close-in defense,
                                 # high dmg up close, doesn't reach out across the map)
 # s50: LINE-OF-SIGHT gate. A turret physically can't aim through its own hull, so it only engages
@@ -1757,6 +1766,8 @@ def _load_turret_weapons(specs_dir=SPECS_DIR):
             print(f"[cfg] turret weapon {fname}: {e} (default)")
     return out
 TURRET_WEAPONS = _load_turret_weapons()
+if TURRET_RANGE <= 0:
+    TURRET_RANGE = TURRET_WEAPONS[TURRET_TYPE_HEAVY]["speed"] * TURRET_WEAPONS[TURRET_TYPE_HEAVY]["life"]
 
 def _load_ship_hit_radii(specs_dir=SPECS_DIR):
     """{config.ID: hull radius (world u)} from each ship spec's collision .papa: the farthest vertex
@@ -2289,6 +2300,7 @@ class ClientState:
         self.synced = False
         self.captures = 0          # CTF: flags this player personally carried home (Tab scoreboard)
         self.stats = {}            # s63: match counters (mbdata.SCORING_EVENTS names + "deaths")
+        self.life_score0 = 0       # live score when the current life began (bounty tiers)
         self.life_gen = 0          # s64: bumped by a rematch reset; stale launch/respawn timers bail
         self.chat_t = 0.0          # s65: last relayed chat line (retail 0.5 s rate limit)
         self.is_dummy = False      # s66: server-side target dummy (TARGET_DUMMIES)
@@ -3246,6 +3258,22 @@ def _health_tick(now):
             continue
         _send_health(cl, now)
 
+def _primary_damage(cl, burst, target_hp=None):
+    """Damage of one PRIMARY hit message from `cl`. The burst's f32 dmg arrives as 1.0 (the
+    client leaves it for the server), so each bullet is POOL_DMG[its weaponSpecIdx] ×
+    COMBAT_PRIMARY_SCALE; a misparsed / unknown-pool burst falls back to the shooter's primary
+    spec. target_hp = the hit SHIP's health: its bullets then follow the retail takeDamage bonus
+    rule (PRIMARY_BONUS_DMG). Turrets and shots pass None (flat)."""
+    base = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) * COMBAT_PRIMARY_SCALE if burst else 0.0
+    if not (0.0 < base <= 2000.0):
+        prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") if PER_SHIP_WEAPONS else None
+        return (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) if prim else COMBAT_PRIMARY_DMG
+    if target_hp is None or not PRIMARY_BONUS_DMG:
+        return base
+    return weapon_damage.burst_damage(
+        [(POOL_DMG.get(bl[1], 0.0), POOL_BONUS.get(bl[1], 0.0)) for bl in burst],
+        target_hp, COMBAT_PRIMARY_SCALE)
+
 def apply_damage(victim, dmg, impact, attacker=None):
     """Server-authoritative damage (Track A). Subtract victim HP, replicate the hit to the
     victim's client (op3 = FX + damage numbers, on its own ship nid 5) and to every other
@@ -3422,6 +3450,9 @@ def _ship_pos(c):
 # within 30 s of its death = kill, the one before = assist).
 SCOREBOARD_TOAST = os.environ.get("MB_SCOREBOARD_TOAST", "0") != "0"   # s52 GUI test: MCO op1 is the
                                 # centre-screen toast feed, NOT the Tab table -> off by default
+BOUNTIES = os.environ.get("MB_BOUNTIES", "1") != "0"   # high-value-target bounty: killing a player
+                                # who scored 500 / 800 / 1500 in one life pays 250 / 500 / 1000 Cred
+                                # (scoring spec highValueTargetList). Server-side score + Cred only.
 _kill_log = match_stats.DamageLog()
 _kill_log_lock = threading.Lock()
 
@@ -3441,9 +3472,17 @@ def _credit_death(victim):
         killer, assist = _kill_log.credit(victim, time.monotonic())
     if victim.is_dummy and not DUMMY_CREDIT:
         return                                   # s66: practice kills don't touch stats / Cred
+    life_score = _live_score(victim) - victim.life_score0
     _stat(victim, "deaths")
     _stat(killer, "kills")
     _stat(assist, "assists")
+    if killer is not None and BOUNTIES:
+        cred = match_stats.bounty(SCORING_SPEC, life_score)
+        if cred:
+            _stat(killer, mbdata.BOUNTY_COUNTER, cred)
+            log(f"  [stats] bounty: {killer.name} +{cred} for {victim.name} "
+                f"({life_score} score in one life)")
+    victim.life_score0 = _live_score(victim)     # the next life starts counting here
     if killer is not None and any(fr.state == "carried" and fr.carrier is victim
                                   for fr in _flags_rt.values()):
         _stat(killer, "flag_kills")
@@ -4051,7 +4090,7 @@ def _reset_world_for_rematch():
                 log(f"  [rematch] destroy own ship -> {c.name} failed: {e}")
             _broadcast_others(c, repl_destroy(c.rship))
         c.hp, c.hp_synced, c.last_damage_t = c.max_hp, None, 0.0
-        c.stats, c.captures = {}, 0
+        c.stats, c.captures, c.life_score0 = {}, 0, 0
         with c.samples_lock:
             c.samples.clear()
     # projectiles in flight
@@ -4101,13 +4140,16 @@ def _declare_winner(team, reason="win"):
     winner=team (svarint -> world+0x10c[team]). The MCO state-change fires the client's
     match-end UI transition (W+0x104 vtable[0x2c]). s72: returns False (and does nothing) when the
     match was already won; reason = match.end_reason (win | timeout | admin)."""
-    global _match_over, _phase, _match_start_t
+    global _match_over, _phase, _match_start_t, _match_mins_left
     with _winner_lock:
         if _match_over:
             return False
         _match_over = True
     with _lobby_lock:
+        started = _match_start_t
         _match_start_t = None                    # s69: the match clock stops
+    _match_mins_left = (max(0.0, MATCH_SECS - (time.monotonic() - started)) / 60.0
+                        if reason == "win" and MATCH_SECS > 0 and started is not None else 0.0)
     if REMATCH:
         with _lobby_lock:
             _phase = PHASE_POST                  # s68: no Ready/veto until the next lobby
@@ -4142,6 +4184,8 @@ MODE_CODES = {MODE_CARRIER_ASSAULT: "CA", MODE_SEARCH_AND_DESTROY: "SaD", MODE_C
 MATCH_REGION = f"gs:{GAMESERVER_PORT}"
 _match_id = None               # DB row of the running match
 _match_leavers = {}            # player_id -> {"team", "ship", "stats"} of players who left it
+_match_mins_left = 0.0         # match clock left when the winner was declared (scoring spec
+                               # xpBonusPerMinuteRemaining, winners only; 0 on a timeout)
 
 def _mode_code(mode):
     return MODE_CODES.get(mode, str(mode))
@@ -4183,8 +4227,10 @@ def _abandon_match_record(reason="abandoned"):
         _record_match(None, reason, pay=False)
 
 def _match_line(pid, team, ship, stats, won, left=False):
-    counters = {k: v for k, v in stats.items() if k in mbdata.SCORING_EVENTS}
-    score = mbdata.match_score(SCORING_SPEC, counters, won and not left, played=not left)
+    counters = {k: v for k, v in stats.items()
+                if k in mbdata.SCORING_EVENTS or k == mbdata.BOUNTY_COUNTER}
+    score = mbdata.match_score(SCORING_SPEC, counters, won and not left, played=not left,
+                               minutes_remaining=_match_mins_left)
     extra = {k: v for k, v in counters.items() if k not in ("kills", "assists")}
     if left:
         extra["left_early"] = 1
@@ -5010,15 +5056,7 @@ def handle(conn, addr):
                     _tnid = None
             if _tnid in TURRETS and _tturop == 0x02:
                 tnid = _tnid
-                burst = parse_primary_burst(data, tnid, op=0x02)
-                bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
-                       * COMBAT_PRIMARY_SCALE if burst else 0.0
-                if not (0.0 < bdmg <= 2000.0):
-                    prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
-                           if PER_SHIP_WEAPONS else None
-                    bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
-                           if prim else COMBAT_PRIMARY_DMG
-                _hit_turret(tnid, cl, bdmg)
+                _hit_turret(tnid, cl, _primary_damage(cl, parse_primary_burst(data, tnid, op=0x02)))
                 continue
             # s59d: gun hits on a live SHOT — [2][shotNid][00][burst] (NetPersistentShot::
             # serverProcessMessage op0 -> the same FUN_0042fbb0 burst handler). Shoot-down.
@@ -5026,33 +5064,19 @@ def handle(conn, addr):
                 with _live_shots_lock:
                     is_live = _tnid in _live_shots
                 if is_live:
-                    burst = parse_primary_burst(data, _tnid, op=0x00)
-                    bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
-                           * COMBAT_PRIMARY_SCALE if burst else 0.0
-                    if not (0.0 < bdmg <= 2000.0):
-                        prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
-                               if PER_SHIP_WEAPONS else None
-                        bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
-                               if prim else COMBAT_PRIMARY_DMG
-                    _hit_shot(_tnid, cl, bdmg)
+                    _hit_shot(_tnid, cl,
+                              _primary_damage(cl, parse_primary_burst(data, _tnid, op=0x00)))
                     continue
 
             if COMBAT_ENABLED and len(data) >= 3 and data[0] == 0x02 and data[2] == 0x01:
-                # s42b: the burst's f32 dmg arrives as 1.0 (client leaves it for the server) —
-                # real per-bullet damage = POOL_DMG[widx] (weapon spec by the burst's own
+                # s42b: real per-bullet damage = POOL_DMG[widx] (weapon spec by the burst's own
                 # weaponSpecIdx), scaled for the high msg rate (~20 hit-msgs/s on-target).
                 burst = parse_primary_burst(data, data[1])
-                bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
-                       * COMBAT_PRIMARY_SCALE if burst else 0.0
-                if not (0.0 < bdmg <= 2000.0):         # misparse/unknown-pool fallback
-                    prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
-                           if PER_SHIP_WEAPONS else None
-                    bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
-                           if prim else COMBAT_PRIMARY_DMG
                 with _clients_lock:
                     victim = next((c for c in _clients if c.rship == data[1] and c is not cl
                                    and c.alive and c.deployed), None)
                 if victim is not None:
+                    bdmg = _primary_damage(cl, burst, target_hp=victim.hp)
                     # (s44: the gun fire the victim SEES is driven by the firing-state relay
                     # in the transform emitter — MP_FIRE_RELAY; this is purely damage adjud.)
                     apply_damage(victim, bdmg, victim.last_pos or (0.0, 0.0, 0.0),

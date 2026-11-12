@@ -426,6 +426,10 @@ class MatchScore(unittest.TestCase):
     def test_empty_spec(self):
         self.assertEqual(mbdata.match_score({}, {"kills": 5}, won=True), 0)
 
+    def test_bounty_cred_is_added_as_is(self):
+        s = mbdata.match_score(self.CTF, {"kills": 2, "bounty": 250}, won=False, played=False)
+        self.assertEqual(s, 100 + 250)
+
 
 class ShipProgress(unittest.TestCase):
     def test_roundtrip(self):

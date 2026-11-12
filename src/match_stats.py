@@ -51,6 +51,19 @@ class DamageLog:
             log.pop(who, None)
 
 
+def bounty(scoring, life_score):
+    """Cred for killing a high-value target: a player who scored `life_score` in the life that
+    just ended. Scoring spec `highValueTargetList` tiers are multiples of xpBase (500 / 800 / 1500
+    score in one life -> 250 / 500 / 1000, the community guide's bounty figures); the highest
+    tier reached pays."""
+    base = float(scoring.get("xpBase", 100.0))
+    best = 0.0
+    for tier in scoring.get("highValueTargetList") or ():
+        if life_score >= float(tier.get("xpThreshold", 0.0)) * base:
+            best = max(best, float(tier.get("xpBounty", 0.0)))
+    return int(round(best * base))
+
+
 def scoreboard_rows(players, ctf):
     """Tab rows for [(name, team, stats, score)], grouped by team then best score first."""
     rows = []
