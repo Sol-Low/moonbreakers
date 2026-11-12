@@ -266,7 +266,13 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one
   **asserts/crashes the client**, e.g. machine-gun poolID 0) vs `networked`
   (rocket 20/21, torpedoes — safe). Tracers disabled for this reason.
-- Open: damage balance, rocket remote detonation, turret target priority. See ROADMAP.
+- Retail rules decoded s74 (docs/sessions/RETAIL_RULES_2026-11-12.md): rocket trigger = Player msg
+  type 7 → newest armed `useTrigger` shot blasts in place; any hit destroys a torpedo / missile,
+  bullets pass through rockets (`ignoreBullets`); turrets take the nearest enemy Targetable (ships
+  and shots); Player dirty 0x80 = bounty on head, 0x100 = bounties collected, 0x200 = has flag
+  (the client slows a flag carrier itself); MCO op1 = any retail `!LOCnnnn:` event line + args
+  (`repl_mco_toast`); level factories → `level_layout.RETAIL_RECIPES`.
+- Open: damage balance, per-level carrier placement. See ROADMAP.
 
 ## 6. Key binary anchors (most-reused)
 

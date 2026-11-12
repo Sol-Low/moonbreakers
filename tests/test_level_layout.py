@@ -21,11 +21,11 @@ LEVELS = {                                                  # gs_stub LEVEL_ROCK
 
 class Bands(unittest.TestCase):
     def test_alternate_and_never_overlap_other_ids(self):
-        self.assertEqual([ll.nid_band(g) for g in range(4)], [200, 6000, 200, 6000])
-        self.assertEqual((ll.other_band(200), ll.other_band(6000)), (6000, 200))
         low, high = ll.ROCK_NID_BANDS
-        self.assertLessEqual(low + ll.ROCK_NID_CAPACITY, 600)          # tracers start at 600
-        self.assertGreaterEqual(high, 6000)                            # turret shots end at 5999
+        self.assertEqual([ll.nid_band(g) for g in range(4)], [low, high, low, high])
+        self.assertEqual((ll.other_band(low), ll.other_band(high)), (high, low))
+        self.assertGreaterEqual(low, 6000)                             # turret shots end at 5999
+        self.assertLessEqual(low + ll.ROCK_NID_CAPACITY, high)         # the bands don't overlap
 
     def test_swap_uses_disjoint_nids(self):
         for key, params in LEVELS.items():
@@ -78,6 +78,56 @@ class Layouts(unittest.TestCase):
         self.assertGreater(math.dist(pos, CARRIERS[0]), 1200.0)
         self.assertFalse(ll.clear_of_carriers(pos, ll.ROCK_RADIUS[6], CARRIERS))
         self.assertTrue(ll.clear_of_carriers((0.0, 3500.0, 0.0), ll.ROCK_RADIUS[1], CARRIERS))
+
+
+class RetailRecipes(unittest.TestCase):
+    """s74: the shipped level factories (FUN_0045f6e0 / FUN_0045fb20 / FUN_0045ce80)."""
+
+    def test_unknown_level_has_no_recipe(self):
+        self.assertIsNone(ll.retail_rock_layout("nope", CARRIERS, 6000))
+
+    def test_recipe_sizes_match_the_binary(self):
+        def total(key):
+            return sum(s[1] if s[0] == "batch" else s[5] if s[0] == "ring" else 1
+                       for s in ll.RETAIL_RECIPES[key]["steps"])
+        self.assertEqual((total("rock-field"), total("broadsides"), total("broken-moon")),
+                         (275, 502, 1 + 60 + 40 + 14 * 19))
+
+    def test_rock_types_per_level(self):
+        sels = {key: {r[1] for r in ll.retail_rock_layout(key, CARRIERS, 6000)}
+                for key in ll.RETAIL_RECIPES}
+        self.assertEqual(sels["rock-field"], {4, 5, 6})                # medium + large, no moon
+        self.assertEqual(sels["broadsides"], {1, 2, 3, 4, 5, 6})
+        self.assertIn(0, sels["broken-moon"])                          # the moon itself
+
+    def test_every_rock_clears_the_carriers_and_fits_the_band(self):
+        for key in ll.RETAIL_RECIPES:
+            rocks = ll.retail_rock_layout(key, CARRIERS, 6000)
+            self.assertGreater(len(rocks), 150, key)
+            self.assertLessEqual(len(rocks), ll.ROCK_NID_CAPACITY, key)
+            self.assertEqual([r[0] for r in rocks], list(range(6000, 6000 + len(rocks))))
+            for _, sel, pos, quat, spin in rocks:
+                self.assertTrue(ll.clear_of_carriers(pos, ll.ROCK_RADIUS[sel], CARRIERS), key)
+                self.assertAlmostEqual(math.sqrt(sum(c * c for c in quat)), 1.0, places=6)
+
+    def test_deterministic(self):
+        for key in ll.RETAIL_RECIPES:
+            self.assertEqual(ll.retail_rock_layout(key, CARRIERS, 6000),
+                             ll.retail_rock_layout(key, CARRIERS, 6000))
+
+    def test_frames_put_the_retail_carrier_axis_on_x(self):
+        place = ll.RETAIL_RECIPES["rock-field"]["place"]
+        for got, want in zip(place((0.0, 4000.0, 0.0)), (-4000.0, 0.0, 0.0)):
+            self.assertAlmostEqual(got, want, places=6)
+        place = ll.RETAIL_RECIPES["broadsides"]["place"]               # exactly gs_stub's spacing
+        for got, want in zip(place((-1500.0, 2000.0, 0.0)), CARRIERS[0]):
+            self.assertAlmostEqual(got, want, places=6)
+
+    def test_broken_moon_keeps_its_moon_clear_of_both_carriers(self):
+        moon = [r for r in ll.retail_rock_layout("broken-moon", CARRIERS, 6000) if r[1] == 0]
+        self.assertEqual(len(moon), 1)
+        for c in CARRIERS:
+            self.assertGreater(math.dist(moon[0][2], c), ll.ROCK_RADIUS[0] + ll.HULL_CLEARANCE)
 
 
 if __name__ == "__main__":

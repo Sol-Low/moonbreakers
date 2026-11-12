@@ -422,6 +422,9 @@ def _load_ship_weapons(specs_dir=SPECS_DIR):
                     #   max(damage, current hp × this) per hit (Ship takeDamage FUN_00533fd0)
                     "turn": float(shot.get("rotationRate", 0.0)),     # s62: homing rad/server tick
                     "lock": bool(wd.get("requiresLockOn", False)),    # s62: fired at a lock target
+                    "trigger": bool(shot.get("useTrigger", False)),   # s74: fire again = detonate
+                    "ignore_bullets": bool(shot.get("ignoreBullets", False)),  # s74: guns and
+                    #   turret rounds pass through it (rockets) — spec+0x9b, FUN_00556b10
                     "count": int(w.get("weaponCount", 1)) * int(w.get("shots", 1)),
                 })
             table[sid] = {"primary": slots[0],
@@ -1135,6 +1138,26 @@ def repl_player_stats(player_nid, values):
         p += vle(max(0, int(v)))
     return p
 
+def repl_mco_toast(fmt, *args):
+    """The retail centre-screen event line: MCO op1 = a localized format string ("!LOCnnnn:text
+    with %0% %1%") + its arguments, substituted client-side (server FUN_0046e0a0 -> client
+    FUN_00421370)."""
+    return repl_mco_scoreboard([str(a) for a in args], fmt)
+
+def repl_player_bounty(player_nid, cred):
+    """Player UPDATE dirty 0x80: varint -> player+0xa4, the bounty on that player's head (HUD
+    marker "BOUNTY nCR"). Server dirty builder FUN_0047ce50, Deserialize 0x479c50."""
+    return vle(1) + vle(player_nid) + vle(0x80) + vle(max(0, int(cred)))
+
+def repl_player_bounty_collected(player_nid, cred):
+    """Player UPDATE dirty 0x100: varint -> player+0xac, the bounties that player collected."""
+    return vle(1) + vle(player_nid) + vle(0x100) + vle(max(0, int(cred)))
+
+def repl_player_has_flag(player_nid, has):
+    """Player UPDATE dirty 0x200: bool -> player+0xd0 = carrying a flag. The client's own flight
+    model then caps the ship's top speed at 80 + 0.2 x (maxSpeed - 80) (FUN_005364d0)."""
+    return vle(1) + vle(player_nid) + vle(0x200) + bytes([1 if has else 0])
+
 # Object type IDs (createObject factory roidsworld.cpp FUN_00494ad0):
 #   0=MCO  1=Player  2=Rock  3=Carrier  4=Ship  5=Shot  6=Turret  7=Flag  8=Skybox
 OBJ_MCO, OBJ_PLAYER, OBJ_ROCK, OBJ_CARRIER = 0, 1, 2, 3
@@ -1197,7 +1220,7 @@ PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
 #   vertically-thin SLAB (~±4000-7500 horizontal, ~±75 vertical) + 2 large features.
 # We mirror that: a thin asteroid slab (NO moons mixed in) + a few distant moons.
 ASTEROID_FIELD   = True
-NID_ROCK_BASE    = 200   # rock net_ids 200.. (above shots @100..)
+NID_ROCK_BASE    = level_layout.ROCK_NID_BANDS[0]   # rock net_ids (s74: 6000.. / 7000..)
 ASTEROID_COUNT   = 200   # asteroids in the slab (real rock-field ≈ 275)
 # Per-axis half-extents of the slab. +Z is "up", so the belt plane is wide in X/Y and
 # THIN in Z (flattened vertically). Mirrors the real rock-field box: wide horizontal,
@@ -1623,7 +1646,9 @@ CARRIER_HIT_AT_ETA = os.environ.get("MB_CARRIER_HIT_AT_ETA", "1") != "0"
 # FUN_00558e80) plays the destruction FX; then [3][nid] removes the model.
 SHOT_DESPAWN_AT_ETA = os.environ.get("MB_SHOT_DESPAWN_AT_ETA", "1") != "0"
 TORPEDO_SHOOTDOWN   = os.environ.get("MB_TORPEDO_SHOOTDOWN", "1") != "0"
-TORPEDO_HP          = float(os.environ.get("MB_TORPEDO_HP", "150"))   # gun damage to kill one
+TORPEDO_HP          = float(os.environ.get("MB_TORPEDO_HP", "0"))   # s74: 0 = retail, any hit
+                                # destroys a torpedo or missile (shot takeDamage FUN_00558960 has
+                                # no health); >0 = gun damage to kill one
 SHOT_REMOVE_DELAY   = float(os.environ.get("MB_SHOT_REMOVE_DELAY", "0.1"))  # s after the op1
                                 # detonation FX before [3][nid] removes the model (was 0.5 ->
                                 # visible lag between the explosion and the torpedo vanishing)
@@ -1671,6 +1696,9 @@ TURRET_AIM_TARGET    = True     # send the dirty&0x10 target REF (repl_turret_ta
 TURRET_RANGE         = float(os.environ.get("MB_TURRET_RANGE", "0"))   # heavy/MG engage radius
                                 # (world units); 0 = the MG round's reach from its weapon spec
                                 # (speed × lifetime = 2500 u; set below). < CARRIER_SEPARATION
+TURRET_TARGET_SHOTS  = os.environ.get("MB_TURRET_TARGET_SHOTS", "1") != "0"   # s74: turrets also
+                                # engage enemy rockets / missiles / torpedoes when one is nearer
+                                # than any ship (retail); 0 = ships only
 TURRET_RANGE_HANGAR  = 600.0    # interior/hangar LASER engage radius — SHORT (close-in defense,
                                 # high dmg up close, doesn't reach out across the map)
 # s50: LINE-OF-SIGHT gate. A turret physically can't aim through its own hull, so it only engages
@@ -2219,22 +2247,30 @@ def _hit_shot(snid, shooter, dmg):
     op1 destruction FX on every client, cancel any queued carrier damage, remove the model."""
     if not TORPEDO_SHOOTDOWN:
         return
+    with _sec_lock:
+        info = _sec_info.get(snid)
+    w = info["weapon"] if info else {}
+    if w.get("ignore_bullets"):
+        return                                       # s74: bullets pass through rockets
     with _live_shots_lock:
         if snid not in _live_shots:
             return
         firer = _live_shots[snid]
         prev = _shot_hp.get(snid, TORPEDO_HP)
-        if prev <= 0.0:
+        if prev < 0.0:
             return                                   # already killed; model removal pending
         hp = prev - dmg
-        _shot_hp[snid] = min(hp, 0.0) if hp <= 0.0 else hp
+        _shot_hp[snid] = -1.0 if hp <= 0.0 else hp
         if hp > 0.0:
             return
         _pending_carrier.pop(snid, None)
     _detonate_shot(snid)
-    log(f"  [combat] {shooter.name} SHOT DOWN torpedo nid={snid} (fired by {firer.name})")
-    _stat(shooter, "torpedo_kills")                  # s63
-    _broadcast_scoreboard()
+    by = shooter.name if shooter is not None else "a turret"
+    log(f"  [combat] {by} SHOT DOWN {w.get('name', 'shot')} nid={snid} (fired by {firer.name})")
+    if shooter is not None and shooter is not firer and w.get("dmgtype", "torpedo") == "torpedo":
+        _stat(shooter, "torpedo_kills")              # s63; retail counts torpedoes only (spec+0x99)
+        _toast("!LOC0106:%0% has taken out a torpedo!\n", shooter.name)
+        _broadcast_scoreboard()
 
 _used_slots = set()                # slots currently in use; reused on disconnect so two
                                    # players always get slot0+slot1 -> gov+pirate (the slot
@@ -2301,6 +2337,9 @@ class ClientState:
         self.captures = 0          # CTF: flags this player personally carried home (Tab scoreboard)
         self.stats = {}            # s63: match counters (mbdata.SCORING_EVENTS names + "deaths")
         self.life_score0 = 0       # live score when the current life began (bounty tiers)
+        self.bounty = 0            # s74: Cred on this player's head (player+0xa4, dirty 0x80)
+        self.last_shot_nid = None  # s74: newest secondary (rocket remote detonation)
+        self.has_flag = False      # s74: carrying a CTF flag (player+0xd0, dirty 0x200)
         self.life_gen = 0          # s64: bumped by a rematch reset; stale launch/respawn timers bail
         self.chat_t = 0.0          # s65: last relayed chat line (retail 0.5 s rate limit)
         self.is_dummy = False      # s66: server-side target dummy (TARGET_DUMMIES)
@@ -2696,7 +2735,8 @@ def _turret_ai_loop():
                        and (c.last_render_pos or c.last_pos)
                        and (now - c.deploy_t) >= TURRET_SPAWN_GRACE     # respawn grace
                        and not c.is_dummy]                              # s66
-        if not players:
+        shots = _turret_shot_targets()             # s74: enemy secondaries are targets too
+        if not players and not shots:
             # No targets: cease fire on any turret still firing (don't leave +0x170 stuck on).
             _turret_aim_dir.clear()
             if TURRET_FIRE:
@@ -2717,54 +2757,71 @@ def _turret_ai_loop():
             outward = t.get("outward")
             fov_cos = t["fov_cos"]
             trange = t["range"]
+            def in_sight(pos, d):
+                if TURRET_LOS and outward and d > 1e-3:
+                    # facing/LOS: target must be in the mount's forward cone (else hull blocks).
+                    dirx = ((pos[0]-tpos[0])/d, (pos[1]-tpos[1])/d, (pos[2]-tpos[2])/d)
+                    if (dirx[0]*outward[0] + dirx[1]*outward[1] + dirx[2]*outward[2]) < fov_cos:
+                        return False               # outside the engage cone -> no line of sight
+                if TURRET_LOS_MESH and _carrier_meshes:
+                    # s60: the turret's own hull (real collision mesh) must not be in the way.
+                    own_nid = NID_CARRIER if fac == 0 else NID_CARRIER2
+                    mesh = _carrier_meshes.get(own_nid)
+                    if mesh is not None and mesh.segment_blocked(tpos, pos, skip_near=TURRET_LOS_SKIP):
+                        return False               # hull between mount and target
+                return True
             for c in players:
                 if c.carrier_idx == fac:           # same team -> friendly
                     continue
                 ppos = c.last_render_pos or c.last_pos
                 d = math.dist(tpos, ppos)
-                if d > trange:
+                if d > trange or not in_sight(ppos, d):
                     continue
-                if TURRET_LOS and outward and d > 1e-3:
-                    # facing/LOS: player must be in the mount's forward cone (else hull blocks).
-                    dirx = ((ppos[0]-tpos[0])/d, (ppos[1]-tpos[1])/d, (ppos[2]-tpos[2])/d)
-                    if (dirx[0]*outward[0] + dirx[1]*outward[1] + dirx[2]*outward[2]) < fov_cos:
-                        continue                   # outside the engage cone -> no line of sight
-                if TURRET_LOS_MESH and _carrier_meshes:
-                    # s60: the turret's own hull (real collision mesh) must not be in the way.
-                    own_nid = NID_CARRIER if fac == 0 else NID_CARRIER2
-                    mesh = _carrier_meshes.get(own_nid)
-                    if mesh is not None and mesh.segment_blocked(tpos, ppos, skip_near=TURRET_LOS_SKIP):
-                        continue                   # hull between mount and player
                 if best_d is None or d < best_d:
                     best_d, best, best_pos = d, c, ppos
+            # s74: the retail AI (turret tick FUN_005693c0) takes the NEAREST enemy Targetable it
+            # can see — ships and secondaries alike — so a rocket fired ahead draws the fire.
+            best_shot = None
+            for snid, steam, spos, svel in shots:
+                if steam == fac:
+                    continue
+                d = math.dist(tpos, spos)
+                if d > trange or (best_d is not None and d >= best_d) or not in_sight(spos, d):
+                    continue
+                best_d, best, best_pos, best_shot = d, None, spos, (snid, svel)
+            found = best is not None or best_shot is not None
             aim_pos = None
-            if best is not None:
+            if found:
                 aim_pos = best_pos
                 if TURRET_LEAD:
                     # s61: lead the target like the retail AI. The client's own rounds fly down
                     # this barrel, so the visible bullets go where the simulated ones do.
-                    aim_pos = turret_ballistics.lead_point(tpos, best_pos, _ship_vel(best),
-                                                           TURRET_WEAPONS[t["type"]]["speed"])
+                    aim_pos = turret_ballistics.lead_point(
+                        tpos, best_pos, _ship_vel(best) if best is not None else best_shot[1],
+                        TURRET_WEAPONS[t["type"]]["speed"])
             aim_dir = turret_ballistics.direction(tpos, aim_pos) if aim_pos is not None else None
             if aim_dir is None:
                 _turret_aim_dir.pop(tnid, None)
             else:
                 _turret_aim_dir[tnid] = aim_dir
-            if TURRET_AIM and best is not None:
+            if TURRET_AIM and found:
                 # Swing the model to face the victim by streaming its orientation (+0x10c) every
                 # tick (fast => smooth track; world-space => broadcast; client slerps between).
                 _broadcast_all(repl_turret_orient(
                     tnid, _aim_quat(tpos, aim_pos, world_up=t.get("world_up"))))
                 if TURRET_AIM_TARGET:   # also set the target ref (per-recipient) — full fire state
-                    cur_key = best.rship
+                    cur_key = best.rship if best is not None else ("shot", best_shot[0])
                     if _turret_target.get(tnid) != cur_key:
                         _turret_target[tnid] = cur_key
-                        send_msg(best.conn, repl_turret_target(tnid, NID_SHIP))
-                        _broadcast_others(best, repl_turret_target(tnid, best.rship))
+                        if best is None:           # a shot has the same net id on every client
+                            _broadcast_all(repl_turret_target(tnid, best_shot[0]))
+                        else:
+                            send_msg(best.conn, repl_turret_target(tnid, NID_SHIP))
+                            _broadcast_others(best, repl_turret_target(tnid, best.rship))
             if TURRET_FIRE:
                 # Drive the client's own weapon tick: +0x170=1 while a target is in range makes the
                 # turret auto-fire its real weapon locally (MG/beam) at its cooldown. Edge-triggered.
-                want = best is not None
+                want = found
                 if _turret_firing.get(tnid, False) != want:
                     _turret_firing[tnid] = want
                     _broadcast_all(repl_turret_fireflag(tnid, want))
@@ -2806,6 +2863,17 @@ def _turret_ai_loop():
 
 # ── s61: turret projectile sim (see TURRET_PROJECTILES) ──────────────────────────────────
 _turret_rounds = turret_ballistics.RoundSim()   # owned by _turret_round_loop only
+
+def _turret_shot_targets(hittable=False):
+    """Live secondaries the turrets can see: [(nid, team, pos, vel)], or with hittable=True the
+    ones a round can hit [(nid, team, pos, vel, radius)] (not the bullet-proof rockets)."""
+    if not (TURRET_TARGET_SHOTS and SECONDARY_SIM):
+        return []
+    with _sec_lock:
+        if hittable:
+            return [(nid, sh.team, sh.pos, sh.vel, sh.radius) for nid, sh in _sec_sim.shots.items()
+                    if nid in _sec_info and not _sec_info[nid]["weapon"].get("ignore_bullets")]
+        return [(nid, sh.team, sh.pos, sh.vel) for nid, sh in _sec_sim.shots.items()]
 
 def _ship_vel(c):
     """World velocity of c's ship from its recent state samples (lead + the swept hit test)."""
@@ -2877,7 +2945,14 @@ def _turret_round_loop():
                            and (now - c.deploy_t) >= TURRET_SPAWN_GRACE and not c.is_dummy]
             targets = [(c, c.carrier_idx, _ship_pos(c), _ship_vel(c), _ship_hit_radius(c))
                        for c in victims]
+            # s74: rounds also hit enemy torpedoes / missiles (any hit destroys one); rockets
+            # ignore bullets, so they soak up the fire untouched
+            targets += [(("shot", snid), team, pos, vel, radius + TURRET_ROUND_HIT_PAD)
+                        for snid, team, pos, vel, radius in _turret_shot_targets(hittable=True)]
             for c, _tnid, dmg, impact in _turret_rounds.step(dt, targets):
+                if isinstance(c, tuple):
+                    _hit_shot(c[1], None, max(dmg, TORPEDO_HP))
+                    continue
                 hit = pending.setdefault(c, [0.0, impact, 0])
                 hit[0] += dmg
                 hit[1] = impact
@@ -2922,6 +2997,8 @@ MISSILE_TURN_HZ      = float(os.environ.get("MB_MISSILE_TURN_HZ", "60"))  # reta
 MISSILE_UPDATE_HZ    = float(os.environ.get("MB_MISSILE_UPDATE_HZ", "15"))  # steered-shot UPDATE
                                 # rate (0 = never send: homing still decides hits, clients see a
                                 # straight flight)
+TRIGGER_DETONATE     = os.environ.get("MB_TRIGGER_DETONATE", "1") != "0"   # s74: rockets detonate
+                                # where they are when their firer presses fire again
 SECONDARY_DIRECT_CAP = float(os.environ.get("MB_SECONDARY_DIRECT_CAP", "0"))  # 0 = retail: a direct
                                 # torpedo hit is its full 2,000,000; >0 caps direct-hit ship damage
 BLAST_LOS_SKIP       = 5.0      # u: blast line-of-sight ray starts this far from the blast point
@@ -3002,7 +3079,8 @@ def _secondary_launch(nid, shooter, sec, pos, vel, pool=0, quat=(1.0, 0.0, 0.0, 
     """Hand a freshly spawned secondary to the flight sim (target = lock key for homing)."""
     w = sec or {"name": "default", "dmg": COMBAT_SECONDARY_DMG, "life": DESTROY_SHOTS_TTL,
                 "arming": 0.0, "explrad": 0.0, "explmult": 1.0, "collision": "", "dmgtype": "",
-                "bonus": 0.0, "turn": 0.0, "lock": False}
+                "bonus": 0.0, "turn": 0.0, "lock": False, "trigger": False,
+                "ignore_bullets": False}
     radius = _shot_radius(w["collision"]) if w.get("collision") else 8.0
     turn = w.get("turn", 0.0) if target is not None else 0.0
     with _sec_lock:
@@ -3010,6 +3088,7 @@ def _secondary_launch(nid, shooter, sec, pos, vel, pool=0, quat=(1.0, 0.0, 0.0, 
                           "fwd0": _norm(quat_forward(quat)), "target": target, "sent_t": 0.0}
         _sec_sim.add(nid, pos, vel, w["life"], w["arming"], radius, shooter.carrier_idx,
                      target=target, turn=turn)
+    shooter.last_shot_nid = nid          # retail player+0xd8: the shot a trigger press detonates
 
 def _sec_locate(key):
     """Where a homing shot steers: a live enemy ship's hull or a live turret's pivot."""
@@ -3078,6 +3157,8 @@ def _secondary_resolve(kind, shot, key, point, armed):
     turret_hit = kind == "target" and isinstance(key, tuple)
     if kind == "obstacle":
         what = f"carrier {key}"
+    elif kind == "trigger":
+        what = "its trigger"
     else:
         what = f"turret {key[1]}" if turret_hit else key.name
     if not armed:
@@ -3124,6 +3205,24 @@ def _secondary_resolve(kind, shot, key, point, armed):
     log(f"  [sec] {shooter.name} {w['name']} nid={shot.nid} DETONATED on {what} after "
         f"{shot.age:.1f}s: ships [{', '.join(dealt)}], {len(turret_hits)} turret(s)"
         f"{' + carrier hull' if hull else ''}")
+
+def _trigger_detonate(cl):
+    """s74: rocket remote detonation. The client sends Player message type 7 when fire is pressed
+    with a `useTrigger` shot in flight; the retail server (Player serverProcessMessage 0x479e90
+    case 7 -> FUN_0047ca90 -> shot FUN_00558e80) takes the player's newest shot (player+0xd8) and,
+    if its spec has useTrigger and it has armed (shot+0xf0 <= 0), blasts where it is (FUN_00556700),
+    sends op1 and destroys it."""
+    if not TRIGGER_DETONATE:
+        return
+    with _sec_lock:
+        nid = cl.last_shot_nid
+        shot = _sec_sim.shots.get(nid)
+        info = _sec_info.get(nid)
+        if shot is None or info is None or not info["weapon"].get("trigger") \
+                or shot.age < shot.arming:
+            return
+        _sec_sim.remove(nid)
+    _secondary_resolve("trigger", shot, None, shot.pos, True)
 
 def _push_shot_update(nid, pos, vel, info):
     """Send a steered shot's new course to every client (per-recipient owner/shooter/target ids)."""
@@ -3450,9 +3549,10 @@ def _ship_pos(c):
 # within 30 s of its death = kill, the one before = assist).
 SCOREBOARD_TOAST = os.environ.get("MB_SCOREBOARD_TOAST", "0") != "0"   # s52 GUI test: MCO op1 is the
                                 # centre-screen toast feed, NOT the Tab table -> off by default
-BOUNTIES = os.environ.get("MB_BOUNTIES", "1") != "0"   # high-value-target bounty: killing a player
-                                # who scored 500 / 800 / 1500 in one life pays 250 / 500 / 1000 Cred
-                                # (scoring spec highValueTargetList). Server-side score + Cred only.
+BOUNTIES = os.environ.get("MB_BOUNTIES", "1") != "0"   # high-value-target bounty: a player who
+                                # scored 500 / 800 / 1500 in one life carries 250 / 500 / 1000 Cred
+                                # (scoring spec highValueTargetList) for whoever kills them. s74:
+                                # replicated like retail (HUD marker + event lines).
 _kill_log = match_stats.DamageLog()
 _kill_log_lock = threading.Lock()
 
@@ -3472,17 +3572,18 @@ def _credit_death(victim):
         killer, assist = _kill_log.credit(victim, time.monotonic())
     if victim.is_dummy and not DUMMY_CREDIT:
         return                                   # s66: practice kills don't touch stats / Cred
-    life_score = _live_score(victim) - victim.life_score0
     _stat(victim, "deaths")
     _stat(killer, "kills")
     _stat(assist, "assists")
-    if killer is not None and BOUNTIES:
-        cred = match_stats.bounty(SCORING_SPEC, life_score)
-        if cred:
-            _stat(killer, mbdata.BOUNTY_COUNTER, cred)
-            log(f"  [stats] bounty: {killer.name} +{cred} for {victim.name} "
-                f"({life_score} score in one life)")
-    victim.life_score0 = _live_score(victim)     # the next life starts counting here
+    if killer is not None and BOUNTIES and victim.bounty > 0:
+        # retail Player::onKill FUN_00478600: the killer collects the bounty on the victim's head
+        _stat(killer, mbdata.BOUNTY_COUNTER, victim.bounty)
+        log(f"  [stats] bounty: {killer.name} +{victim.bounty} for {victim.name}")
+        _toast("!LOC0228:%0% has collected %1%'s %2%CR bounty!\n",
+               killer.name, victim.name, victim.bounty)
+        _send_player_update(killer, lambda nid: repl_player_bounty_collected(
+            nid, killer.stats.get(mbdata.BOUNTY_COUNTER, 0)))
+    victim.life_score0 = _event_score(victim)    # the next life starts counting here
     if killer is not None and any(fr.state == "carried" and fr.carrier is victim
                                   for fr in _flags_rt.values()):
         _stat(killer, "flag_kills")
@@ -3498,6 +3599,37 @@ def _credit_death(victim):
 def _live_score(c):
     """Score so far from the mode's scoring spec (no play/win bonus until the match ends)."""
     return mbdata.match_score(SCORING_SPEC, c.stats, won=False, played=False)
+
+def _event_score(c):
+    """The client's own Score (FUN_0047b220): the event counters only, no collected bounties."""
+    return _live_score(c) - int(c.stats.get(mbdata.BOUNTY_COUNTER, 0))
+
+def _toast(fmt, *args):
+    """A retail event line on every client's HUD (repl_mco_toast)."""
+    _broadcast_all(repl_mco_toast(fmt, *args))
+
+def _send_player_update(c, build):
+    """A Player UPDATE about c: build(nid) to c itself (its own player nid) and to everyone else
+    (c's remote player nid)."""
+    try:
+        if c.alive and c.synced:
+            send_msg(c.conn, build(c.player_nid))
+    except Exception as e:
+        log(f"  [stats] player update -> {c.name} failed: {e}")
+    _broadcast_others(c, build(c.rplayer))
+
+def _update_bounty(c):
+    """Retail Player::updateBounty FUN_0047c620, run after every scoring event: the bounty on a
+    player's head is the highValueTargetList tier (FUN_0052ac80 = match_stats.bounty) for the
+    score made in the current life. Replicated (dirty 0x80 -> the HUD marker) and announced."""
+    new = match_stats.bounty(SCORING_SPEC, _event_score(c) - c.life_score0) if BOUNTIES else 0
+    old, c.bounty = c.bounty, new
+    if new == old == 0:
+        return
+    _send_player_update(c, lambda nid: repl_player_bounty(nid, new))   # also re-sent unchanged,
+    if new > 0 and new != old:                                         # for players who joined since
+        _toast("!LOC0188:A %1%CR bounty has been placed on %0%!\n" if old < 1 else
+               "!LOC0189:%0%'s bounty has been raised to %1%CR!\n", c.name, new)
 
 def _scoreboard_msg():
     """Build the Tab/stat scoreboard: header = team standings (CTF captures, S&D kills, CA carrier
@@ -3539,6 +3671,7 @@ def _broadcast_scoreboard():
         players = [c for c in _clients if c.alive]
     for c in players:
         _send_player_stats(c)
+        _update_bounty(c)
     if SCOREBOARD_TOAST:
         _broadcast_all(_scoreboard_msg())
 
@@ -3660,6 +3793,8 @@ INITIAL_LEVEL = lobby_vote.level_index(LEVELS, os.environ.get("MB_LEVEL", "rock-
 # Per-level asteroid field for the generator below. rock-field = the pre-s68 layout (unchanged);
 # broken-moon / broadsides are PROVISIONAL shapes (a tighter, taller cluster with more moons / a
 # long flat lane) until their retail recipes (FUN_0045ce80 / FUN_0045fb20) are decoded.
+RETAIL_LEVELS = os.environ.get("MB_RETAIL_LEVELS", "1") != "0"   # s74: the shipped rock recipes
+                                # (level_layout.RETAIL_RECIPES); 0 = the layouts below
 LEVEL_ROCKS = {
     "rock-field":  {"seed": ASTEROID_SEED, "count": ASTEROID_COUNT, "extent": ASTEROID_EXTENT,
                     "moons": MOON_COUNT, "moon_distance": MOON_DISTANCE},
@@ -3691,6 +3826,11 @@ def _rock_layout(level_idx, base=NID_ROCK_BASE):
     if not ASTEROID_FIELD:
         return []
     key = LEVELS[level_idx]["key"] if 0 <= level_idx < len(LEVELS) else ""
+    carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
+    rocks = level_layout.retail_rock_layout(key, carriers, base) if RETAIL_LEVELS else None
+    if rocks is not None:
+        return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
+                for nid, sel, pos, quat, spin in rocks]
     params = dict(LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"]),
                   spin_max=ASTEROID_SPIN_MAX, moon_spin_max=MOON_SPIN_MAX)
     carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
@@ -4090,7 +4230,13 @@ def _reset_world_for_rematch():
                 log(f"  [rematch] destroy own ship -> {c.name} failed: {e}")
             _broadcast_others(c, repl_destroy(c.rship))
         c.hp, c.hp_synced, c.last_damage_t = c.max_hp, None, 0.0
-        c.stats, c.captures, c.life_score0 = {}, 0, 0
+        if c.bounty:
+            _send_player_update(c, lambda nid: repl_player_bounty(nid, 0))
+        if c.stats.get(mbdata.BOUNTY_COUNTER):
+            _send_player_update(c, lambda nid: repl_player_bounty_collected(nid, 0))
+        if c.has_flag:
+            _send_player_update(c, lambda nid: repl_player_has_flag(nid, False))
+        c.stats, c.captures, c.life_score0, c.bounty, c.has_flag = {}, 0, 0, 0, False
         with c.samples_lock:
             c.samples.clear()
     # projectiles in flight
@@ -4370,6 +4516,14 @@ def _flag_tick(now):
         # but re-sending is cheap and keeps late/again-synced clients consistent.
         if fr.state == "carried" or fr.state != prev_state:
             _broadcast_all(fr.msg())
+    # s74: tell every client who carries a flag (Player dirty 0x200 -> player+0xd0); the client
+    # slows a flag carrier's ship itself.
+    carriers = {fr.carrier for fr in _flags_rt.values() if fr.state == "carried"}
+    with _clients_lock:
+        changed = [c for c in _clients if c.has_flag != (c in carriers)]
+    for c in changed:
+        c.has_flag = c in carriers
+        _send_player_update(c, lambda nid, has=c.has_flag: repl_player_has_flag(nid, has))
 
 def _interp_emitter():
     """Emit a smooth interpolated transform for every remote ship at MP_UPSAMPLE_HZ,
@@ -5099,6 +5253,11 @@ def handle(conn, addr):
                 if chat is not None:
                     _relay_chat(cl, chat[1], team_only=(chat[0] == CHAT_TEAM_TYPE))
                     continue
+
+            # s74: trigger — Player message type 7, no payload (rocket remote detonation).
+            if data[:3] == bytes([0x02, cl.player_nid, 0x07]):
+                _trigger_detonate(cl)
+                continue
 
             # READY pressed: [2][1][4][on]. s68: counts toward the shared lobby start (ready share
             # > 0.59 or the lobby timer), or joins a match that is already running.

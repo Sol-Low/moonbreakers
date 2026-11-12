@@ -14,13 +14,13 @@ Status legend: ✅ done · 🔜 next / quick win · ⬜ todo · 🟡 partial/app
 Agreed once the launcher (s71) worked end to end on one box. ✋ = needs people or hardware — those
 are all that is left; everything a dev box can settle is done.
 
-1. ✅ **Merge `launcher` into master** (c69341e). The admin API (s72) and the s73 audit sit on branch
-   `todo-cleanup`, ready to merge.
+1. ✅ **Merge `launcher` into master** (c69341e). The admin API (s72), the s73 audit and the s74
+   retail rules sit on branch `todo-cleanup`, ready to merge once s74 has had a GUI test.
 2. ✅ **Server log growth.** gs_stub logged every sent packet in hex — 0.7–1 GB per server in 18 min.
    Now opt-in (`MB_LOG_PACKETS=1`): an idle server wrote 8.7 KB in 15 s, vs 10 MB with it on.
 3. ✅ **Real-game defaults.** CTF ends at 10 captures (`MB_CTF_CAPTURE_LIMIT`); the Server Manager
    starts with target dummies off; turrets engage at their MG round's reach from the weapon spec
-   (500 u/s × 5 s = 2500 u, `MB_TURRET_RANGE`; the guide's "~3 km" is further than the round flies).
+   (500 u/s × 5 s = 2500 u, `MB_TURRET_RANGE` — the retail AI's own range rule, s74).
 4. ✅ **Player names.** Before launching, the launcher sends the Steam persona (`config/loginusers.vdf`,
    or its Settings override) via `POST /launcher/name`; a name the host set by hand wins.
 5. ✋ **Second machine via the launcher** — a Windows PC (native launch and Steam registry detection are
@@ -100,7 +100,7 @@ so the specs, not the guide, are the source of truth.
 | Torpedo fireball | spec `explosionRadius`, (R−d)/R falloff | 🟡 s62, NEEDS GUI TEST |
 | Carrier dies to 15 torpedoes | 30,000,000 HP / 2,000,000 per armed torpedo | ✅ s59 |
 | CA / CTF / S&D score per event | `scoring/<mode>.json` × `xpBase` 100 | ✅ `mbdata.match_score` (s63) |
-| Bounty 500→250, 800→500, 1500→1000 | scoring spec `highValueTargetList` | 🟡 s73 `match_stats.bounty`, server score + Cred only |
+| Bounty 500→250, 800→500, 1500→1000 | scoring spec `highValueTargetList` | 🟡 s73/s74, replicated like retail, NEEDS GUI TEST |
 
 ### Combat mechanics (Track A)
 - 🟡 **Per-weapon-class damage** (s73). Retail takeDamage = max(damage, target health ×
@@ -109,14 +109,16 @@ so the specs, not the guide, are the source of truth.
   `MB_PRIMARY_BONUS_DMG`, on top of `COMBAT_PRIMARY_SCALE`). NEEDS GUI TEST (cannon time-to-kill).
 - 🟡 **Kill credit / assist.** s63 `match_stats.DamageLog`: last enemy player to damage within 30 s =
   kill, the one before = assist, friendly damage never credits. NEEDS GUI TEST.
-- 🟡 **Bounty** (s73). A player who scored 500 / 800 / 1500 in one life is worth 250 / 500 / 1000 to
-  their killer (`MB_BOUNTIES`); it lands in the server's score, the match record and Cred. ⬜ The HUD
-  marker (yellow triangle) and the client's own Tab score don't know about it — needs RE.
-- ⬜ **Rocket remote detonation** (spec `useTrigger`: the fire button detonates a rocket in flight).
-  ⚠ Guide IDs this as the "pure virtual method" crash vector: short-lived spawnable + 2 players +
-  latency — relevant to our shot-TTL / relay-before-create handling.
-- 🟡 **Projectiles shootable.** ✅ Torpedoes (s59, `MB_TORPEDO_HP`, GUI-confirmed). ⬜ Rockets and
-  missiles (spec `ignoreBullets` / `ignoreMissiles` say what passes through them).
+- 🟡 **Bounty** (s73/s74). A player who scored 500 / 800 / 1500 in one life carries 250 / 500 /
+  1000 Cred for their killer (`MB_BOUNTIES`). s74: decoded and replicated like retail — the bounty
+  rides Player dirty 0x80 (HUD marker), collected bounties 0x100, and the placed / raised /
+  collected lines go out as retail event text. NEEDS GUI TEST.
+- 🟡 **Rocket remote detonation** (s74): Player message type 7 detonates the firer's newest armed
+  `useTrigger` shot where it is (`MB_TRIGGER_DETONATE`). NEEDS GUI TEST. ⚠ Guide IDs this as the
+  "pure virtual method" crash vector: short-lived spawnable + 2 players + latency.
+- 🟡 **Projectiles shootable** (s59/s74). Retail rule decoded: any hit destroys a torpedo or
+  tracking missile, bullets pass through rockets (`ignoreBullets`). `MB_TORPEDO_HP` now defaults
+  to 0 = one hit (was 150 gun damage). NEEDS GUI TEST.
 - ✅ **Torpedo rules** (s59/s62): arming fuse from the spec, the only weapon that damages carriers,
   advanced torpedoes from their own spec.
 - ❓ **Weapon heat** (overheat locks primary fire; per-ship capacity/dissipation). Likely client-side —
@@ -132,13 +134,16 @@ so the specs, not the guide, are the source of truth.
 - ✅ **Search & Destroy** (s69), ✅ **Carrier Assault scoring + carrier HP** (s59/s63), ✅ **CTF
   scoring** (s63; a dropped flag is returned or re-grabbed on touch, else it goes home after
   `FLAG_RETURN_SECS`).
-- ⬜ **CTF flag-carrier handling**: accel penalty + throttle capped at 90 % while carrying. Client
-  flight model — needs RE for the wire that sets it.
+- 🟡 **CTF flag carrier** (s74): the client slows a carrier's ship itself (top speed 80 + 20 % of
+  the rest) once the server says who has the flag — Player dirty 0x200, now sent. NEEDS GUI TEST.
 
 ### Turret behavior (Track E)
-- ⬜ **Target priority**: rockets/missiles **>** players **>** torpedoes (rockets = deliberate bait).
-  Turrets only ever target players; shooting projectiles also needs the round sim to hit shots.
-  Deliberately left alone until Carrier Assault balance has been played (15 torpedoes must get through).
+- 🟡 **Target choice** (s74). Retail has no priority list: a turret takes the nearest enemy
+  Targetable it can see — ships, rockets, missiles, torpedoes. Rockets are bullet-proof, so one
+  fired ahead soaks up the fire (the guide's "rockets > players > torpedoes"). Implemented
+  (`MB_TURRET_TARGET_SHOTS`): turret rounds now also destroy torpedoes and missiles. ⚠ Changes
+  Carrier Assault: a torpedo run against live turrets needs a rocket screen or dead turrets.
+  NEEDS GUI TEST.
 - 🟡 **Lead only on linear motion** (non-linear flight = ~95% safe — the core dodge mechanic).
   s61: turret rounds are server-simulated projectiles (`turret_ballistics.py`) aimed with a
   one-step linear lead; damage only on a real hit. GUI-tested with the merge (a17df7b); balance via
@@ -252,10 +257,13 @@ Make a session survive normal play.
   (`FUN_0045ccf0` → `FUN_0055b140`, id −1) and kills the old level at lobby start. Fix: the rebuilt
   Skybox gets nid 900, 901, … and is created `MB_SKYBOX_GAP` (1 s) after the destroy. NEEDS GUI
   TEST (play past a level rotation with two clients).
-- ⬜ **Retail level layouts.** Only the rock-field slab mirrors its retail recipe; broken-moon and
-  broadsides rock fields are provisional (`LEVEL_ROCKS`). Decode `FUN_0045ce80` / `FUN_0045fb20`
-  (rock batches `FUN_00460b10`: count, box half-extents, type filter, spin; carriers
-  `FUN_00460290`). Carriers stay at gs_stub's positions (moving them needs a re-create).
+- 🟡 **Retail level layouts** (s74). The three level factories are decoded and their rock recipes
+  ported (`level_layout.RETAIL_RECIPES`, `MB_RETAIL_LEVELS`): Rock Field 275 rocks, Broadsides 502,
+  Broken Moon a moon + ring + 14 debris clusters. ⬜ Carriers stay at gs_stub's (∓2500, 0, 0) with
+  no yaw; retail puts and turns them per level (table in docs/sessions/RETAIL_RULES_2026-11-12.md),
+  which needs carrier re-creates plus turret / tube / hull-mesh / flag transforms. ⬜ Rock size in
+  world units (1× or 2× the .papa) is unconfirmed — look at Broken Moon in the client. NEEDS GUI
+  TEST.
 - 🟡 **Search and Destroy mode (1).** s69, retail win check `FUN_00493120`: a team's score is its
   players' kills; the match ends when the 15-min clock runs out (most kills wins, a tie picks a
   random team) or a team reaches 70 kills (`MB_SAD_KILL_LIMIT`, the shipped game's target per the
