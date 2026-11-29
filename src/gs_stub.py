@@ -1973,7 +1973,7 @@ FLAGS = _build_flag_registry()
 # the owning team touches it). Proximity is measured against each ship's last known
 # world pos (cl.last_pos, the off74 field gs_stub already tracks for hit-tests).
 FLAG_PICKUP_RADIUS  = 180.0   # enemy ship within this of the flag -> pickup
-FLAG_CAPTURE_RADIUS = 350.0   # carrier within this of its OWN base -> capture
+FLAG_CAPTURE_RADIUS = 100.0   # carrier within this of its OWN base (Flag_Platform) -> capture (350 felt loose, 2026-11-29)
 FLAG_RETURN_RADIUS  = 180.0   # owning-team ship within this of a dropped flag -> return
 FLAG_RETURN_SECS    = 30.0    # a dropped flag auto-returns after this long untouched
 FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long before it can
