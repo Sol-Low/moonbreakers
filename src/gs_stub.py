@@ -1994,6 +1994,11 @@ CTF_CAPTURE_LIMIT   = int(os.environ.get("MB_CTF_CAPTURE_LIMIT", "10"))  # retai
 _ctf_score = {0: 0, 1: 0}     # team -> captures (0=gov, 1=pir)
 
 def _team_base(team):
+    """Where team `team` scores a capture: its own flag's home on the carrier's Flag_Platform
+    (the green ring in game) — was the carrier centre until 2026-11-29."""
+    for f in FLAGS.values():
+        if f["team"] == team:
+            return f["pos"]
     return GOV_CARRIER_POS if team == 0 else PIRATE_CARRIER_POS
 
 def _dist2(a, b):
