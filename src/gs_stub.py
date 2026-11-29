@@ -1915,10 +1915,13 @@ TURRETS = _build_turret_registry()
 # Only spawned in Capture-the-Flag mode (this gs_stub instance runs MB_GAME_MODE=2).
 SPAWN_FLAGS   = (GAME_MODE == MODE_CAPTURE_THE_FLAG)
 NID_FLAG_BASE = 800          # clear of turrets(700..) / tracers(600) / rocks(200..)
-# Flag spawn point relative to its carrier (carrier-LOCAL, Z up). Real flag bone not
-# yet extracted from the .papa — start above the deck so it's unmistakably visible,
-# then refine to the true spawn bone once it renders. Tweakable.
-FLAG_BASE_OFFSET = (0.0, 0.0, 200.0)
+# Flag base = the carrier model's `Flag_Platform` node (2026-11-29). Both carrier .papa files
+# put it at model (132.77, 215.0, 140.0); the papa node table is 32-byte records [i16 name,
+# pad, 3f pos, 4f quat] at the model's 2nd offset. Model -> carrier-local = ((x - 7.773) * 2,
+# 2y, 2z) (model translation -7.773 X, world scale 2.0) — the same rule reproduces the
+# winedbg-measured turret mounts exactly (turret01 188,-355.91,84.48 -> 360.46,-711.82,168.95).
+# In game this is the green capture ring on the carrier's top rear corner. Was (0, 0, 200).
+FLAG_BASE_OFFSET = (250.0, 430.0, 280.0)
 
 def _build_flag_registry():
     """nid -> {pos(world), team}. One flag per carrier (gov team 0, pir team 1),
