@@ -181,3 +181,17 @@ in the session doc.
 - ✅ Chat (s72 leftover): in-match chat is CMT_TeamChat (type 2) in the client — retail had no
   cross-team chat. gs_stub now relays it to both teams (`MB_CHAT_TEAM_ONLY=1` = retail) and no
   longer doubles the sender's name (3a385e1). Player→player and `mbadmin say` shown when focused.
+- ✅ Item 4 rocket remote detonation (log: `DETONATED on its trigger`).
+- ✅ Item 2 turrets shoot down torpedoes (log: `a turret SHOT DOWN torpedo_...`). Balance not judged.
+- ✅ Item 7 flag carrier slows down (speed gauge drops while carrying).
+- ✅ CTF fixes found during the test:
+  - Flag base / capture point = the carrier model's `Flag_Platform` node, local (250, 430, 280) —
+    the green ring on the carrier's top rear corner (was 200 u above the centre). d6aa1a7, d84d6e2.
+  - Capture radius 100 u (was 350). abfd03c.
+  - Carried flag ATTACHES like retail: flag dirty 0x20 = the carrier's PLAYER nid (per recipient)
+    + state 1; the client draws it at the ship's `Attach` node. Attaching to the SHIP nid crashed
+    both clients (AV 0x58A30D) — retail pickup FUN_004384d0 stores the ship's owner. 1b182e7.
+    `MB_FLAG_ATTACH=0` = old server-streamed position.
+- ⬜ Not yet tested: item 1 level layouts + Broken Moon moon size, item 3 a player's gun shooting
+  down a torpedo, item 5 cannon time-to-kill (balance, deferred), item 8 win bonus, rematch →
+  lobby countdown → next level.

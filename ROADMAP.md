@@ -15,7 +15,8 @@ Agreed once the launcher (s71) worked end to end on one box. ✋ = needs people 
 are all that is left; everything a dev box can settle is done.
 
 1. ✅ **Merge `launcher` into master** (c69341e). The admin API (s72), the s73 audit and the s74
-   retail rules sit on branch `todo-cleanup`, ready to merge once s74 has had a GUI test.
+   retail rules (branch `todo-cleanup`) merged 2026-11-29 after a two-client GUI test; results and
+   what is still untested in docs/TEST_NOTES_s73_s74.md.
 2. ✅ **Server log growth.** gs_stub logged every sent packet in hex — 0.7–1 GB per server in 18 min.
    Now opt-in (`MB_LOG_PACKETS=1`): an idle server wrote 8.7 KB in 15 s, vs 10 MB with it on.
 3. ✅ **Real-game defaults.** CTF ends at 10 captures (`MB_CTF_CAPTURE_LIMIT`); the Server Manager
@@ -52,7 +53,9 @@ are all that is left; everything a dev box can settle is done.
       (`lobby_vote.wire_timer`).
     - **Chat notices on one line** (ffedbfb). The lobby chat panel appends into one text buffer, so
       lobby-screen lines are newline-terminated.
-    - ⬜ Player ↔ player chat is still unverified with two clients.
+    - ✅ Player ↔ player chat works with two clients (2026-11-29). In-match chat is team-only in the
+      client; gs_stub relays it to both teams (`MB_CHAT_TEAM_ONLY=1` = retail).
+    - ⬜ Level swap (asteroids present, none clipping) and the lobby countdown still need a re-test.
 
 ---
 
