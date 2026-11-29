@@ -20,4 +20,5 @@ and may contain superseded hypotheses; trust ARCHITECTURE.md on conflicts.
 | `SYNC_2026-06-06.md` | remote-ship motion sync (s34–s38, incl. hardware results) |
 | `NEXT_SESSION_2026-06-08.md` | sync-freeze handoff (solved in s38) |
 | `COMBAT_2026-06-08.md` | Track A combat RE: damage/death wire decode (s39) |
+| `RETAIL_RULES_2026-11-12.md` | s74 static RE: rocket trigger, shootable shots, turret AI, bounty + Player dirty bits, flag carrier, level factories |
 | `TOOLING_NOTES.md` | winedbg/container/tooling notes |

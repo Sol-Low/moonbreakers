@@ -226,6 +226,11 @@ class ServerSpecTest(unittest.TestCase):
         self.assertEqual((sad["MB_MATCH_SECS"], sad["MB_WAVE"]), ("900", "0"))
         self.assertEqual(sad["MB_DUMMIES"], "0")                                 # off unless the host ticks it
         self.assertEqual(ub["MB_MIN_LAUNCHER_VERSION"], server.MIN_LAUNCHER_VERSION)
+        self.assertNotIn("MB_ADMIN_TOKEN", sad)                                  # s72: stubs make admin.token
+        pinned = {s.key: s.env for s in server.build_specs(settings.merge(self.cfg, {"admin_token": " t0k "}))}
+        self.assertEqual({env["MB_ADMIN_TOKEN"] for env in pinned.values()}, {"t0k"})
+        self.assertEqual(server.api_client(settings.merge(self.cfg, {"admin_token": "t0k"})).token, "t0k")
+        self.assertEqual(server.api_url(self.cfg), "http://127.0.0.1:8080")
 
     def test_backup_keeps_newest(self):
         os.makedirs(self.data)

@@ -166,7 +166,11 @@ interpolation does not exist — so the server must feed it a sample every frame
 
 Server-authoritative; gs_stub owns HP in Python (`SHIP_HP` from the 36 ship spec
 JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
-- Primary: client reports target — `[2][rship_nid][01]` → `apply_damage(victim)`.
+- Primary: client reports target — `[2][rship_nid][01]` → `apply_damage(victim)`. Damage per
+  message = Σ over the burst's bullets of `POOL_DMG[weaponSpecIdx]` × `COMBAT_PRIMARY_SCALE`; against
+  ships each bullet is max(damage, health left × `bonusDamagePercent`) like retail takeDamage
+  (s73, `weapon_damage.py`: machine guns flat, cannons 0.35; `MB_PRIMARY_BONUS_DMG=0` = flat).
+  Gun range is the client's: guns are `Simulated` shots it flies itself (speed × `shotLifetime`).
 - Secondary: shot-event `[2][ship][02]` → spawn `NetPersistentShot` (straight line from create
   pos/vel on every client; client `[4][nid]` = lifetime expiry only). s62: gs_stub flies it
   (`secondary_sim.SecondarySim`, 30 Hz swept vs ship hull + shot collision radius, enemy
@@ -197,7 +201,12 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   turret kills, torpedo kills, torpedo hits, (unused +0x88), flag pickups, flag kills, flag
   retrievals, flag returns, flag captures (UI `FUN_00526d30`; client Score = Σ slot × spec
   weight, `FUN_0047b220`). Pushed on every event and on join, both modes. MCO op1 text =
-  centre-screen toast only (`MB_SCOREBOARD_TOAST=1`).
+  centre-screen toast only (`MB_SCOREBOARD_TOAST=1`). Match score = Cred = `mbdata.match_score`
+  over the mode's `scoring/<mode>.json` (per-event weights × `xpBase`, play / win bonuses,
+  `xpBonusPerMinuteRemaining` for the winners). Bounty (s73, `match_stats.bounty`, `MB_BOUNTIES`):
+  killing a player who scored `highValueTargetList[i].xpThreshold × xpBase` in one life adds
+  `xpBounty × xpBase` to the killer's `bounty` counter — server score, match record and Cred
+  only; the client's own Score and HUD don't show it.
 - Quaternions (s67): zu::Quatf = (x,y,z,w); an object's nose = local **−Y** (forward =
   `FUN_0042cf00` negate ∘ `FUN_007a62c0` rotated +Y; turret barrels, ship guns, shots). Use
   `engine_quat.forward/retarget/facing` — the old `quat_forward` (w,x,y,z)/+Z guess was wrong.
@@ -257,8 +266,13 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 - **Gotcha:** shot pools are split `Simulated` (client-only — server-spawning one
   **asserts/crashes the client**, e.g. machine-gun poolID 0) vs `networked`
   (rocket 20/21, torpedoes — safe). Tracers disabled for this reason.
-- Open: per-ship weapon mapping, RepObj destroy wire (corpses/spent shots linger),
-  damage balance. See ROADMAP Track A.
+- Retail rules decoded s74 (docs/sessions/RETAIL_RULES_2026-11-12.md): rocket trigger = Player msg
+  type 7 → newest armed `useTrigger` shot blasts in place; any hit destroys a torpedo / missile,
+  bullets pass through rockets (`ignoreBullets`); turrets take the nearest enemy Targetable (ships
+  and shots); Player dirty 0x80 = bounty on head, 0x100 = bounties collected, 0x200 = has flag
+  (the client slows a flag carrier itself); MCO op1 = any retail `!LOCnnnn:` event line + args
+  (`repl_mco_toast`); level factories → `level_layout.RETAIL_RECIPES`.
+- Open: damage balance, per-level carrier placement. See ROADMAP.
 
 ## 6. Key binary anchors (most-reused)
 
@@ -313,6 +327,20 @@ time-to-hull ≥ spec `armingTime`, damage/detonation on an ETA timer (the clien
 `[4][shotNid]` is lifetime-only, never a collision report). Turret AI uses the same
 mesh for line-of-sight (`TURRET_LOS_MESH`).
 
+## 6b. The debug build's in-process dev harness (s60 — boots to main menu; in-match untested)
+
+`mb_debug.exe` links `roids::RoidsStandaloneGame` (ctor `FUN_0051fb00`, **zero callers**):
+one process = a real `roids::RoidsServer` (+`ServerUI`) + 8 `RoidsClientShell` views over an
+in-process fake UberNet (`StandaloneUberNetBackend`, no HTTP/TCP). `main` (`FUN_004d1e60`)
+only ever builds `RoidsSteamClientGame`; there is **no argv mode** — `standalone-build` /
+`standalone-server` are internal tags, and the only positional argv is the UberNet URL.
+`wdbg/patch_standalone.py` rewrites the ctor call in `main` (@0x4d22fe) →
+`mb_standalone.exe`; run with `./run_game.sh --exe mb_standalone.exe` (stubs not needed). The manifest entry for
+`/roids/standalone/catalog.json` must match the on-disk file (`wdbg/fix_manifest_entry.py`).
+Keys: **F3..F9 = client views, F10 = server view** (keycodes F1=0x100; the banner text is
+off by one). `FUN_00461070` is string-equals, not an init guard (s31 note was wrong).
+Full map + catalog of other debug bits: `docs/sessions/STANDALONE_HARNESS_2026-09-10.md`.
+
 ## 7. Debugging workflow
 
 - **winedbg in the SLR container**: `./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt` — feeds a
@@ -349,3 +377,20 @@ User-facing front ends over the same stubs; guide in `docs/LAUNCHER.md`.
   `<data>/backups/` on every Server Manager start.
 - gs_stub's per-packet hex log is off since s71 (it wrote ~1 GB per server in 18 min);
   `MB_LOG_PACKETS=1` restores it for protocol work.
+- Admin + monitoring API (s72, guide `docs/ADMIN_API.md`):
+  - **Gateway:** ubernet_stub `/api/v1` (`admin_api.py`) is dispatched on exact paths ahead of the
+    substring game routes and never header-logged. GETs are open; writes need `MB_ADMIN_TOKEN` or
+    `<data>/admin.token`.
+  - **Game servers:** each gs_stub serves a token-only control API on `127.0.0.1:GAMESERVER_PORT+1000`
+    (`gs_admin.py`, `MB_CONTROL_PORT`). Its port is published as `control_port` in the status file,
+    and the gateway proxies `/api/v1/modes/<ca|sad|ctf>/…` to it. Handlers get the live `__main__`
+    module (importing gs_stub would load a second copy).
+  - **Live config:** whitelisted module globals that gs_stub reads at call time. Boot-only ones apply
+    through `/restart` (`os.execve`: same pid, `MB_CONFIG_OVERRIDES`, log appended).
+  - **Front ends:** CLI `src/mbadmin.py`; Server Manager Players + Live match tabs.
+- Match records (schema v3):
+  - The row is opened at lobby → match (`_open_match_record`, with level and region `gs:<port>`) and
+    closed by `_record_match` with `end_reason` win | timeout | admin | abandoned.
+  - Leavers are kept (`extra.left_early`, no Cred, no W/L). An emptied server, an admin lobby or a
+    restart records `abandoned`, and a crashed server's open rows are closed at boot.
+  - `_declare_winner` latches once (`_winner_lock`).

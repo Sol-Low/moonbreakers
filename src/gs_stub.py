@@ -33,7 +33,9 @@ import match_stats
 import target_dummies
 import engine_quat
 import lobby_vote
+import level_layout
 import upgrades
+import weapon_damage
 STORE = mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db"))
 
 def log(msg):
@@ -247,6 +249,32 @@ def repl_flag_at_base(net_id, home, orient=(0.0, 0.0, 0.0, 1.0)):
     return (vle(1) + vle(net_id) + vle(0x42) + struct.pack("<4f", *orient)
             + struct.pack("<3f", *home) + zigzag(STATE_FLAG_BASE))
 
+STATE_FLAG_ATTACHED = 1
+
+def repl_flag_attached(net_id, player_nid):
+    """2026-11-29: retail carried flag. Type-1 flag UPDATE dirty 0x60 = 0x20 attach nid
+    (zigzag; Flag::Deserialize FUN_00439240 -> world object table -> obj+0xbc) + 0x40 state 1.
+    The position getter FUN_00438430 then renders the flag on that object's ship every frame
+    (state==1 && obj+0xbc -> player+0x60 = current ship), so it follows the ship with no server
+    streaming. Each ship model has an `Attach` node ((0,0,-3.7) papa, x4.0 by the ship-spec
+    loader FUN_004ec060 -> spec+0xe4).
+    ★ The attach object is the PLAYER, not the ship: retail pickup FUN_004384d0 stores
+    flag+0xbc = ship->owner (FUN_00427090 = ship+0x104). Sending a SHIP nid crashed both clients
+    (2026-11-29: ship+0x60 read as a ship pointer -> AV at 0x58A30D). `player_nid` = the
+    RECIPIENT's net id for the carrier's player (own player_nid, others' rplayer)."""
+    return vle(1) + vle(net_id) + vle(0x60) + zigzag(player_nid) + zigzag(STATE_FLAG_ATTACHED)
+
+def repl_flag_detached(net_id, pos, state=STATE_FLAG_FREE):
+    """Dropped: clear the attach ref (0x20 = -1 -> obj+0xbc = 0) and float at `pos`.
+    dirty 0x61 = 0x01 pos + 0x20 nid + 0x40 state."""
+    return (vle(1) + vle(net_id) + vle(0x61) + struct.pack("<3f", *pos) + zigzag(-1)
+            + zigzag(state))
+
+def repl_flag_home(net_id, home, orient=(0.0, 0.0, 0.0, 1.0)):
+    """At base with the attach ref cleared: dirty 0x62 = 0x02 quat+pos + 0x20 nid(-1) + 0x40 state 0."""
+    return (vle(1) + vle(net_id) + vle(0x62) + struct.pack("<4f", *orient)
+            + struct.pack("<3f", *home) + zigzag(-1) + zigzag(STATE_FLAG_BASE))
+
 def repl_flag_score(net_id, captures):
     """Type-1 flag UPDATE carrying the per-flag CAPTURE COUNT (dirty 0x100, zigzag
     svarint) -> flag+0xC8. This single field is the whole CTF scoreboard:
@@ -420,6 +448,10 @@ def _load_ship_weapons(specs_dir=SPECS_DIR):
                     #   max(damage, current hp × this) per hit (Ship takeDamage FUN_00533fd0)
                     "turn": float(shot.get("rotationRate", 0.0)),     # s62: homing rad/server tick
                     "lock": bool(wd.get("requiresLockOn", False)),    # s62: fired at a lock target
+                    "trigger": bool(shot.get("useTrigger", False)),   # s74: fire again = detonate
+                    "awards_kill": bool(shot.get("awardsTorpedoKill", False)),  # spec+0x99
+                    "ignore_bullets": bool(shot.get("ignoreBullets", False)),  # s74: guns and
+                    #   turret rounds pass through it (rockets) — spec+0x9b, FUN_00556b10
                     "count": int(w.get("weaponCount", 1)) * int(w.get("shots", 1)),
                 })
             table[sid] = {"primary": slots[0],
@@ -484,10 +516,12 @@ def _load_pool_dmg(specs_dir=SPECS_DIR):
                 shot = json.load(f).get("shot", {})
             if "poolID" in shot:
                 table[int(shot["poolID"])] = float(shot.get("damage", 0.0))
+                POOL_BONUS[int(shot["poolID"])] = float(shot.get("bonusDamagePercent", 0.0))
         except Exception:
             pass
     print(f"[cfg] loaded dmg for {len(table)} shot pools")
     return table
+POOL_BONUS = {}     # {poolID: bonusDamagePercent} — ships take max(damage, health × this) per hit
 POOL_DMG = _load_pool_dmg()
 
 def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
@@ -1131,6 +1165,26 @@ def repl_player_stats(player_nid, values):
         p += vle(max(0, int(v)))
     return p
 
+def repl_mco_toast(fmt, *args):
+    """The retail centre-screen event line: MCO op1 = a localized format string ("!LOCnnnn:text
+    with %0% %1%") + its arguments, substituted client-side (server FUN_0046e0a0 -> client
+    FUN_00421370)."""
+    return repl_mco_scoreboard([str(a) for a in args], fmt)
+
+def repl_player_bounty(player_nid, cred):
+    """Player UPDATE dirty 0x80: varint -> player+0xa4, the bounty on that player's head (HUD
+    marker "BOUNTY nCR"). Server dirty builder FUN_0047ce50, Deserialize 0x479c50."""
+    return vle(1) + vle(player_nid) + vle(0x80) + vle(max(0, int(cred)))
+
+def repl_player_bounty_collected(player_nid, cred):
+    """Player UPDATE dirty 0x100: varint -> player+0xac, the bounties that player collected."""
+    return vle(1) + vle(player_nid) + vle(0x100) + vle(max(0, int(cred)))
+
+def repl_player_has_flag(player_nid, has):
+    """Player UPDATE dirty 0x200: bool -> player+0xd0 = carrying a flag. The client's own flight
+    model then caps the ship's top speed at 80 + 0.2 x (maxSpeed - 80) (FUN_005364d0)."""
+    return vle(1) + vle(player_nid) + vle(0x200) + bytes([1 if has else 0])
+
 # Object type IDs (createObject factory roidsworld.cpp FUN_00494ad0):
 #   0=MCO  1=Player  2=Rock  3=Carrier  4=Ship  5=Shot  6=Turret  7=Flag  8=Skybox
 OBJ_MCO, OBJ_PLAYER, OBJ_ROCK, OBJ_CARRIER = 0, 1, 2, 3
@@ -1173,7 +1227,7 @@ PIRATE_CARRIER     = True
 # other right after launch instead of flying across the map every test. Bump back up
 # (e.g. 8000) for "real match" spacing.
 CARRIER_SEPARATION = 5000.0   # s48: proper match spacing — far enough that enemy carrier
-                              # turrets (TURRET_RANGE ~2200) can't spawn-camp the other team's
+                              # turrets (TURRET_RANGE 2500) can't spawn-camp the other team's
                               # launch point. Was 1000 for close-range combat confirmation.
 GOV_CARRIER_POS    = (-CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 0, left
 PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
@@ -1193,7 +1247,7 @@ PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
 #   vertically-thin SLAB (~±4000-7500 horizontal, ~±75 vertical) + 2 large features.
 # We mirror that: a thin asteroid slab (NO moons mixed in) + a few distant moons.
 ASTEROID_FIELD   = True
-NID_ROCK_BASE    = 200   # rock net_ids 200.. (above shots @100..)
+NID_ROCK_BASE    = level_layout.ROCK_NID_BANDS[0]   # rock net_ids (s74: 6000.. / 7000..)
 ASTEROID_COUNT   = 200   # asteroids in the slab (real rock-field ≈ 275)
 # Per-axis half-extents of the slab. +Z is "up", so the belt plane is wide in X/Y and
 # THIN in Z (flattened vertically). Mirrors the real rock-field box: wide horizontal,
@@ -1207,9 +1261,8 @@ MOON_DISTANCE    = 6000.0  # roughly how far out the moons sit
 ASTEROID_SPIN_MAX = 0.12  # max |rad/s| per axis, randomized per rock
 MOON_SPIN_MAX     = 0.02  # moons turn very slowly
 ASTEROID_SEED    = 1337  # deterministic layout so reconnects look identical
-# Rocks COLLIDE (confirmed 2026-06-04), so keep a generous clear bubble around BOTH
-# carriers' launch zones or the player gets boxed in at spawn.
-ASTEROID_CLEAR_BUBBLE = 1200.0  # min distance from each carrier
+# Rocks COLLIDE (confirmed 2026-06-04): level_layout.py keeps each rock's collision radius off both
+# carrier hulls and their launch corridors (s72 — the old 1200 u centre bubble let rocks clip the hull).
 
 # Experimental: replicate a Carrier after match entry to probe world+0xf8.
 CARRIER_PROBE = True
@@ -1389,6 +1442,10 @@ PER_SHIP_WEAPONS = True       # use SHIP_WEAPONS (pool/speed/lifetime/damage fro
 COMBAT_SECONDARY_DMG_CAP = 2500.0  # clamp spec damage (torpedo = 2,000,000 raw "nuke" —
                               # cap still one-shots every fighter, which is its role, but
                               # keeps the number sane for logs/balance tweaks).
+PRIMARY_BONUS_DMG = os.environ.get("MB_PRIMARY_BONUS_DMG", "1") != "0"  # guns apply the shot
+                              # spec's bonusDamagePercent to ships like retail takeDamage
+                              # (weapon_damage.py): cannons / beams scale with the target's
+                              # health, machine guns stay flat. 0 = flat damage for every gun.
 COMBAT_PRIMARY_SCALE = 0.5    # primary dmg per fire-MESSAGE = spec_dmg * weaponCount *
                               # this. The client streams several hit msgs/sec while the
                               # trigger is held on-target; 0.5 approximates per-bullet
@@ -1616,7 +1673,9 @@ CARRIER_HIT_AT_ETA = os.environ.get("MB_CARRIER_HIT_AT_ETA", "1") != "0"
 # FUN_00558e80) plays the destruction FX; then [3][nid] removes the model.
 SHOT_DESPAWN_AT_ETA = os.environ.get("MB_SHOT_DESPAWN_AT_ETA", "1") != "0"
 TORPEDO_SHOOTDOWN   = os.environ.get("MB_TORPEDO_SHOOTDOWN", "1") != "0"
-TORPEDO_HP          = float(os.environ.get("MB_TORPEDO_HP", "150"))   # gun damage to kill one
+TORPEDO_HP          = float(os.environ.get("MB_TORPEDO_HP", "0"))   # s74: 0 = retail, any hit
+                                # destroys a torpedo or missile (shot takeDamage FUN_00558960 has
+                                # no health); >0 = gun damage to kill one
 SHOT_REMOVE_DELAY   = float(os.environ.get("MB_SHOT_REMOVE_DELAY", "0.1"))  # s after the op1
                                 # detonation FX before [3][nid] removes the model (was 0.5 ->
                                 # visible lag between the explosion and the torpedo vanishing)
@@ -1661,7 +1720,12 @@ TURRET_FIRE           = True
 TURRET_AIM_TARGET    = True     # send the dirty&0x10 target REF (repl_turret_target). Doesn't drive
                                 # the barrel (aim is +0x10c), but it's part of the full retail fire
                                 # state the client tick reads when firing (turret+0x14c). Per-recipient.
-TURRET_RANGE         = 2000.0   # heavy/MG engage radius (world units); < CARRIER_SEPARATION
+TURRET_RANGE         = float(os.environ.get("MB_TURRET_RANGE", "0"))   # heavy/MG engage radius
+                                # (world units); 0 = the MG round's reach from its weapon spec
+                                # (speed × lifetime = 2500 u; set below). < CARRIER_SEPARATION
+TURRET_TARGET_SHOTS  = os.environ.get("MB_TURRET_TARGET_SHOTS", "1") != "0"   # s74: turrets also
+                                # engage enemy rockets / missiles / torpedoes when one is nearer
+                                # than any ship (retail); 0 = ships only
 TURRET_RANGE_HANGAR  = 600.0    # interior/hangar LASER engage radius — SHORT (close-in defense,
                                 # high dmg up close, doesn't reach out across the map)
 # s50: LINE-OF-SIGHT gate. A turret physically can't aim through its own hull, so it only engages
@@ -1757,6 +1821,8 @@ def _load_turret_weapons(specs_dir=SPECS_DIR):
             print(f"[cfg] turret weapon {fname}: {e} (default)")
     return out
 TURRET_WEAPONS = _load_turret_weapons()
+if TURRET_RANGE <= 0:
+    TURRET_RANGE = TURRET_WEAPONS[TURRET_TYPE_HEAVY]["speed"] * TURRET_WEAPONS[TURRET_TYPE_HEAVY]["life"]
 
 def _load_ship_hit_radii(specs_dir=SPECS_DIR):
     """{config.ID: hull radius (world u)} from each ship spec's collision .papa: the farthest vertex
@@ -1875,10 +1941,13 @@ TURRETS = _build_turret_registry()
 # Only spawned in Capture-the-Flag mode (this gs_stub instance runs MB_GAME_MODE=2).
 SPAWN_FLAGS   = (GAME_MODE == MODE_CAPTURE_THE_FLAG)
 NID_FLAG_BASE = 800          # clear of turrets(700..) / tracers(600) / rocks(200..)
-# Flag spawn point relative to its carrier (carrier-LOCAL, Z up). Real flag bone not
-# yet extracted from the .papa — start above the deck so it's unmistakably visible,
-# then refine to the true spawn bone once it renders. Tweakable.
-FLAG_BASE_OFFSET = (0.0, 0.0, 200.0)
+# Flag base = the carrier model's `Flag_Platform` node (2026-11-29). Both carrier .papa files
+# put it at model (132.77, 215.0, 140.0); the papa node table is 32-byte records [i16 name,
+# pad, 3f pos, 4f quat] at the model's 2nd offset. Model -> carrier-local = ((x - 7.773) * 2,
+# 2y, 2z) (model translation -7.773 X, world scale 2.0) — the same rule reproduces the
+# winedbg-measured turret mounts exactly (turret01 188,-355.91,84.48 -> 360.46,-711.82,168.95).
+# In game this is the green capture ring on the carrier's top rear corner. Was (0, 0, 200).
+FLAG_BASE_OFFSET = (250.0, 430.0, 280.0)
 
 def _build_flag_registry():
     """nid -> {pos(world), team}. One flag per carrier (gov team 0, pir team 1),
@@ -1904,7 +1973,7 @@ FLAGS = _build_flag_registry()
 # the owning team touches it). Proximity is measured against each ship's last known
 # world pos (cl.last_pos, the off74 field gs_stub already tracks for hit-tests).
 FLAG_PICKUP_RADIUS  = 180.0   # enemy ship within this of the flag -> pickup
-FLAG_CAPTURE_RADIUS = 350.0   # carrier within this of its OWN base -> capture
+FLAG_CAPTURE_RADIUS = 100.0   # carrier within this of its OWN base (Flag_Platform) -> capture (350 felt loose, 2026-11-29)
 FLAG_RETURN_RADIUS  = 180.0   # owning-team ship within this of a dropped flag -> return
 FLAG_RETURN_SECS    = 30.0    # a dropped flag auto-returns after this long untouched
 FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long before it can
@@ -1914,6 +1983,9 @@ FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long bef
 # centre sits right in the chase-cam's view; drop it below the ship so it stops blocking
 # the screen. Tune freely (refine to ship-local once a good magnitude is found).
 FLAG_CARRY_OFFSET   = (0.0, 0.0, -80.0)
+# 2026-11-29: a carried flag is ATTACHED to the carrier's ship like retail (client draws it at the
+# ship's Attach node). MB_FLAG_ATTACH=0 = the old server-streamed position (FLAG_CARRY_OFFSET).
+FLAG_ATTACH         = os.environ.get("MB_FLAG_ATTACH", "1") != "0"
 CTF_CAPTURE_LIMIT   = int(os.environ.get("MB_CTF_CAPTURE_LIMIT", "10"))  # retail: first to 10 (guide; HUD meter /10); 1 = quick win for tests
                               # first team to this many captures wins. NOTE: the client's
                               # HUD team-progress meter is hard-calibrated to 10 (FUN_004959e0
@@ -1922,6 +1994,11 @@ CTF_CAPTURE_LIMIT   = int(os.environ.get("MB_CTF_CAPTURE_LIMIT", "10"))  # retai
 _ctf_score = {0: 0, 1: 0}     # team -> captures (0=gov, 1=pir)
 
 def _team_base(team):
+    """Where team `team` scores a capture: its own flag's home on the carrier's Flag_Platform
+    (the green ring in game) — was the carrier centre until 2026-11-29."""
+    for f in FLAGS.values():
+        if f["team"] == team:
+            return f["pos"]
     return GOV_CARRIER_POS if team == 0 else PIRATE_CARRIER_POS
 
 def _dist2(a, b):
@@ -1940,11 +2017,29 @@ class FlagRuntime:
         self.captures = 0           # times THIS flag has been captured (= the score of
                                     # the team that captures it; -> flag+0xC8 wire field)
 
-    def msg(self):
-        """The wire update reflecting the current runtime state."""
+    def msg(self, viewer=None):
+        """The wire update reflecting the current runtime state, for client `viewer` (needed
+        for an attached flag: each client knows the carrier's ship under its own net id)."""
+        if not FLAG_ATTACH:
+            if self.state == "base":
+                return repl_flag_at_base(self.nid, self.home)
+            return repl_flag_streamed(self.nid, self.pos)   # carried / dropped
         if self.state == "base":
-            return repl_flag_at_base(self.nid, self.home)
-        return repl_flag_streamed(self.nid, self.pos)   # carried / dropped
+            return repl_flag_home(self.nid, self.home)
+        if self.state == "carried" and self.carrier is not None and viewer is not None:
+            cr = self.carrier
+            return repl_flag_attached(self.nid, cr.player_nid if viewer is cr else cr.rplayer)
+        return repl_flag_detached(self.nid, self.pos)
+
+def _send_flag(fr):
+    """fr's current state to every synced client, each with its own view of the carrier."""
+    with _clients_lock:
+        cs = [c for c in _clients if c.alive and c.synced and not c.is_dummy]
+    for c in cs:
+        try:
+            send_msg(c.conn, fr.msg(c))
+        except Exception as e:
+            log(f"  [ctf] flag -> {c.name} failed: {e}")
 
 _flags_rt = {nid: FlagRuntime(nid, f["team"], f["pos"]) for nid, f in FLAGS.items()}
 
@@ -2208,22 +2303,30 @@ def _hit_shot(snid, shooter, dmg):
     op1 destruction FX on every client, cancel any queued carrier damage, remove the model."""
     if not TORPEDO_SHOOTDOWN:
         return
+    with _sec_lock:
+        info = _sec_info.get(snid)
+    w = info["weapon"] if info else {}
+    if w.get("ignore_bullets"):
+        return                                       # s74: bullets pass through rockets
     with _live_shots_lock:
         if snid not in _live_shots:
             return
         firer = _live_shots[snid]
         prev = _shot_hp.get(snid, TORPEDO_HP)
-        if prev <= 0.0:
+        if prev < 0.0:
             return                                   # already killed; model removal pending
         hp = prev - dmg
-        _shot_hp[snid] = min(hp, 0.0) if hp <= 0.0 else hp
+        _shot_hp[snid] = -1.0 if hp <= 0.0 else hp
         if hp > 0.0:
             return
         _pending_carrier.pop(snid, None)
     _detonate_shot(snid)
-    log(f"  [combat] {shooter.name} SHOT DOWN torpedo nid={snid} (fired by {firer.name})")
-    _stat(shooter, "torpedo_kills")                  # s63
-    _broadcast_scoreboard()
+    by = shooter.name if shooter is not None else "a turret"
+    log(f"  [combat] {by} SHOT DOWN {w.get('name', 'shot')} nid={snid} (fired by {firer.name})")
+    if shooter is not None and shooter is not firer and w.get("awards_kill", True):
+        _stat(shooter, "torpedo_kills")              # s63; retail: spec awardsTorpedoKill (+0x99)
+        _toast("!LOC0106:%0% has taken out a torpedo!\n", shooter.name)
+        _broadcast_scoreboard()
 
 _used_slots = set()                # slots currently in use; reused on disconnect so two
                                    # players always get slot0+slot1 -> gov+pirate (the slot
@@ -2289,6 +2392,10 @@ class ClientState:
         self.synced = False
         self.captures = 0          # CTF: flags this player personally carried home (Tab scoreboard)
         self.stats = {}            # s63: match counters (mbdata.SCORING_EVENTS names + "deaths")
+        self.life_score0 = 0       # live score when the current life began (bounty tiers)
+        self.bounty = 0            # s74: Cred on this player's head (player+0xa4, dirty 0x80)
+        self.last_shot_nid = None  # s74: newest secondary (rocket remote detonation)
+        self.has_flag = False      # s74: carrying a CTF flag (player+0xd0, dirty 0x200)
         self.life_gen = 0          # s64: bumped by a rematch reset; stale launch/respawn timers bail
         self.chat_t = 0.0          # s65: last relayed chat line (retail 0.5 s rate limit)
         self.is_dummy = False      # s66: server-side target dummy (TARGET_DUMMIES)
@@ -2684,7 +2791,8 @@ def _turret_ai_loop():
                        and (c.last_render_pos or c.last_pos)
                        and (now - c.deploy_t) >= TURRET_SPAWN_GRACE     # respawn grace
                        and not c.is_dummy]                              # s66
-        if not players:
+        shots = _turret_shot_targets()             # s74: enemy secondaries are targets too
+        if not players and not shots:
             # No targets: cease fire on any turret still firing (don't leave +0x170 stuck on).
             _turret_aim_dir.clear()
             if TURRET_FIRE:
@@ -2705,54 +2813,71 @@ def _turret_ai_loop():
             outward = t.get("outward")
             fov_cos = t["fov_cos"]
             trange = t["range"]
+            def in_sight(pos, d):
+                if TURRET_LOS and outward and d > 1e-3:
+                    # facing/LOS: target must be in the mount's forward cone (else hull blocks).
+                    dirx = ((pos[0]-tpos[0])/d, (pos[1]-tpos[1])/d, (pos[2]-tpos[2])/d)
+                    if (dirx[0]*outward[0] + dirx[1]*outward[1] + dirx[2]*outward[2]) < fov_cos:
+                        return False               # outside the engage cone -> no line of sight
+                if TURRET_LOS_MESH and _carrier_meshes:
+                    # s60: the turret's own hull (real collision mesh) must not be in the way.
+                    own_nid = NID_CARRIER if fac == 0 else NID_CARRIER2
+                    mesh = _carrier_meshes.get(own_nid)
+                    if mesh is not None and mesh.segment_blocked(tpos, pos, skip_near=TURRET_LOS_SKIP):
+                        return False               # hull between mount and target
+                return True
             for c in players:
                 if c.carrier_idx == fac:           # same team -> friendly
                     continue
                 ppos = c.last_render_pos or c.last_pos
                 d = math.dist(tpos, ppos)
-                if d > trange:
+                if d > trange or not in_sight(ppos, d):
                     continue
-                if TURRET_LOS and outward and d > 1e-3:
-                    # facing/LOS: player must be in the mount's forward cone (else hull blocks).
-                    dirx = ((ppos[0]-tpos[0])/d, (ppos[1]-tpos[1])/d, (ppos[2]-tpos[2])/d)
-                    if (dirx[0]*outward[0] + dirx[1]*outward[1] + dirx[2]*outward[2]) < fov_cos:
-                        continue                   # outside the engage cone -> no line of sight
-                if TURRET_LOS_MESH and _carrier_meshes:
-                    # s60: the turret's own hull (real collision mesh) must not be in the way.
-                    own_nid = NID_CARRIER if fac == 0 else NID_CARRIER2
-                    mesh = _carrier_meshes.get(own_nid)
-                    if mesh is not None and mesh.segment_blocked(tpos, ppos, skip_near=TURRET_LOS_SKIP):
-                        continue                   # hull between mount and player
                 if best_d is None or d < best_d:
                     best_d, best, best_pos = d, c, ppos
+            # s74: the retail AI (turret tick FUN_005693c0) takes the NEAREST enemy Targetable it
+            # can see — ships and secondaries alike — so a rocket fired ahead draws the fire.
+            best_shot = None
+            for snid, steam, spos, svel in shots:
+                if steam == fac:
+                    continue
+                d = math.dist(tpos, spos)
+                if d > trange or (best_d is not None and d >= best_d) or not in_sight(spos, d):
+                    continue
+                best_d, best, best_pos, best_shot = d, None, spos, (snid, svel)
+            found = best is not None or best_shot is not None
             aim_pos = None
-            if best is not None:
+            if found:
                 aim_pos = best_pos
                 if TURRET_LEAD:
                     # s61: lead the target like the retail AI. The client's own rounds fly down
                     # this barrel, so the visible bullets go where the simulated ones do.
-                    aim_pos = turret_ballistics.lead_point(tpos, best_pos, _ship_vel(best),
-                                                           TURRET_WEAPONS[t["type"]]["speed"])
+                    aim_pos = turret_ballistics.lead_point(
+                        tpos, best_pos, _ship_vel(best) if best is not None else best_shot[1],
+                        TURRET_WEAPONS[t["type"]]["speed"])
             aim_dir = turret_ballistics.direction(tpos, aim_pos) if aim_pos is not None else None
             if aim_dir is None:
                 _turret_aim_dir.pop(tnid, None)
             else:
                 _turret_aim_dir[tnid] = aim_dir
-            if TURRET_AIM and best is not None:
+            if TURRET_AIM and found:
                 # Swing the model to face the victim by streaming its orientation (+0x10c) every
                 # tick (fast => smooth track; world-space => broadcast; client slerps between).
                 _broadcast_all(repl_turret_orient(
                     tnid, _aim_quat(tpos, aim_pos, world_up=t.get("world_up"))))
                 if TURRET_AIM_TARGET:   # also set the target ref (per-recipient) — full fire state
-                    cur_key = best.rship
+                    cur_key = best.rship if best is not None else ("shot", best_shot[0])
                     if _turret_target.get(tnid) != cur_key:
                         _turret_target[tnid] = cur_key
-                        send_msg(best.conn, repl_turret_target(tnid, NID_SHIP))
-                        _broadcast_others(best, repl_turret_target(tnid, best.rship))
+                        if best is None:           # a shot has the same net id on every client
+                            _broadcast_all(repl_turret_target(tnid, best_shot[0]))
+                        else:
+                            send_msg(best.conn, repl_turret_target(tnid, NID_SHIP))
+                            _broadcast_others(best, repl_turret_target(tnid, best.rship))
             if TURRET_FIRE:
                 # Drive the client's own weapon tick: +0x170=1 while a target is in range makes the
                 # turret auto-fire its real weapon locally (MG/beam) at its cooldown. Edge-triggered.
-                want = best is not None
+                want = found
                 if _turret_firing.get(tnid, False) != want:
                     _turret_firing[tnid] = want
                     _broadcast_all(repl_turret_fireflag(tnid, want))
@@ -2794,6 +2919,17 @@ def _turret_ai_loop():
 
 # ── s61: turret projectile sim (see TURRET_PROJECTILES) ──────────────────────────────────
 _turret_rounds = turret_ballistics.RoundSim()   # owned by _turret_round_loop only
+
+def _turret_shot_targets(hittable=False):
+    """Live secondaries the turrets can see: [(nid, team, pos, vel)], or with hittable=True the
+    ones a round can hit [(nid, team, pos, vel, radius)] (not the bullet-proof rockets)."""
+    if not (TURRET_TARGET_SHOTS and SECONDARY_SIM):
+        return []
+    with _sec_lock:
+        if hittable:
+            return [(nid, sh.team, sh.pos, sh.vel, sh.radius) for nid, sh in _sec_sim.shots.items()
+                    if nid in _sec_info and not _sec_info[nid]["weapon"].get("ignore_bullets")]
+        return [(nid, sh.team, sh.pos, sh.vel) for nid, sh in _sec_sim.shots.items()]
 
 def _ship_vel(c):
     """World velocity of c's ship from its recent state samples (lead + the swept hit test)."""
@@ -2865,7 +3001,14 @@ def _turret_round_loop():
                            and (now - c.deploy_t) >= TURRET_SPAWN_GRACE and not c.is_dummy]
             targets = [(c, c.carrier_idx, _ship_pos(c), _ship_vel(c), _ship_hit_radius(c))
                        for c in victims]
+            # s74: rounds also hit enemy torpedoes / missiles (any hit destroys one); rockets
+            # ignore bullets, so they soak up the fire untouched
+            targets += [(("shot", snid), team, pos, vel, radius + TURRET_ROUND_HIT_PAD)
+                        for snid, team, pos, vel, radius in _turret_shot_targets(hittable=True)]
             for c, _tnid, dmg, impact in _turret_rounds.step(dt, targets):
+                if isinstance(c, tuple):
+                    _hit_shot(c[1], None, max(dmg, TORPEDO_HP))
+                    continue
                 hit = pending.setdefault(c, [0.0, impact, 0])
                 hit[0] += dmg
                 hit[1] = impact
@@ -2910,6 +3053,8 @@ MISSILE_TURN_HZ      = float(os.environ.get("MB_MISSILE_TURN_HZ", "60"))  # reta
 MISSILE_UPDATE_HZ    = float(os.environ.get("MB_MISSILE_UPDATE_HZ", "15"))  # steered-shot UPDATE
                                 # rate (0 = never send: homing still decides hits, clients see a
                                 # straight flight)
+TRIGGER_DETONATE     = os.environ.get("MB_TRIGGER_DETONATE", "1") != "0"   # s74: rockets detonate
+                                # where they are when their firer presses fire again
 SECONDARY_DIRECT_CAP = float(os.environ.get("MB_SECONDARY_DIRECT_CAP", "0"))  # 0 = retail: a direct
                                 # torpedo hit is its full 2,000,000; >0 caps direct-hit ship damage
 BLAST_LOS_SKIP       = 5.0      # u: blast line-of-sight ray starts this far from the blast point
@@ -2990,7 +3135,8 @@ def _secondary_launch(nid, shooter, sec, pos, vel, pool=0, quat=(1.0, 0.0, 0.0, 
     """Hand a freshly spawned secondary to the flight sim (target = lock key for homing)."""
     w = sec or {"name": "default", "dmg": COMBAT_SECONDARY_DMG, "life": DESTROY_SHOTS_TTL,
                 "arming": 0.0, "explrad": 0.0, "explmult": 1.0, "collision": "", "dmgtype": "",
-                "bonus": 0.0, "turn": 0.0, "lock": False}
+                "bonus": 0.0, "turn": 0.0, "lock": False, "trigger": False,
+                "ignore_bullets": False}
     radius = _shot_radius(w["collision"]) if w.get("collision") else 8.0
     turn = w.get("turn", 0.0) if target is not None else 0.0
     with _sec_lock:
@@ -2998,6 +3144,7 @@ def _secondary_launch(nid, shooter, sec, pos, vel, pool=0, quat=(1.0, 0.0, 0.0, 
                           "fwd0": _norm(quat_forward(quat)), "target": target, "sent_t": 0.0}
         _sec_sim.add(nid, pos, vel, w["life"], w["arming"], radius, shooter.carrier_idx,
                      target=target, turn=turn)
+    shooter.last_shot_nid = nid          # retail player+0xd8: the shot a trigger press detonates
 
 def _sec_locate(key):
     """Where a homing shot steers: a live enemy ship's hull or a live turret's pivot."""
@@ -3066,6 +3213,8 @@ def _secondary_resolve(kind, shot, key, point, armed):
     turret_hit = kind == "target" and isinstance(key, tuple)
     if kind == "obstacle":
         what = f"carrier {key}"
+    elif kind == "trigger":
+        what = "its trigger"
     else:
         what = f"turret {key[1]}" if turret_hit else key.name
     if not armed:
@@ -3112,6 +3261,24 @@ def _secondary_resolve(kind, shot, key, point, armed):
     log(f"  [sec] {shooter.name} {w['name']} nid={shot.nid} DETONATED on {what} after "
         f"{shot.age:.1f}s: ships [{', '.join(dealt)}], {len(turret_hits)} turret(s)"
         f"{' + carrier hull' if hull else ''}")
+
+def _trigger_detonate(cl):
+    """s74: rocket remote detonation. The client sends Player message type 7 when fire is pressed
+    with a `useTrigger` shot in flight; the retail server (Player serverProcessMessage 0x479e90
+    case 7 -> FUN_0047ca90 -> shot FUN_00558e80) takes the player's newest shot (player+0xd8) and,
+    if its spec has useTrigger and it has armed (shot+0xf0 <= 0), blasts where it is (FUN_00556700),
+    sends op1 and destroys it."""
+    if not TRIGGER_DETONATE:
+        return
+    with _sec_lock:
+        nid = cl.last_shot_nid
+        shot = _sec_sim.shots.get(nid)
+        info = _sec_info.get(nid)
+        if shot is None or info is None or not info["weapon"].get("trigger") \
+                or shot.age < shot.arming:
+            return
+        _sec_sim.remove(nid)
+    _secondary_resolve("trigger", shot, None, shot.pos, True)
 
 def _push_shot_update(nid, pos, vel, info):
     """Send a steered shot's new course to every client (per-recipient owner/shooter/target ids)."""
@@ -3245,6 +3412,22 @@ def _health_tick(now):
         if (now - cl.hp_sync_t) < 1.0 / max(HEALTH_SYNC_HZ, 0.1):
             continue
         _send_health(cl, now)
+
+def _primary_damage(cl, burst, target_hp=None):
+    """Damage of one PRIMARY hit message from `cl`. The burst's f32 dmg arrives as 1.0 (the
+    client leaves it for the server), so each bullet is POOL_DMG[its weaponSpecIdx] ×
+    COMBAT_PRIMARY_SCALE; a misparsed / unknown-pool burst falls back to the shooter's primary
+    spec. target_hp = the hit SHIP's health: its bullets then follow the retail takeDamage bonus
+    rule (PRIMARY_BONUS_DMG). Turrets and shots pass None (flat)."""
+    base = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) * COMBAT_PRIMARY_SCALE if burst else 0.0
+    if not (0.0 < base <= 2000.0):
+        prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") if PER_SHIP_WEAPONS else None
+        return (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) if prim else COMBAT_PRIMARY_DMG
+    if target_hp is None or not PRIMARY_BONUS_DMG:
+        return base
+    return weapon_damage.burst_damage(
+        [(POOL_DMG.get(bl[1], 0.0), POOL_BONUS.get(bl[1], 0.0)) for bl in burst],
+        target_hp, COMBAT_PRIMARY_SCALE)
 
 def apply_damage(victim, dmg, impact, attacker=None):
     """Server-authoritative damage (Track A). Subtract victim HP, replicate the hit to the
@@ -3422,6 +3605,10 @@ def _ship_pos(c):
 # within 30 s of its death = kill, the one before = assist).
 SCOREBOARD_TOAST = os.environ.get("MB_SCOREBOARD_TOAST", "0") != "0"   # s52 GUI test: MCO op1 is the
                                 # centre-screen toast feed, NOT the Tab table -> off by default
+BOUNTIES = os.environ.get("MB_BOUNTIES", "1") != "0"   # high-value-target bounty: a player who
+                                # scored 500 / 800 / 1500 in one life carries 250 / 500 / 1000 Cred
+                                # (scoring spec highValueTargetList) for whoever kills them. s74:
+                                # replicated like retail (HUD marker + event lines).
 _kill_log = match_stats.DamageLog()
 _kill_log_lock = threading.Lock()
 
@@ -3444,6 +3631,15 @@ def _credit_death(victim):
     _stat(victim, "deaths")
     _stat(killer, "kills")
     _stat(assist, "assists")
+    if killer is not None and BOUNTIES and victim.bounty > 0:
+        # retail Player::onKill FUN_00478600: the killer collects the bounty on the victim's head
+        _stat(killer, mbdata.BOUNTY_COUNTER, victim.bounty)
+        log(f"  [stats] bounty: {killer.name} +{victim.bounty} for {victim.name}")
+        _toast("!LOC0228:%0% has collected %1%'s %2%CR bounty!\n",
+               killer.name, victim.name, victim.bounty)
+        _send_player_update(killer, lambda nid: repl_player_bounty_collected(
+            nid, killer.stats.get(mbdata.BOUNTY_COUNTER, 0)))
+    victim.life_score0 = _event_score(victim)    # the next life starts counting here
     if killer is not None and any(fr.state == "carried" and fr.carrier is victim
                                   for fr in _flags_rt.values()):
         _stat(killer, "flag_kills")
@@ -3459,6 +3655,40 @@ def _credit_death(victim):
 def _live_score(c):
     """Score so far from the mode's scoring spec (no play/win bonus until the match ends)."""
     return mbdata.match_score(SCORING_SPEC, c.stats, won=False, played=False)
+
+def _event_score(c):
+    """The client's own Score (FUN_0047b220): the event counters only, no collected bounties."""
+    return _live_score(c) - int(c.stats.get(mbdata.BOUNTY_COUNTER, 0))
+
+def _toast(fmt, *args):
+    """A retail event line on every client's HUD (repl_mco_toast)."""
+    with _clients_lock:
+        to = [c.name for c in _clients if c.alive and c.synced and not c.is_dummy]
+    log(f"  [toast] {fmt.split(':', 1)[-1].strip()!r} {list(args)} -> {to}")
+    _broadcast_all(repl_mco_toast(fmt, *args))
+
+def _send_player_update(c, build):
+    """A Player UPDATE about c: build(nid) to c itself (its own player nid) and to everyone else
+    (c's remote player nid)."""
+    try:
+        if c.alive and c.synced:
+            send_msg(c.conn, build(c.player_nid))
+    except Exception as e:
+        log(f"  [stats] player update -> {c.name} failed: {e}")
+    _broadcast_others(c, build(c.rplayer))
+
+def _update_bounty(c):
+    """Retail Player::updateBounty FUN_0047c620, run after every scoring event: the bounty on a
+    player's head is the highValueTargetList tier (FUN_0052ac80 = match_stats.bounty) for the
+    score made in the current life. Replicated (dirty 0x80 -> the HUD marker) and announced."""
+    new = match_stats.bounty(SCORING_SPEC, _event_score(c) - c.life_score0) if BOUNTIES else 0
+    old, c.bounty = c.bounty, new
+    if new == old == 0:
+        return
+    _send_player_update(c, lambda nid: repl_player_bounty(nid, new))   # also re-sent unchanged,
+    if new > 0 and new != old:                                         # for players who joined since
+        _toast("!LOC0188:A %1%CR bounty has been placed on %0%!\n" if old < 1 else
+               "!LOC0189:%0%'s bounty has been raised to %1%CR!\n", c.name, new)
 
 def _scoreboard_msg():
     """Build the Tab/stat scoreboard: header = team standings (CTF captures, S&D kills, CA carrier
@@ -3500,6 +3730,7 @@ def _broadcast_scoreboard():
         players = [c for c in _clients if c.alive]
     for c in players:
         _send_player_stats(c)
+        _update_bounty(c)
     if SCOREBOARD_TOAST:
         _broadcast_all(_scoreboard_msg())
 
@@ -3515,6 +3746,10 @@ CHAT_RELAY       = os.environ.get("MB_CHAT", "1") != "0"
 CHAT_TEAM_TYPE   = int(os.environ.get("MB_CHAT_TEAM_TYPE", "2"))   # which of 2/3 is team-only —
                                 # ASSUMED 2 from the relay's argument layout; swap if team chat
                                 # reaches the enemy
+# 2026-11-29 GUI test: type 2 = CMT_TeamChat (relay arg team=1), type 3 = CMT_LobbyChat — the client
+# has NO all-chat in a match, so retail players never talk across teams. For a LAN group that just
+# looks broken, so in-match chat goes to everyone unless MB_CHAT_TEAM_ONLY=1 (retail).
+CHAT_TEAM_ONLY   = os.environ.get("MB_CHAT_TEAM_ONLY", "0") != "0"
 CHAT_RATE_SECS   = 0.5          # retail per-player minimum interval (0x8f4c90)
 CHAT_NAME_PREFIX = os.environ.get("MB_CHAT_NAME_PREFIX", "1") != "0"
 CHAT_MAX_LEN     = 200
@@ -3540,6 +3775,15 @@ def repl_player_chat(player_nid, text):
     b = text.encode("utf-8", "replace")
     return repl_submsg(player_nid, bytes([0x04]) + vle(len(b)) + b)
 
+def _chat_line_for(c, text):
+    """s72: the lobby chat panel appends every message to ONE text buffer with no break (client
+    0x47a760 case 4 -> HumanUI vtable+0x48 FUN_00451dd0 -> FUN_004679d0 -> FUN_0057a530), so two
+    notices ran together ("...Rock FieldVeto passed..."). A player on the lobby screen (not in the
+    match, not on the results) gets each line newline-terminated; the in-match HUD path
+    (FUN_00421200) already shows each message as its own line."""
+    lobby_screen = not c.in_match and _phase != PHASE_POST
+    return text + "\n" if lobby_screen else text
+
 def _chat_command(cl, text):
     """Hook for "!" chat commands (map / mode voting). True = handled, don't relay."""
     return False
@@ -3556,15 +3800,17 @@ def _relay_chat(cl, text, team_only, now=None):
     cl.chat_t = now
     if text.startswith("!") and _chat_command(cl, text):
         return 0
-    line = f"{cl.name}: {text}" if CHAT_NAME_PREFIX else text
-    if team_only:
-        line = f"[team] {line}"
+    # The client already formats its team chat as "[color:<team>]Name[color:white] says: text";
+    # only add the name when it isn't there.
+    named = " says: " in text and cl.name in text.split(" says: ", 1)[0]
+    line = f"{cl.name}: {text}" if CHAT_NAME_PREFIX and not named else text
+    team_only = team_only and CHAT_TEAM_ONLY
     with _clients_lock:
-        recipients = [c for c in _clients if c.alive and c.synced
+        recipients = [c for c in _clients if c.alive and c.synced and not c.is_dummy
                       and (not team_only or c.carrier_idx == cl.carrier_idx)]
     for c in recipients:
         try:
-            send_msg(c.conn, repl_player_chat(c.player_nid, line))
+            send_msg(c.conn, repl_player_chat(c.player_nid, _chat_line_for(c, line)))
         except Exception as e:
             log(f"  [chat] -> {c.name} failed: {e}")
     log(f"  [chat] {'team ' if team_only else ''}from {cl.name}: {text!r} -> {len(recipients)}")
@@ -3589,6 +3835,7 @@ SKYBOX_SWAP  = os.environ.get("MB_SKYBOX_SWAP", "1") != "0"  # re-create the Sky
 SKYBOX_GAP   = float(os.environ.get("MB_SKYBOX_GAP", "1.0"))  # s69: seconds from destroy to create
 NID_SKYBOX_BASE = 900          # s69: a rebuilt level's Skybox gets a fresh net_id 900, 901, ... 999
 _sky_nid = NID_SKYBOX          # net_id of the Skybox every synced client has (guarded by _world_lock)
+_rock_base = NID_ROCK_BASE     # s72: first rock nid of the built level's band (guarded by _world_lock)
 PHASE_LOBBY, PHASE_MATCH, PHASE_POST = 2, 3, 4
 SPECS_ROOT = os.path.dirname(SPECS_DIR.rstrip("/"))
 _RETAIL_LEVELS = (             # levels.json order — used only if the specs can't be read
@@ -3611,6 +3858,8 @@ INITIAL_LEVEL = lobby_vote.level_index(LEVELS, os.environ.get("MB_LEVEL", "rock-
 # Per-level asteroid field for the generator below. rock-field = the pre-s68 layout (unchanged);
 # broken-moon / broadsides are PROVISIONAL shapes (a tighter, taller cluster with more moons / a
 # long flat lane) until their retail recipes (FUN_0045ce80 / FUN_0045fb20) are decoded.
+RETAIL_LEVELS = os.environ.get("MB_RETAIL_LEVELS", "1") != "0"   # s74: the shipped rock recipes
+                                # (level_layout.RETAIL_RECIPES); 0 = the layouts below
 LEVEL_ROCKS = {
     "rock-field":  {"seed": ASTEROID_SEED, "count": ASTEROID_COUNT, "extent": ASTEROID_EXTENT,
                     "moons": MOON_COUNT, "moon_distance": MOON_DISTANCE},
@@ -3634,52 +3883,24 @@ def _mode_name(mode):
 def _level_name(idx):
     return LEVELS[idx]["name"] if 0 <= idx < len(LEVELS) else f"level {idx}"
 
-def _rock_layout(level_idx):
-    """[(nid, create msg)] for a level's asteroid field: a wide asteroid slab kept clear of both
-    carriers' launch zones plus a few large moons placed separately. Deterministic per level, so
-    every client and every reconnect agree (and a level swap can destroy exactly these nids)."""
+def _rock_layout(level_idx, base=NID_ROCK_BASE):
+    """[(nid, create msg)] for a level's asteroid field (level_layout.py): a wide asteroid slab plus a
+    few large moons, every rock kept off both carrier hulls and launch corridors. Deterministic per
+    level, so every client and every reconnect agree; `base` = the nid band the world uses (s72: a
+    level swap moves to the other band so no nid is destroyed and re-created in one burst)."""
     if not ASTEROID_FIELD:
         return []
     key = LEVELS[level_idx]["key"] if 0 <= level_idx < len(LEVELS) else ""
-    p = LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"])
-    rng = random.Random(p["seed"])
-    ex, ey, ez = p["extent"]
-    bubble2 = ASTEROID_CLEAR_BUBBLE * ASTEROID_CLEAR_BUBBLE
-
-    def _clear(px, py, pz):
-        for cx, cy, cz in (GOV_CARRIER_POS, PIRATE_CARRIER_POS):
-            dx, dy, dz = px - cx, py - cy, pz - cz
-            if dx*dx + dy*dy + dz*dz < bubble2:
-                return False
-        return True
-
-    def _rand_quat():
-        q = [rng.gauss(0, 1) for _ in range(4)]
-        qn = math.sqrt(sum(c*c for c in q)) or 1.0
-        return tuple(c/qn for c in q)
-
-    def _spin(mx):
-        return tuple(rng.uniform(-mx, mx) for _ in range(3))
-
-    out, nid = [], NID_ROCK_BASE
-    for _ in range(p["count"]):          # asteroid slab (specSel 1..6)
-        rx, ry, rz = rng.uniform(-ex, ex), rng.uniform(-ey, ey), rng.uniform(-ez, ez)
-        if not _clear(rx, ry, rz):
-            continue
-        out.append((nid, repl_create_rock(nid, spec_sel=rng.randint(1, 6), pos=(rx, ry, rz),
-                                          quat=_rand_quat(), scale=_spin(ASTEROID_SPIN_MAX))))
-        nid += 1
-    for _ in range(p["moons"]):          # large moons (specSel 0), far out
-        for _try in range(20):
-            ang = rng.uniform(0, 2 * math.pi)
-            dist = p["moon_distance"] * rng.uniform(0.8, 1.2)
-            mx, my, mz = math.cos(ang) * dist, math.sin(ang) * dist, rng.uniform(-ez, ez)
-            if _clear(mx, my, mz):
-                break
-        out.append((nid, repl_create_rock(nid, spec_sel=0, pos=(mx, my, mz), quat=_rand_quat(),
-                                          scale=_spin(MOON_SPIN_MAX))))
-        nid += 1
-    return out
+    carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
+    rocks = level_layout.retail_rock_layout(key, carriers, base) if RETAIL_LEVELS else None
+    if rocks is not None:
+        return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
+                for nid, sel, pos, quat, spin in rocks]
+    params = dict(LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"]),
+                  spin_max=ASTEROID_SPIN_MAX, moon_spin_max=MOON_SPIN_MAX)
+    carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
+    return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
+            for nid, sel, pos, quat, spin in level_layout.rock_layout(params, carriers, base)]
 
 def _next_sky_nid(nid):
     """A fresh Skybox net_id for a rebuilt level: 900, 901, ... 999, then 900 again."""
@@ -3687,43 +3908,50 @@ def _next_sky_nid(nid):
         return NID_SKYBOX_BASE
     return NID_SKYBOX_BASE + (nid - NID_SKYBOX_BASE + 1) % 100
 
-def _world_diff_msgs(old, new, old_sky=NID_SKYBOX, new_sky=NID_SKYBOX):
-    """Messages that turn a world built for (mode, level) `old` into `new`. When the Skybox net_id
-    changes, the old Skybox is destroyed FIRST and the new level's Skybox is created LAST.
-    s69: re-creating nid 2 right after destroying it left clients with a black sky (GUI test: only
-    the client that went through the swap). Retail never did that: each match builds a new level
+def _world_diff_msgs(old, new, old_sky=NID_SKYBOX, new_sky=NID_SKYBOX,
+                     old_rocks=NID_ROCK_BASE, new_rocks=NID_ROCK_BASE):
+    """(destroys, creates) that turn a world built for (mode, level) `old` into `new`; send them with
+    _send_world_diff (creates SKYBOX_GAP s after the destroys).
+    s69: re-creating Skybox nid 2 right after destroying it left clients with a black sky (GUI test:
+    only the client that went through the swap). Retail never did that: each match builds a new level
     object whose Skybox gets a fresh net_id (FUN_0045ccf0 -> FUN_0055b140 with id -1), and the old
-    level (and its Skybox) died at lobby start, a whole lobby earlier."""
+    level (and its Skybox) died at lobby start, a whole lobby earlier.
+    s72: the rocks had the same problem — a Rock Field -> Broken Moon swap destroyed nids 200.. and
+    re-created 200.. at once, and the new level had no asteroids (a fresh join showed them). The new
+    level's rocks now use the other nid band (level_layout.other_band) and arrive after the gap too."""
     (old_mode, old_level), (new_mode, new_level) = old, new
     old_flags = old_mode == MODE_CAPTURE_THE_FLAG
     new_flags = new_mode == MODE_CAPTURE_THE_FLAG
     swap_sky = new_sky != old_sky
-    msgs = [repl_destroy(old_sky)] if swap_sky else []
+    destroys = [repl_destroy(old_sky)] if swap_sky else []
+    creates = []
     if old_flags and not new_flags:
-        msgs += [repl_destroy(fnid) for fnid in sorted(FLAGS)]
-    if new_level != old_level:
-        msgs += [repl_destroy(nid) for nid, _ in _rock_layout(old_level)]
-        msgs += [m for _, m in _rock_layout(new_level)]
+        destroys += [repl_destroy(fnid) for fnid in sorted(FLAGS)]
+    if new_level != old_level or new_rocks != old_rocks:
+        destroys += [repl_destroy(nid) for nid, _ in _rock_layout(old_level, old_rocks)]
+        creates += [m for _, m in _rock_layout(new_level, new_rocks)]
     if new_flags and not old_flags:
-        msgs += [repl_create_flag(fnid, team=FLAGS[fnid]["team"], pos=FLAGS[fnid]["pos"])
-                 for fnid in sorted(FLAGS)]
+        creates += [repl_create_flag(fnid, team=FLAGS[fnid]["team"], pos=FLAGS[fnid]["pos"])
+                    for fnid in sorted(FLAGS)]
     if swap_sky:
-        msgs.append(repl_create_skybox(new_sky, LEVELS[new_level]["skybox"] or "starcube3"))
-    return msgs
+        creates.append(repl_create_skybox(new_sky, LEVELS[new_level]["skybox"] or "starcube3"))
+    return destroys, creates
 
-def _send_world_diff(send, msgs, sky_swapped):
-    """Send a world diff; a swapped Skybox's create (always last) goes SKYBOX_GAP s after the rest."""
-    for m in (msgs[:-1] if sky_swapped else msgs):
+def _send_world_diff(send, destroys, creates):
+    """Send a world diff: the destroys, then — SKYBOX_GAP s later when anything was destroyed — the
+    creates, so no replacement lands in the same burst as the removal of what it replaces."""
+    for m in destroys:
         send(m)
-    if sky_swapped:
+    if destroys and creates:
         time.sleep(SKYBOX_GAP)
-        send(msgs[-1])
+    for m in creates:
+        send(m)
 
 def _apply_vote_to_world(mode, level):
     """Match start: switch the shared world to the voted mode + level on every client."""
-    global _built, _sky_nid, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
+    global _built, _sky_nid, _rock_base, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
     with _world_lock:
-        old, old_sky = _built, _sky_nid
+        old, old_sky, old_rocks = _built, _sky_nid, _rock_base
         new = (mode, level if LEVEL_SWAP else old[1])
         if new == old:
             return
@@ -3733,13 +3961,16 @@ def _apply_vote_to_world(mode, level):
             SCORING_SPEC = _load_scoring_spec()
             _reset_flags()
         new_sky = _next_sky_nid(old_sky) if SKYBOX_SWAP and new[1] != old[1] else old_sky
-        msgs = _world_diff_msgs(old, new, old_sky, new_sky)
-        _built, _sky_nid = new, new_sky
-        # still under _world_lock: a joiner's catch-up waits until the Skybox create went out
-        _send_world_diff(_broadcast_all, msgs, new_sky != old_sky)
+        new_rocks = level_layout.other_band(old_rocks) if new[1] != old[1] else old_rocks
+        destroys, creates = _world_diff_msgs(old, new, old_sky, new_sky, old_rocks, new_rocks)
+        _built, _sky_nid, _rock_base = new, new_sky, new_rocks
+        # still under _world_lock: a joiner's catch-up waits until the creates went out
+        _send_world_diff(_broadcast_all, destroys, creates)
     sky = f", skybox nid {old_sky} -> {new_sky}" if new_sky != old_sky else ""
+    rocks = f", rock nids {old_rocks}.. -> {new_rocks}.." if new_rocks != old_rocks else ""
     log(f"  [lobby] world: {_mode_name(old[0])} on {_level_name(old[1])} -> "
-        f"{_mode_name(new[0])} on {_level_name(new[1])} ({len(msgs)} msgs{sky})")
+        f"{_mode_name(new[0])} on {_level_name(new[1])} ({len(destroys)} destroys, "
+        f"{len(creates)} creates{sky}{rocks})")
 
 def _mco_state(state, winner=-1, timer=300.0):
     """MCO world-state carrying the lobby's next mode + level and their veto counts."""
@@ -3763,7 +3994,7 @@ def _send_safe(c, msg, what):
 
 def _chat_notice(players, text):
     for c in players:
-        _send_safe(c, repl_player_chat(c.player_nid, text), "notice")
+        _send_safe(c, repl_player_chat(c.player_nid, _chat_line_for(c, text)), "notice")
 
 def _lobby_timer():
     with _lobby_lock:
@@ -3780,10 +4011,10 @@ def _lobby_join_timer():
         now = time.monotonic()
         if _lobby_deadline is None:
             _lobby_deadline = now + LOBBY_SECS
-        return max(0.0, _lobby_deadline - now)
+        return lobby_vote.wire_timer(_lobby_deadline - now)   # s72: countdown the panel can show
 
 def _broadcast_lobby_state():
-    msg = _mco_state(2, -1, _lobby_timer())
+    msg = _mco_state(2, -1, lobby_vote.wire_timer(_lobby_timer()))
     for c in _lobby_humans():
         _send_safe(c, msg, "Lobby(2)")
 
@@ -3859,7 +4090,9 @@ def _lobby_check(now=None):
                 c.in_match, c.ready = True, False
             start = (humans, _vote.mode, _vote.level, ready)
         else:
-            view = (_vote.counts(), _vote.mode, _vote.level)
+            # s72: the whole seconds left are part of the view, so the lobby state (and with it the
+            # panel's "Match starts in" countdown, lobby_vote.wire_timer) is re-sent every second
+            view = (_vote.counts(), _vote.mode, _vote.level, int(max(0.0, _lobby_deadline - now)))
             push = view != _lobby_sent
             _lobby_sent = view
     _announce_vote_changes(changes)
@@ -3870,6 +4103,7 @@ def _lobby_check(now=None):
         log(f"  [lobby] starting {_mode_name(mode)} on {_level_name(level)} "
             f"({ready}/{len(humans)} ready)")
         _apply_vote_to_world(mode, level)
+        _open_match_record()                     # s72: the match row starts with the match
         _enter_match(humans)
 
 def _lobby_loop():
@@ -3936,10 +4170,10 @@ def _begin_lobby(secs, rotate):
         with _clients_lock:
             for c in _clients:
                 c.in_match, c.ready = False, False
-        _lobby_sent = (_vote.counts(), _vote.mode, _vote.level)
+        _lobby_sent = (_vote.counts(), _vote.mode, _vote.level, int(secs))
         mode, level = _vote.mode, _vote.level
     log(f"  [lobby] -> Lobby(2) for {secs:g}s: next {_mode_name(mode)} on {_level_name(level)}")
-    _broadcast_all(_mco_state(2, -1, secs))
+    _broadcast_all(_mco_state(2, -1, lobby_vote.wire_timer(secs)))
 
 def _lobby_reset_empty():
     """The last real player left: an empty server waits in the lobby with no vetoes."""
@@ -3999,7 +4233,7 @@ def _match_clock_check(now=None):
     tie = " (tie: random team)" if match_stats.leader(scores) is None else ""
     log(f"  [match] clock ran out ({MATCH_SECS:g}s): {_mode_name(GAME_MODE)} "
         f"{scores.get(0, 0):g}-{scores.get(1, 0):g} -> team {team}{tie}")
-    _declare_winner(team)
+    _declare_winner(team, "timeout")
 
 # ── s64: MATCH RESTART — rematch without restarting the stubs ─────────────────────────────
 # Retail (RoidsWorld_Update 0x493a10, server-gated; SetPhase FUN_00494630): Post-match(4) 8 s ->
@@ -4061,7 +4295,13 @@ def _reset_world_for_rematch():
                 log(f"  [rematch] destroy own ship -> {c.name} failed: {e}")
             _broadcast_others(c, repl_destroy(c.rship))
         c.hp, c.hp_synced, c.last_damage_t = c.max_hp, None, 0.0
-        c.stats, c.captures = {}, 0
+        if c.bounty:
+            _send_player_update(c, lambda nid: repl_player_bounty(nid, 0))
+        if c.stats.get(mbdata.BOUNTY_COUNTER):
+            _send_player_update(c, lambda nid: repl_player_bounty_collected(nid, 0))
+        if c.has_flag:
+            _send_player_update(c, lambda nid: repl_player_has_flag(nid, False))
+        c.stats, c.captures, c.life_score0, c.bounty, c.has_flag = {}, 0, 0, 0, False
         with c.samples_lock:
             c.samples.clear()
     # projectiles in flight
@@ -4093,32 +4333,42 @@ def _reset_world_for_rematch():
     if SPAWN_FLAGS:
         _reset_flags()
         for fr in _flags_rt.values():
-            _broadcast_all(fr.msg())
+            _send_flag(fr)
             _broadcast_all(repl_flag_score(fr.nid, 0))
     with _kill_log_lock:
         _kill_log.hits.clear()
     log(f"  [rematch] world reset: {len(players)} player(s), {len(shots)} shot(s) cleared, "
         f"{len(dead_turrets)} turret(s) re-created, {len(damaged_turrets)} refilled")
 
-def _declare_winner(team):
+_winner_lock = threading.Lock()   # s72: two win triggers in the same instant declare ONE winner
+
+def _declare_winner(team, reason="win"):
     """Broadcast the match-over MCO world-state so every client shows the result.
     The phase machine (RoidsWorld_Update switch) is server-gated (Replicator_IsServer),
     so a pure client NEVER computes the winner itself — phase + winner arrive entirely
     over the wire. The original server's MatchStep, on win, calls SetPhase(4, 8.0) =
     'Post-match wrapup' with the winner already in W+0x148; we mirror that: state=4 +
     winner=team (svarint -> world+0x10c[team]). The MCO state-change fires the client's
-    match-end UI transition (W+0x104 vtable[0x2c])."""
-    global _match_over, _phase, _match_start_t
-    _match_over = True
+    match-end UI transition (W+0x104 vtable[0x2c]). s72: returns False (and does nothing) when the
+    match was already won; reason = match.end_reason (win | timeout | admin)."""
+    global _match_over, _phase, _match_start_t, _match_mins_left
+    with _winner_lock:
+        if _match_over:
+            return False
+        _match_over = True
     with _lobby_lock:
+        started = _match_start_t
         _match_start_t = None                    # s69: the match clock stops
+    _match_mins_left = (max(0.0, MATCH_SECS - (time.monotonic() - started)) / 60.0
+                        if reason == "win" and MATCH_SECS > 0 and started is not None else 0.0)
     if REMATCH:
         with _lobby_lock:
             _phase = PHASE_POST                  # s68: no Ready/veto until the next lobby
     log(f"  [match] *** team {team} WINS the match -> MCO state=Post-match(4) winner={team}")
     _broadcast_all(_mco_state(4, team, REMATCH_POSTMATCH_SECS))
-    _record_match(team)
+    _record_match(team, reason)
     _start_rematch(team)                         # s64: 4 -> 5 -> reset -> 2 -> 3
+    return True
 
 def _load_scoring_spec():
     """Per-mode scoring table from media/roids/specs/scoring/<mode>.json (sibling of
@@ -4137,40 +4387,113 @@ def _load_scoring_spec():
 
 SCORING_SPEC = _load_scoring_spec()
 
-def _record_match(winner_team):
+# s72: the match row is opened when the match starts (real start time + level) and closed by
+# _record_match with end_reason; region = the server that hosted it, so a restarted server can
+# close the rows it left open. Players who leave mid-match keep their line (extra.left_early,
+# no Cred, no win/loss), summed with a later return.
+MODE_CODES = {MODE_CARRIER_ASSAULT: "CA", MODE_SEARCH_AND_DESTROY: "SaD", MODE_CAPTURE_THE_FLAG: "CTF"}
+MATCH_REGION = f"gs:{GAMESERVER_PORT}"
+_match_id = None               # DB row of the running match
+_match_leavers = {}            # player_id -> {"team", "ship", "stats"} of players who left it
+_match_mins_left = 0.0         # match clock left when the winner was declared (scoring spec
+                               # xpBonusPerMinuteRemaining, winners only; 0 on a timeout)
+
+def _mode_code(mode):
+    return MODE_CODES.get(mode, str(mode))
+
+def _level_key(idx):
+    return LEVELS[idx]["key"] if 0 <= idx < len(LEVELS) else str(idx)
+
+def _open_match_record():
+    """Lobby -> match: open the match row (after _apply_vote_to_world, so _built is the real world)."""
+    global _match_id
+    _match_leavers.clear()
+    if _match_id is not None:
+        try:
+            STORE.match_end(_match_id, None, end_reason="abandoned")
+        except Exception as e:
+            log(f"  [stats] closing stale match {_match_id} failed: {e}")
+        _match_id = None
+    mode, level = _built
+    try:
+        _match_id = STORE.match_start(_mode_code(mode), MATCH_REGION, _level_key(level))
+    except Exception as e:
+        log(f"  [stats] match start record failed: {e}")
+
+def _note_leaver(cl):
+    """A player leaving a running match: keep their counters for the match record."""
+    if cl.is_dummy or cl.player_id is None or not cl.in_match or _match_id is None or _match_over:
+        return
+    stats = dict(cl.stats)
+    prev = _match_leavers.get(cl.player_id)
+    if prev:
+        for k, v in prev["stats"].items():
+            stats[k] = stats.get(k, 0) + v
+    _match_leavers[cl.player_id] = {"team": cl.carrier_idx, "ship": cl.spec, "stats": stats}
+
+def _abandon_match_record(reason="abandoned"):
+    """Close the running match's row with no winner and no Cred (server emptied, admin reset,
+    restart). No-op when no match row is open or the match was already won."""
+    if _match_id is not None and not _match_over:
+        _record_match(None, reason, pay=False)
+
+def _match_line(pid, team, ship, stats, won, left=False):
+    counters = {k: v for k, v in stats.items()
+                if k in mbdata.SCORING_EVENTS or k == mbdata.BOUNTY_COUNTER}
+    score = mbdata.match_score(SCORING_SPEC, counters, won and not left, played=not left,
+                               minutes_remaining=_match_mins_left)
+    extra = {k: v for k, v in counters.items() if k not in ("kills", "assists")}
+    if left:
+        extra["left_early"] = 1
+    return counters, score, {"player_id": pid, "team": team, "ship_id": ship, "score": score,
+                             "kills": stats.get("kills", 0), "deaths": stats.get("deaths", 0),
+                             "assists": stats.get("assists", 0), "extra": extra or None}
+
+def _record_match(winner_team, end_reason="win", pay=True):
     """Persist the match outcome for every identified player and pay Cred = match
     score per the mode's scoring spec (play + win bonuses, flag captures; kill/assist/
     turret/torpedo counters are 0 until Track A tracks them). Rolls matches/wins/
     losses/score (+flag_caps) into lifetime stats. Never lets a DB problem disturb
     the match-end wire."""
+    global _match_id
     try:
+        mid, _match_id = _match_id, None
+        leavers = dict(_match_leavers)
+        _match_leavers.clear()
         with _clients_lock:
-            present = [c for c in _clients if c.player_id is not None]
-        if not present:
-            return
-        mode = {MODE_CARRIER_ASSAULT: "CA", MODE_SEARCH_AND_DESTROY: "SaD",
-                MODE_CAPTURE_THE_FLAG: "CTF"}.get(GAME_MODE, str(GAME_MODE))
-        mid = STORE.match_start(mode)
-        players, rewards = [], []
+            present = [c for c in _clients if c.player_id is not None and not c.is_dummy]
+        mode = _mode_code(GAME_MODE)
+        if mid is None:
+            if not present and not leavers:
+                return
+            mid = STORE.match_start(mode, MATCH_REGION, _level_key(_built[1]))
+        players, rewards, seen = [], [], set()
         for c in present:
+            if c.player_id in seen:
+                continue
+            seen.add(c.player_id)
+            stats = dict(c.stats)
+            back = leavers.pop(c.player_id, None)          # left earlier and came back
+            if back:
+                for k, v in back["stats"].items():
+                    stats[k] = stats.get(k, 0) + v
             won = winner_team is not None and c.carrier_idx == winner_team
-            counters = {k: v for k, v in c.stats.items() if k in mbdata.SCORING_EVENTS}
-            score = mbdata.match_score(SCORING_SPEC, counters, won)
-            extra = {k: v for k, v in counters.items() if k not in ("kills", "assists")}
-            players.append({"player_id": c.player_id, "team": c.carrier_idx,
-                            "ship_id": c.spec, "score": score,
-                            "kills": c.stats.get("kills", 0),
-                            "deaths": c.stats.get("deaths", 0),
-                            "assists": c.stats.get("assists", 0),
-                            "extra": extra or None})
-            if score > 0:
+            counters, score, line = _match_line(c.player_id, c.carrier_idx, c.spec, stats, won)
+            players.append(line)
+            if pay and score > 0:
                 rewards.append({"player_id": c.player_id, "currency": mbdata.CUR_CRED,
                                 "delta": score, "reason": "match_win" if won else "match_play"})
             log(f"  [stats] {c.name}: {'WIN' if won else 'loss'} counters={counters} "
-                f"-> score/Cred +{score}")
-        STORE.match_end(mid, winner_team, players=players, rewards=rewards)
-        log(f"  [stats] match {mid} ({mode}) recorded for {len(present)} player(s), "
-            f"winner team {winner_team}")
+                f"-> score {score}{'' if pay else ' (no Cred)'}")
+        for pid, lv in leavers.items():
+            if pid in seen:
+                continue
+            counters, score, line = _match_line(pid, lv["team"], lv["ship"], lv["stats"], False, left=True)
+            players.append(line)
+            log(f"  [stats] player {pid} left early: counters={counters}")
+        STORE.match_end(mid, winner_team, players=players, rewards=rewards, end_reason=end_reason)
+        log(f"  [stats] match {mid} ({mode}) recorded for {len(players)} player(s), "
+            f"winner team {winner_team}, {end_reason}")
     except Exception as e:
         log(f"  [stats] match record failed: {e}")
 
@@ -4256,8 +4579,16 @@ def _flag_tick(now):
         # Stream the flag's position. While carried it must update every frame to
         # follow the ship; at base/dropped a single update on the transition suffices,
         # but re-sending is cheap and keeps late/again-synced clients consistent.
-        if fr.state == "carried" or fr.state != prev_state:
-            _broadcast_all(fr.msg())
+        if fr.state != prev_state or (fr.state == "carried" and not FLAG_ATTACH):
+            _send_flag(fr)
+    # s74: tell every client who carries a flag (Player dirty 0x200 -> player+0xd0); the client
+    # slows a flag carrier's ship itself.
+    carriers = {fr.carrier for fr in _flags_rt.values() if fr.state == "carried"}
+    with _clients_lock:
+        changed = [c for c in _clients if c.has_flag != (c in carriers)]
+    for c in changed:
+        c.has_flag = c in carriers
+        _send_player_update(c, lambda nid, has=c.has_flag: repl_player_has_flag(nid, has))
 
 def _interp_emitter():
     """Emit a smooth interpolated transform for every remote ship at MP_UPSAMPLE_HZ,
@@ -4438,6 +4769,7 @@ def handle(conn, addr):
         with _world_lock:
             built_at_join = _built               # s68: the voted mode + level this world is built for
             sky_at_join = _sky_nid               # s69: the current Skybox's net_id
+            rocks_at_join = _rock_base           # s72: the current rock nid band
         sky_msg = repl_create_skybox(sky_at_join, LEVELS[built_at_join[1]]["skybox"] or "starcube3")
         log(f"  [repl] creating Skybox net_id={sky_at_join}: {sky_msg.hex()}")
         send_msg(conn, sky_msg)
@@ -4508,7 +4840,7 @@ def handle(conn, addr):
                 # the accumulated capture score so the joiner's HUD meter matches.
                 fr = _flags_rt.get(fnid)
                 if fr is not None and fr.state != "base":
-                    send_msg(conn, fr.msg())
+                    send_msg(conn, fr.msg(cl))
                 if fr is not None and fr.captures:
                     send_msg(conn, repl_flag_score(fnid, fr.captures))
             time.sleep(0.3)
@@ -4519,11 +4851,11 @@ def handle(conn, addr):
         # Deterministic RNG so the layout is stable across reconnects; rocks are kept
         # clear of both carriers' launch zones.
         if ASTEROID_FIELD:
-            rocks = _rock_layout(built_at_join[1])
+            rocks = _rock_layout(built_at_join[1], rocks_at_join)
             for _rnid, rock in rocks:
                 send_msg(conn, rock)
             log(f"  [repl] {_level_name(built_at_join[1])} rocks: {len(rocks)} "
-                f"(nid {NID_ROCK_BASE}..{NID_ROCK_BASE + len(rocks) - 1})")
+                f"(nid {rocks_at_join}..{rocks_at_join + len(rocks) - 1})")
             time.sleep(0.3)
 
         # Step 4d: target dummies — enemy-visual Ships parked in the arena so we can
@@ -4589,10 +4921,11 @@ def handle(conn, addr):
         with _world_lock:
             with _clients_lock:
                 cl.synced = True
-            if (_built, _sky_nid) != (built_at_join, sky_at_join):   # s68: rebuilt during the join
+            if (_built, _sky_nid, _rock_base) != (built_at_join, sky_at_join, rocks_at_join):
+                # s68: rebuilt during the join
                 _send_world_diff(lambda m: send_msg(conn, m),
-                                 _world_diff_msgs(built_at_join, _built, sky_at_join, _sky_nid),
-                                 _sky_nid != sky_at_join)
+                                 *_world_diff_msgs(built_at_join, _built, sky_at_join, _sky_nid,
+                                                   rocks_at_join, _rock_base))
 
         # Step 7: MCO world-state. The HumanUI screen state machine expects the
         # phase progression Idle->Lobby->Match (each transition fires
@@ -4942,15 +5275,7 @@ def handle(conn, addr):
                     _tnid = None
             if _tnid in TURRETS and _tturop == 0x02:
                 tnid = _tnid
-                burst = parse_primary_burst(data, tnid, op=0x02)
-                bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
-                       * COMBAT_PRIMARY_SCALE if burst else 0.0
-                if not (0.0 < bdmg <= 2000.0):
-                    prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
-                           if PER_SHIP_WEAPONS else None
-                    bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
-                           if prim else COMBAT_PRIMARY_DMG
-                _hit_turret(tnid, cl, bdmg)
+                _hit_turret(tnid, cl, _primary_damage(cl, parse_primary_burst(data, tnid, op=0x02)))
                 continue
             # s59d: gun hits on a live SHOT — [2][shotNid][00][burst] (NetPersistentShot::
             # serverProcessMessage op0 -> the same FUN_0042fbb0 burst handler). Shoot-down.
@@ -4958,33 +5283,19 @@ def handle(conn, addr):
                 with _live_shots_lock:
                     is_live = _tnid in _live_shots
                 if is_live:
-                    burst = parse_primary_burst(data, _tnid, op=0x00)
-                    bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
-                           * COMBAT_PRIMARY_SCALE if burst else 0.0
-                    if not (0.0 < bdmg <= 2000.0):
-                        prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
-                               if PER_SHIP_WEAPONS else None
-                        bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
-                               if prim else COMBAT_PRIMARY_DMG
-                    _hit_shot(_tnid, cl, bdmg)
+                    _hit_shot(_tnid, cl,
+                              _primary_damage(cl, parse_primary_burst(data, _tnid, op=0x00)))
                     continue
 
             if COMBAT_ENABLED and len(data) >= 3 and data[0] == 0x02 and data[2] == 0x01:
-                # s42b: the burst's f32 dmg arrives as 1.0 (client leaves it for the server) —
-                # real per-bullet damage = POOL_DMG[widx] (weapon spec by the burst's own
+                # s42b: real per-bullet damage = POOL_DMG[widx] (weapon spec by the burst's own
                 # weaponSpecIdx), scaled for the high msg rate (~20 hit-msgs/s on-target).
                 burst = parse_primary_burst(data, data[1])
-                bdmg = sum(POOL_DMG.get(bl[1], 0.0) for bl in burst) \
-                       * COMBAT_PRIMARY_SCALE if burst else 0.0
-                if not (0.0 < bdmg <= 2000.0):         # misparse/unknown-pool fallback
-                    prim = SHIP_WEAPONS.get(cl.spec, {}).get("primary") \
-                           if PER_SHIP_WEAPONS else None
-                    bdmg = (prim["dmg"] * prim["count"] * COMBAT_PRIMARY_SCALE) \
-                           if prim else COMBAT_PRIMARY_DMG
                 with _clients_lock:
                     victim = next((c for c in _clients if c.rship == data[1] and c is not cl
                                    and c.alive and c.deployed), None)
                 if victim is not None:
+                    bdmg = _primary_damage(cl, burst, target_hp=victim.hp)
                     # (s44: the gun fire the victim SEES is driven by the firing-state relay
                     # in the transform emitter — MP_FIRE_RELAY; this is purely damage adjud.)
                     apply_damage(victim, bdmg, victim.last_pos or (0.0, 0.0, 0.0),
@@ -5007,6 +5318,11 @@ def handle(conn, addr):
                 if chat is not None:
                     _relay_chat(cl, chat[1], team_only=(chat[0] == CHAT_TEAM_TYPE))
                     continue
+
+            # s74: trigger — Player message type 7, no payload (rocket remote detonation).
+            if data[:3] == bytes([0x02, cl.player_nid, 0x07]):
+                _trigger_detonate(cl)
+                continue
 
             # READY pressed: [2][1][4][on]. s68: counts toward the shared lobby start (ready share
             # > 0.59 or the lobby timer), or joins a match that is already running.
@@ -5137,6 +5453,7 @@ def handle(conn, addr):
             empty = not any(not c.is_dummy for c in _clients)   # s66: dummies don't count
         with _kill_log_lock:
             _kill_log.forget(cl)           # s63: no kill credit to / from a player who left
+        _note_leaver(cl)                   # s72: their counters still go in the match record
         if not empty:
             _broadcast_scoreboard()        # s63: drop the leaver's Tab row for everyone else
         # If this client was carrying a flag, hand it off: drop it where they were so
@@ -5147,6 +5464,7 @@ def handle(conn, addr):
         if empty and SPAWN_FLAGS:
             _reset_flags()             # fresh match next time -> flags home, score 0
         if empty:
+            _abandon_match_record()    # s72: close the match row (no winner, no Cred)
             _reset_carriers()          # s59: carriers + turrets back to full for the next match
             _lobby_reset_empty()       # s68: next arrival starts a fresh lobby
         if DESTROY_ON_DISCONNECT:
@@ -5160,6 +5478,40 @@ def handle(conn, addr):
         conn.close()
         log(f"[CONN] {addr} done")
 
+# ── s72: ADMIN CONTROL — live match control + monitoring API (gs_admin.py, docs/ADMIN_API.md) ──
+# gs_admin serves a token-protected JSON API on 127.0.0.1:CONTROL_PORT (ubernet_stub's /api/v1
+# proxies to it) whose handlers act on this module: match start/end/lobby, scores, player HP /
+# stats / kick, target dummies, whitelisted config and an in-place restart. The port is published
+# in the status file. MB_CONFIG_OVERRIDES (JSON) re-applies settings changed through the API when
+# /restart re-executes this process.
+CONTROL_PORT = int(os.environ.get("MB_CONTROL_PORT", str(GAMESERVER_PORT + 1000)))   # 0 = off
+_control_port_live = None      # the port actually serving (None = off or failed to bind)
+
+def _admin_boot():
+    """main(): config overrides from a /restart, stale match rows, then the control API."""
+    global _control_port_live
+    try:
+        import gs_admin
+    except Exception as e:
+        log(f"[admin] control API unavailable: {e}")
+        return
+    mod = sys.modules[__name__]
+    for name, value in gs_admin.apply_boot_overrides(mod).items():
+        log(f"[admin] config override {name} = {value!r}")
+    try:
+        n = STORE.abandon_open_matches(MATCH_REGION)
+        if n:
+            log(f"[stats] closed {n} match record(s) a previous run left open")
+    except Exception as e:
+        log(f"[stats] can't close stale match records: {e}")
+    if CONTROL_PORT:
+        try:
+            gs_admin.start(mod, CONTROL_PORT)
+            _control_port_live = CONTROL_PORT
+            log(f"[*] admin control API on 127.0.0.1:{CONTROL_PORT} (token: MB_ADMIN_TOKEN or admin.token)")
+        except Exception as e:
+            log(f"[admin] control API failed to start on :{CONTROL_PORT}: {e}")
+
 # ── s71: live status file (launcher server list + server manager) ───────────────────────────
 # Every STATUS_PERIOD s this server writes {port, mode, level, phase, players, updated} to
 # $MB_DATA_DIR/status/gs_<port>.json (atomic replace). ubernet_stub's GET /launcher/info serves
@@ -5171,11 +5523,12 @@ _PHASE_NAMES  = {PHASE_LOBBY: "Lobby", PHASE_MATCH: "Match", PHASE_POST: "Post-m
 
 def _status_snapshot():
     with _clients_lock:
-        players = [c.name for c in _clients if not c.is_dummy]
+        humans = [c for c in _clients if not c.is_dummy]
     mode, level = _built
     return {"port": GAMESERVER_PORT, "mode": mode, "mode_name": _mode_name(mode),
             "level": _level_name(level), "phase": _PHASE_NAMES.get(_phase, str(_phase)),
-            "players": players, "pid": os.getpid(), "updated": time.time()}
+            "players": [c.name for c in humans], "player_ids": [c.player_id for c in humans],
+            "pid": os.getpid(), "control_port": _control_port_live, "updated": time.time()}
 
 def _status_loop():
     last_err = None
@@ -5194,8 +5547,10 @@ def _status_loop():
         time.sleep(STATUS_PERIOD)
 
 def main():
-    with open(LOG, "w") as f:
-        f.write(f"# gs_stub started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    restarted = os.environ.get("MB_GS_RESTARTED") == "1"    # s72: an admin /restart keeps the log
+    with open(LOG, "a" if restarted else "w") as f:
+        f.write(f"# gs_stub {'re' if restarted else ''}started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    _admin_boot()                  # s72: before anything reads the boot-only settings
 
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

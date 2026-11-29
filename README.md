@@ -6,10 +6,12 @@ This project brings it back for **LAN multiplayer** by reverse engineering the
 client and replacing the entire backend with two small Python servers — no
 official infrastructure, no internet.
 
-**Current state:** two players on two physical machines log in, matchmake into a
-shared Carrier Assault match, launch from their carriers and dogfight — smooth
-remote-ship motion, working (v1) damage/death/respawn. Plenty still rough: see
-[ROADMAP.md](ROADMAP.md).
+**Current state:** two players on two physical machines log in with persistent
+accounts, vote on the next mode and level in the lobby, and play Carrier Assault,
+Capture the Flag or Search and Destroy — carrier turrets, torpedoes, missiles,
+scoring, Cred, ship upgrades, rematches. A launcher gets players in; the host runs
+a server manager with a live admin API. More than two players and Windows clients
+are still untested: see [ROADMAP.md](ROADMAP.md).
 
 > Game binaries are **not** committed (modified copies of a commercial game).
 > You need your own licensed Steam install; the repo only ships tooling, the

@@ -101,6 +101,22 @@ class SearchAndDestroyTest(unittest.TestCase):
         picks = {ms.timeout_winner({0: 2, 1: 2}, random.Random(s)) for s in range(20)}
         self.assertEqual(picks, {0, 1})
 
+class BountyTest(unittest.TestCase):
+    SPEC = {"xpBase": 100.0, "highValueTargetList": [
+        {"xpThreshold": 5.0, "xpBonus": 0.0, "xpBounty": 2.5},
+        {"xpThreshold": 8.0, "xpBonus": 0.0, "xpBounty": 5.0},
+        {"xpThreshold": 15.0, "xpBonus": 0.0, "xpBounty": 10.0}]}
+
+    def test_below_the_first_tier_pays_nothing(self):
+        self.assertEqual(ms.bounty(self.SPEC, 499), 0)
+
+    def test_guide_tiers(self):
+        self.assertEqual([ms.bounty(self.SPEC, s) for s in (500, 800, 1500, 9000)],
+                         [250, 500, 1000, 1000])
+
+    def test_spec_without_tiers(self):
+        self.assertEqual(ms.bounty({"xpBase": 100.0}, 5000), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

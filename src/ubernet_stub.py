@@ -320,6 +320,24 @@ STRICT_AUTH = os.environ.get("MB_STRICT_AUTH", "0") == "1"
 GAME_SESSION_TTL = int(os.environ.get("MB_GAME_SESSION_TTL", str(24 * 3600)))
 MATCH_TICKET_TTL = int(os.environ.get("MB_MATCH_TICKET_TTL", "300"))
 
+# ── s72: /api/v1 — admin + monitoring API (admin_api.py, docs/ADMIN_API.md) ─────────────────────
+# Exact-path dispatch ahead of the substring-matched game routes below, never header-logged. GETs
+# are open on the LAN like /launcher/info; writes need the admin token (MB_ADMIN_TOKEN, else
+# $MB_DATA_DIR/admin.token, created on first start). /api/v1/modes/<key>/... is proxied to that
+# mode's gs_stub control port. The API gets its own Store connection so heavy analytics reads
+# don't queue the game's login/profile requests.
+import admin_http
+import admin_api
+API_PREFIX = "/api/v1"
+ADMIN_TOKEN = admin_http.load_token(_DATA_DIR)
+API = admin_api.ApiContext(mbdata.Store(os.path.join(_DATA_DIR, "moonbreakers.db")), _DATA_DIR,
+                           GAME_REGIONS, token=ADMIN_TOKEN, launcher_info=_launcher_info, log=_log)
+API_ROUTER = admin_api.build_router(API)
+
+def _is_api(path):
+    p = path.split("?", 1)[0]
+    return p == API_PREFIX or p.startswith(API_PREFIX + "/")
+
 _last_player_lock = threading.Lock()
 _last_player = [None]            # most recently authenticated Player (fallback)
 
@@ -495,7 +513,22 @@ class UberNetStub(BaseHTTPRequestHandler):
 
     # ── POST ───────────────────────────────────────────────────────────────────
 
+    def _api(self):
+        admin_http.serve(self, API_ROUTER, ADMIN_TOKEN, prefix=API_PREFIX, audit=_log)
+
+    def do_PUT(self):
+        if _is_api(self.path):
+            self._api()
+            return
+        self.read_body()
+        self._send_body(404, b'{"result":"NotFound"}')
+
+    do_DELETE = do_PUT
+
     def do_POST(self):
+        if _is_api(self.path):
+            self._api()
+            return
         body = self.read_body()
         seq = self._log_request(body)
 
@@ -674,6 +707,9 @@ class UberNetStub(BaseHTTPRequestHandler):
     # ── GET ────────────────────────────────────────────────────────────────────
 
     def do_GET(self):
+        if _is_api(self.path):
+            self._api()
+            return
         body = self.read_body()
         if self.path.split("?", 1)[0].rstrip("/") == "/launcher/info":
             # Polled by every player launcher's server list — answered without logging.
@@ -768,7 +804,10 @@ if __name__ == "__main__":
         f.write(f"# ubernet_stub v6 started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
     _log(f"UberNet stub v6  —  HTTP :{UBERNET_PORT}  WS :{WEBSOCKET_PORT}")
     _log(f"Logging to: {LOG_FILE}")
-    _log(f"Launch game: mb.exe http://localhost:{UBERNET_PORT}\n")
+    _log(f"Launch game: mb.exe http://localhost:{UBERNET_PORT}")
+    _log(f"Admin/monitoring API: http://{SERVER_HOST}:{UBERNET_PORT}{API_PREFIX}/ (admin token: "
+         + ("MB_ADMIN_TOKEN" if os.environ.get("MB_ADMIN_TOKEN") else
+            os.path.join(_DATA_DIR, admin_http.TOKEN_FILE)) + ")\n")
     s = ThreadingHTTPServer(("0.0.0.0", UBERNET_PORT), UberNetStub)
     try:
         s.serve_forever()
