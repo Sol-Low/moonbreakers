@@ -3607,6 +3607,9 @@ def _event_score(c):
 
 def _toast(fmt, *args):
     """A retail event line on every client's HUD (repl_mco_toast)."""
+    with _clients_lock:
+        to = [c.name for c in _clients if c.alive and c.synced and not c.is_dummy]
+    log(f"  [toast] {fmt.split(':', 1)[-1].strip()!r} {list(args)} -> {to}")
     _broadcast_all(repl_mco_toast(fmt, *args))
 
 def _send_player_update(c, build):
@@ -3688,6 +3691,10 @@ CHAT_RELAY       = os.environ.get("MB_CHAT", "1") != "0"
 CHAT_TEAM_TYPE   = int(os.environ.get("MB_CHAT_TEAM_TYPE", "2"))   # which of 2/3 is team-only —
                                 # ASSUMED 2 from the relay's argument layout; swap if team chat
                                 # reaches the enemy
+# 2026-11-29 GUI test: type 2 = CMT_TeamChat (relay arg team=1), type 3 = CMT_LobbyChat — the client
+# has NO all-chat in a match, so retail players never talk across teams. For a LAN group that just
+# looks broken, so in-match chat goes to everyone unless MB_CHAT_TEAM_ONLY=1 (retail).
+CHAT_TEAM_ONLY   = os.environ.get("MB_CHAT_TEAM_ONLY", "0") != "0"
 CHAT_RATE_SECS   = 0.5          # retail per-player minimum interval (0x8f4c90)
 CHAT_NAME_PREFIX = os.environ.get("MB_CHAT_NAME_PREFIX", "1") != "0"
 CHAT_MAX_LEN     = 200
@@ -3738,11 +3745,13 @@ def _relay_chat(cl, text, team_only, now=None):
     cl.chat_t = now
     if text.startswith("!") and _chat_command(cl, text):
         return 0
-    line = f"{cl.name}: {text}" if CHAT_NAME_PREFIX else text
-    if team_only:
-        line = f"[team] {line}"
+    # The client already formats its team chat as "[color:<team>]Name[color:white] says: text";
+    # only add the name when it isn't there.
+    named = " says: " in text and cl.name in text.split(" says: ", 1)[0]
+    line = f"{cl.name}: {text}" if CHAT_NAME_PREFIX and not named else text
+    team_only = team_only and CHAT_TEAM_ONLY
     with _clients_lock:
-        recipients = [c for c in _clients if c.alive and c.synced
+        recipients = [c for c in _clients if c.alive and c.synced and not c.is_dummy
                       and (not team_only or c.carrier_idx == cl.carrier_idx)]
     for c in recipients:
         try:
