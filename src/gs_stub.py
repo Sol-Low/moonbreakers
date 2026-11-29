@@ -251,14 +251,18 @@ def repl_flag_at_base(net_id, home, orient=(0.0, 0.0, 0.0, 1.0)):
 
 STATE_FLAG_ATTACHED = 1
 
-def repl_flag_attached(net_id, ship_nid):
+def repl_flag_attached(net_id, player_nid):
     """2026-11-29: retail carried flag. Type-1 flag UPDATE dirty 0x60 = 0x20 attach nid
     (zigzag; Flag::Deserialize FUN_00439240 -> world object table -> obj+0xbc) + 0x40 state 1.
-    The position getter FUN_00438430 then renders the flag ON that object every frame (state==1
-    && obj+0xbc), so it follows the ship with no server streaming. Each ship model has an `Attach`
-    node ((0,0,-3.7) papa, x4.0 by the ship-spec loader FUN_004ec060 -> spec+0xe4). `ship_nid`
-    must be the RECIPIENT's net id for that ship (own ship 5, others' rship)."""
-    return vle(1) + vle(net_id) + vle(0x60) + zigzag(ship_nid) + zigzag(STATE_FLAG_ATTACHED)
+    The position getter FUN_00438430 then renders the flag on that object's ship every frame
+    (state==1 && obj+0xbc -> player+0x60 = current ship), so it follows the ship with no server
+    streaming. Each ship model has an `Attach` node ((0,0,-3.7) papa, x4.0 by the ship-spec
+    loader FUN_004ec060 -> spec+0xe4).
+    ★ The attach object is the PLAYER, not the ship: retail pickup FUN_004384d0 stores
+    flag+0xbc = ship->owner (FUN_00427090 = ship+0x104). Sending a SHIP nid crashed both clients
+    (2026-11-29: ship+0x60 read as a ship pointer -> AV at 0x58A30D). `player_nid` = the
+    RECIPIENT's net id for the carrier's player (own player_nid, others' rplayer)."""
+    return vle(1) + vle(net_id) + vle(0x60) + zigzag(player_nid) + zigzag(STATE_FLAG_ATTACHED)
 
 def repl_flag_detached(net_id, pos, state=STATE_FLAG_FREE):
     """Dropped: clear the attach ref (0x20 = -1 -> obj+0xbc = 0) and float at `pos`.
@@ -2019,7 +2023,7 @@ class FlagRuntime:
             return repl_flag_home(self.nid, self.home)
         if self.state == "carried" and self.carrier is not None and viewer is not None:
             cr = self.carrier
-            return repl_flag_attached(self.nid, cr.ship_nid if viewer is cr else cr.rship)
+            return repl_flag_attached(self.nid, cr.player_nid if viewer is cr else cr.rplayer)
         return repl_flag_detached(self.nid, self.pos)
 
 def _send_flag(fr):
