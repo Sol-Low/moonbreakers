@@ -249,6 +249,28 @@ def repl_flag_at_base(net_id, home, orient=(0.0, 0.0, 0.0, 1.0)):
     return (vle(1) + vle(net_id) + vle(0x42) + struct.pack("<4f", *orient)
             + struct.pack("<3f", *home) + zigzag(STATE_FLAG_BASE))
 
+STATE_FLAG_ATTACHED = 1
+
+def repl_flag_attached(net_id, ship_nid):
+    """2026-11-29: retail carried flag. Type-1 flag UPDATE dirty 0x60 = 0x20 attach nid
+    (zigzag; Flag::Deserialize FUN_00439240 -> world object table -> obj+0xbc) + 0x40 state 1.
+    The position getter FUN_00438430 then renders the flag ON that object every frame (state==1
+    && obj+0xbc), so it follows the ship with no server streaming. Each ship model has an `Attach`
+    node ((0,0,-3.7) papa, x4.0 by the ship-spec loader FUN_004ec060 -> spec+0xe4). `ship_nid`
+    must be the RECIPIENT's net id for that ship (own ship 5, others' rship)."""
+    return vle(1) + vle(net_id) + vle(0x60) + zigzag(ship_nid) + zigzag(STATE_FLAG_ATTACHED)
+
+def repl_flag_detached(net_id, pos, state=STATE_FLAG_FREE):
+    """Dropped: clear the attach ref (0x20 = -1 -> obj+0xbc = 0) and float at `pos`.
+    dirty 0x61 = 0x01 pos + 0x20 nid + 0x40 state."""
+    return (vle(1) + vle(net_id) + vle(0x61) + struct.pack("<3f", *pos) + zigzag(-1)
+            + zigzag(state))
+
+def repl_flag_home(net_id, home, orient=(0.0, 0.0, 0.0, 1.0)):
+    """At base with the attach ref cleared: dirty 0x62 = 0x02 quat+pos + 0x20 nid(-1) + 0x40 state 0."""
+    return (vle(1) + vle(net_id) + vle(0x62) + struct.pack("<4f", *orient)
+            + struct.pack("<3f", *home) + zigzag(-1) + zigzag(STATE_FLAG_BASE))
+
 def repl_flag_score(net_id, captures):
     """Type-1 flag UPDATE carrying the per-flag CAPTURE COUNT (dirty 0x100, zigzag
     svarint) -> flag+0xC8. This single field is the whole CTF scoreboard:
@@ -1957,6 +1979,9 @@ FLAG_DROP_GRACE     = 4.0     # a freshly-dropped flag just FLOATS this long bef
 # centre sits right in the chase-cam's view; drop it below the ship so it stops blocking
 # the screen. Tune freely (refine to ship-local once a good magnitude is found).
 FLAG_CARRY_OFFSET   = (0.0, 0.0, -80.0)
+# 2026-11-29: a carried flag is ATTACHED to the carrier's ship like retail (client draws it at the
+# ship's Attach node). MB_FLAG_ATTACH=0 = the old server-streamed position (FLAG_CARRY_OFFSET).
+FLAG_ATTACH         = os.environ.get("MB_FLAG_ATTACH", "1") != "0"
 CTF_CAPTURE_LIMIT   = int(os.environ.get("MB_CTF_CAPTURE_LIMIT", "10"))  # retail: first to 10 (guide; HUD meter /10); 1 = quick win for tests
                               # first team to this many captures wins. NOTE: the client's
                               # HUD team-progress meter is hard-calibrated to 10 (FUN_004959e0
@@ -1983,11 +2008,29 @@ class FlagRuntime:
         self.captures = 0           # times THIS flag has been captured (= the score of
                                     # the team that captures it; -> flag+0xC8 wire field)
 
-    def msg(self):
-        """The wire update reflecting the current runtime state."""
+    def msg(self, viewer=None):
+        """The wire update reflecting the current runtime state, for client `viewer` (needed
+        for an attached flag: each client knows the carrier's ship under its own net id)."""
+        if not FLAG_ATTACH:
+            if self.state == "base":
+                return repl_flag_at_base(self.nid, self.home)
+            return repl_flag_streamed(self.nid, self.pos)   # carried / dropped
         if self.state == "base":
-            return repl_flag_at_base(self.nid, self.home)
-        return repl_flag_streamed(self.nid, self.pos)   # carried / dropped
+            return repl_flag_home(self.nid, self.home)
+        if self.state == "carried" and self.carrier is not None and viewer is not None:
+            cr = self.carrier
+            return repl_flag_attached(self.nid, cr.ship_nid if viewer is cr else cr.rship)
+        return repl_flag_detached(self.nid, self.pos)
+
+def _send_flag(fr):
+    """fr's current state to every synced client, each with its own view of the carrier."""
+    with _clients_lock:
+        cs = [c for c in _clients if c.alive and c.synced and not c.is_dummy]
+    for c in cs:
+        try:
+            send_msg(c.conn, fr.msg(c))
+        except Exception as e:
+            log(f"  [ctf] flag -> {c.name} failed: {e}")
 
 _flags_rt = {nid: FlagRuntime(nid, f["team"], f["pos"]) for nid, f in FLAGS.items()}
 
@@ -4281,7 +4324,7 @@ def _reset_world_for_rematch():
     if SPAWN_FLAGS:
         _reset_flags()
         for fr in _flags_rt.values():
-            _broadcast_all(fr.msg())
+            _send_flag(fr)
             _broadcast_all(repl_flag_score(fr.nid, 0))
     with _kill_log_lock:
         _kill_log.hits.clear()
@@ -4527,8 +4570,8 @@ def _flag_tick(now):
         # Stream the flag's position. While carried it must update every frame to
         # follow the ship; at base/dropped a single update on the transition suffices,
         # but re-sending is cheap and keeps late/again-synced clients consistent.
-        if fr.state == "carried" or fr.state != prev_state:
-            _broadcast_all(fr.msg())
+        if fr.state != prev_state or (fr.state == "carried" and not FLAG_ATTACH):
+            _send_flag(fr)
     # s74: tell every client who carries a flag (Player dirty 0x200 -> player+0xd0); the client
     # slows a flag carrier's ship itself.
     carriers = {fr.carrier for fr in _flags_rt.values() if fr.state == "carried"}
@@ -4788,7 +4831,7 @@ def handle(conn, addr):
                 # the accumulated capture score so the joiner's HUD meter matches.
                 fr = _flags_rt.get(fnid)
                 if fr is not None and fr.state != "base":
-                    send_msg(conn, fr.msg())
+                    send_msg(conn, fr.msg(cl))
                 if fr is not None and fr.captures:
                     send_msg(conn, repl_flag_score(fnid, fr.captures))
             time.sleep(0.3)
