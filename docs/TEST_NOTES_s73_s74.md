@@ -170,3 +170,14 @@ git switch master && git merge todo-cleanup      # once you are happy with it
 Not done on purpose: moving and turning the carriers per level like retail. It needs the client
 open to check turret mounts, launch tubes and the hull mesh as they move; the retail positions are
 in the session doc.
+
+## Results — 2026-11-29 GUI test (two clients, one machine)
+- **Testing tip:** an UNFOCUSED client window does not show HUD event lines or chat (the client
+  stops updating its HUD while it has no focus; its UI also sticks). Keep the client you are
+  checking focused; trigger server-side events on a timer (`sleep 15 && mbadmin ...`).
+- ✅ Item 6 bounties: marker "BOUNTY nCR" on the other client, ⚠ Bounty on the holder's HUD,
+  "placed" / "raised to" / "collected" lines all shown on a focused client. Server logs every
+  event line as `[toast] '<text>' [args] -> [recipients]`.
+- ✅ Chat (s72 leftover): in-match chat is CMT_TeamChat (type 2) in the client — retail had no
+  cross-team chat. gs_stub now relays it to both teams (`MB_CHAT_TEAM_ONLY=1` = retail) and no
+  longer doubles the sender's name (3a385e1). Player→player and `mbadmin say` shown when focused.
