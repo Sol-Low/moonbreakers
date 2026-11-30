@@ -130,5 +130,36 @@ class RetailRecipes(unittest.TestCase):
             self.assertGreater(math.dist(moon[0][2], c), ll.ROCK_RADIUS[0] + ll.HULL_CLEARANCE)
 
 
+class TurnedCarriers(unittest.TestCase):
+    """Carriers placed like retail (carrier_frame): clearance is checked in each carrier's frame."""
+
+    def setUp(self):
+        import carrier_frame
+        self.cf = carrier_frame
+
+    def test_frame_at_yaw_0_matches_plain_position(self):
+        f = self.cf.Frame((-2500.0, 0.0, 0.0))
+        for p, r in (((-2500.0, 1500.0, 0.0), 54.0), ((0.0, 0.0, 0.0), 140.0), ((-2500.0, 0.0, 900.0), 54.0)):
+            self.assertEqual(ll.clear_of_carriers(p, r, [f]), ll.clear_of_carriers(p, r, [f.pos]))
+
+    def test_launch_corridor_turns_with_the_carrier(self):
+        f = self.cf.Frame((0.0, 0.0, 0.0), 90.0)          # long axis now along world -X/+X
+        self.assertFalse(ll.clear_of_carriers((-2500.0, 0.0, 0.0), 54.0, [f]))
+        self.assertTrue(ll.clear_of_carriers((0.0, 2500.0, 0.0), 54.0, [f]))
+
+    def test_second_carrier_sees_the_world_position(self):
+        a = self.cf.Frame((-5000.0, 0.0, 0.0), 30.0)
+        b = self.cf.Frame((5000.0, 0.0, 0.0), 0.0)
+        self.assertFalse(ll.clear_of_carriers((5000.0, 0.0, 0.0), 54.0, [a, b]))
+
+    def test_native_broken_moon_keeps_the_moon_and_clears_the_rest(self):
+        frames = self.cf.retail_frames("broken-moon")
+        rocks = ll.retail_rock_layout("broken-moon", frames, 6000, native=True)
+        self.assertEqual([p for _, sel, p, _, _ in rocks if sel == 0], [(0.0, 0.0, 0.0)])
+        for _, sel, p, _, _ in rocks:
+            if sel:
+                self.assertTrue(ll.clear_of_carriers(p, ll.ROCK_RADIUS[sel], frames))
+
+
 if __name__ == "__main__":
     unittest.main()

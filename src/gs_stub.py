@@ -908,6 +908,15 @@ def _ray_aabb_hit(origin, direction, center, half, max_range):
             return None
     return t0
 
+def _carrier_ray_span(c, origin, direction, half, max_range):
+    """_ray_aabb_span against a carrier's hull box, which is axis-aligned in the CARRIER's frame:
+    turn the ray into carrier-local coordinates first (a no-op for a yaw-0 carrier)."""
+    frame = c.get("frame")
+    if frame is None or not frame.yaw:
+        return _ray_aabb_span(origin, direction, c["pos"], half, max_range)
+    return _ray_aabb_span(frame.to_local(origin), frame.unrotate(direction), (0.0, 0.0, 0.0),
+                          half, max_range)
+
 def _ray_aabb_span(origin, direction, center, half, max_range):
     """(entry, exit) distances of the ray through the box, or None. entry is 0 when the
     origin is already inside."""
@@ -1230,8 +1239,24 @@ PIRATE_CARRIER     = True
 CARRIER_SEPARATION = 5000.0   # s48: proper match spacing — far enough that enemy carrier
                               # turrets (TURRET_RANGE 2500) can't spawn-camp the other team's
                               # launch point. Was 1000 for close-range combat confirmation.
-GOV_CARRIER_POS    = (-CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 0, left
-PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
+# 2026-11-30: each carrier has a FRAME (position + yaw, carrier_frame.py); everything mounted on it
+# (turrets, tubes, hull mesh/box, Flag_Platform) is carrier-local and goes through the frame.
+# MB_RETAIL_CARRIERS=1 places them like retail's level factory for the STARTING level (MB_LEVEL key,
+# e.g. broken-moon) and pins the level for the session — moving carriers on a level swap needs a
+# carrier re-create (players hold a pointer to their carrier), not done yet. Default: gs_stub's
+# classic side-by-side placement, unchanged.
+import carrier_frame
+RETAIL_CARRIERS = os.environ.get("MB_RETAIL_CARRIERS", "0") != "0"
+_START_LEVEL_KEY = os.environ.get("MB_LEVEL", "rock-field").strip().lower().replace(" ", "-")
+_retail_frames = carrier_frame.retail_frames(_START_LEVEL_KEY) if RETAIL_CARRIERS else None
+RETAIL_CARRIERS = _retail_frames is not None          # an unknown level falls back to the default
+CARRIER_FRAMES = _retail_frames or carrier_frame.default_frames(CARRIER_SEPARATION)
+GOV_FRAME, PIRATE_FRAME = CARRIER_FRAMES
+GOV_CARRIER_POS    = GOV_FRAME.pos      # team 0
+PIRATE_CARRIER_POS = PIRATE_FRAME.pos   # team 1
+
+def _frame(team):
+    return PIRATE_FRAME if team == 1 else GOV_FRAME
 # s68: the two MCO bytes once taken for team factions (s17 "TEAM1/TEAM2_FACTION") are the lobby
 # veto counts W+0x13c/W+0x140 — nothing but the lobby panel and the veto tally reads them.
 
@@ -1907,15 +1932,16 @@ def _build_turret_registry():
     Mirrors CARRIER_TURRETS_*/ORIENTS_*; per-bone type via _turret_is_hangar."""
     reg = {}
     nid = NID_TURRET_BASE
-    groups = [(GOV_CARRIER_POS, 0, CARRIER_TURRETS_GOV, CARRIER_TURRET_ORIENTS_GOV)]
+    groups = [(GOV_FRAME, 0, CARRIER_TURRETS_GOV, CARRIER_TURRET_ORIENTS_GOV)]
     if PIRATE_CARRIER:
-        groups.append((PIRATE_CARRIER_POS, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
-    for (cx, cy, cz), faction, offs, oris in groups:
+        groups.append((PIRATE_FRAME, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
+    for frame, faction, offs, oris in groups:
         for (ox, oy, oz), q in zip(offs, oris):
             hangar = _turret_is_hangar(oy)
-            reg[nid] = {"pos": (cx + ox, cy + oy, cz + oz), "faction": faction, "orient": q,
-                        "pivot": _turret_pivot((cx + ox, cy + oy, cz + oz), q),
-                        "world_up": _turret_world_up(ox, oz),
+            wpos, wq = frame.to_world((ox, oy, oz)), frame.orient(q)
+            reg[nid] = {"pos": wpos, "faction": faction, "orient": wq,
+                        "pivot": _turret_pivot(wpos, wq),
+                        "world_up": frame.rotate(_turret_world_up(ox, oz)),
                         "type": TURRET_TYPE_HANGAR if hangar else TURRET_TYPE_HEAVY,
                         "indestructible": hangar,
                         "dps": TURRET_DPS_HANGAR if hangar else TURRET_DPS,
@@ -1924,7 +1950,7 @@ def _build_turret_registry():
                         # engage direction + cone for the LOS gate (TURRET_LOS). Hull turrets face
                         # OUTWARD (hull-face normal); interior/hangar face INWARD toward the bay
                         # center (defend the hangar) with a wider cone.
-                        "outward": _norm((-ox, -oy, -oz)) if hangar else _turret_outward(ox, oy, oz),
+                        "outward": frame.rotate(_norm((-ox, -oy, -oz)) if hangar else _turret_outward(ox, oy, oz)),
                         "fov_cos": TURRET_FOV_COS_HANGAR if hangar else TURRET_FOV_COS}
             nid += 1
     return reg
@@ -1954,12 +1980,11 @@ def _build_flag_registry():
     """nid -> {pos(world), team}. One flag per carrier (gov team 0, pir team 1),
     positioned at that carrier's world pos + FLAG_BASE_OFFSET."""
     reg = {}
-    ox, oy, oz = FLAG_BASE_OFFSET
-    groups = [(GOV_CARRIER_POS, 0)]
+    groups = [(GOV_FRAME, 0)]
     if PIRATE_CARRIER:
-        groups.append((PIRATE_CARRIER_POS, 1))
-    for i, ((cx, cy, cz), team) in enumerate(groups):
-        reg[NID_FLAG_BASE + i] = {"pos": (cx + ox, cy + oy, cz + oz), "team": team}
+        groups.append((PIRATE_FRAME, 1))
+    for i, (frame, team) in enumerate(groups):
+        reg[NID_FLAG_BASE + i] = {"pos": frame.to_world(FLAG_BASE_OFFSET), "team": team}
     return reg
 
 FLAGS = _build_flag_registry()
@@ -2174,9 +2199,9 @@ _clients_lock = threading.Lock()
 _turret_hp = {nid: TURRET_HP for nid in TURRETS}
 _turret_lock = threading.Lock()
 # s59: shared, server-authoritative carrier HP, keyed by carrier nid; team = index into it.
-CARRIERS = {NID_CARRIER: {"team": 0, "pos": GOV_CARRIER_POS}}
+CARRIERS = {NID_CARRIER: {"team": 0, "pos": GOV_CARRIER_POS, "frame": GOV_FRAME}}
 if PIRATE_CARRIER:
-    CARRIERS[NID_CARRIER2] = {"team": 1, "pos": PIRATE_CARRIER_POS}
+    CARRIERS[NID_CARRIER2] = {"team": 1, "pos": PIRATE_CARRIER_POS, "frame": PIRATE_FRAME}
 _carrier_hp = {nid: CARRIER_MAX_HP for nid in CARRIERS}
 _carrier_lock = threading.Lock()
 
@@ -2198,7 +2223,8 @@ if CARRIER_MESH:
         import collision_mesh as _cm
         _cv, _cf = _cm.load_papa_mesh(CARRIER_COLLISION_PAPA)
         for _nid, _c in CARRIERS.items():
-            _carrier_meshes[_nid] = _cm.CollisionMesh(_cv, _cf, CARRIER_MESH_SCALE, _c["pos"])
+            _carrier_meshes[_nid] = _cm.CollisionMesh(_cv, _cf, CARRIER_MESH_SCALE, _c["pos"],
+                                                      yaw_deg=_c["frame"].yaw)
         _carrier_mesh_status = (f"carrier collision mesh: {len(_cf)} tris x{CARRIER_MESH_SCALE:g} "
                                 f"for {len(_carrier_meshes)} carriers (turret LOS "
                                 f"{'on' if TURRET_LOS_MESH else 'off'})")
@@ -2520,9 +2546,11 @@ def _spawn_target_dummies():
     if not TARGET_DUMMIES:
         return
     now = time.monotonic()
-    groups = [(1, GOV_CARRIER_POS, (1.0, 0.0, 0.0))]           # pirate targets for gov players
+    # each team's targets sit DUMMY_DISTANCE out from its own carrier, toward the enemy carrier
+    toward_pir = _norm(tuple(PIRATE_CARRIER_POS[i] - GOV_CARRIER_POS[i] for i in range(3)))
+    groups = [(1, GOV_CARRIER_POS, toward_pir)]                 # pirate targets for gov players
     if PIRATE_CARRIER:
-        groups.append((0, PIRATE_CARRIER_POS, (-1.0, 0.0, 0.0)))  # gov targets for pirates
+        groups.append((0, PIRATE_CARRIER_POS, tuple(-c for c in toward_pir)))  # gov targets for pirates
     for team, cpos, toward in groups:
         base = tuple(cpos[i] + toward[i] * DUMMY_DISTANCE for i in range(3))
         suffix = "_PIR" if team == 1 else "_GOV"
@@ -2648,10 +2676,10 @@ def _combat_hit_carrier(shooter, origin, direction, dmg, arm_time, shot_nid=None
                 continue
             t = max(t, 1.0)                         # >0 so the ETA timer fires after registration
         else:
-            span = _ray_aabb_span(origin, direction, c["pos"], CARRIER_HULL_HALF, COMBAT_MAX_RANGE)
+            span = _carrier_ray_span(c, origin, direction, CARRIER_HULL_HALF, COMBAT_MAX_RANGE)
             if span is None:
                 half = tuple(h + CARRIER_HULL_PAD for h in CARRIER_HULL_HALF)
-                span = _ray_aabb_span(origin, direction, c["pos"], half, COMBAT_MAX_RANGE)
+                span = _carrier_ray_span(c, origin, direction, half, COMBAT_MAX_RANGE)
                 if span is None:
                     continue
             t_in, t_out = span
@@ -3187,7 +3215,7 @@ def _sec_carrier_hit(shot, p0, p1):
                 continue
             t = mesh.raycast(p0, d, max_t=L)
         else:
-            span = _ray_aabb_span(p0, d, c["pos"], CARRIER_HULL_HALF, L)
+            span = _carrier_ray_span(c, p0, d, CARRIER_HULL_HALF, L)
             t = None if span is None else max(span[0], 0.0)
         if t is not None and t <= L and (best is None or t / L < best[0]):
             best = (t / L, nid)
@@ -3892,14 +3920,16 @@ def _rock_layout(level_idx, base=NID_ROCK_BASE):
     if not ASTEROID_FIELD:
         return []
     key = LEVELS[level_idx]["key"] if 0 <= level_idx < len(LEVELS) else ""
-    carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
-    rocks = level_layout.retail_rock_layout(key, carriers, base) if RETAIL_LEVELS else None
+    carriers = [GOV_FRAME] + ([PIRATE_FRAME] if PIRATE_CARRIER else [])
+    native = RETAIL_CARRIERS and key == _START_LEVEL_KEY       # carriers placed for THIS level
+    rocks = (level_layout.retail_rock_layout(key, carriers, base, native=native)
+             if RETAIL_LEVELS else None)
     if rocks is not None:
         return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
                 for nid, sel, pos, quat, spin in rocks]
     params = dict(LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"]),
                   spin_max=ASTEROID_SPIN_MAX, moon_spin_max=MOON_SPIN_MAX)
-    carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
+    carriers = [GOV_FRAME] + ([PIRATE_FRAME] if PIRATE_CARRIER else [])
     return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
             for nid, sel, pos, quat, spin in level_layout.rock_layout(params, carriers, base)]
 
@@ -3953,7 +3983,9 @@ def _apply_vote_to_world(mode, level):
     global _built, _sky_nid, _rock_base, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
     with _world_lock:
         old, old_sky, old_rocks = _built, _sky_nid, _rock_base
-        new = (mode, level if LEVEL_SWAP else old[1])
+        # MB_RETAIL_CARRIERS: the carriers are placed for the starting level and can't move yet,
+        # so the level stays put (the mode still follows the vote).
+        new = (mode, level if LEVEL_SWAP and not RETAIL_CARRIERS else old[1])
         if new == old:
             return
         if mode != GAME_MODE:
@@ -4786,7 +4818,8 @@ def handle(conn, addr):
         # Step 4: create Carrier (obj_type=3) BEFORE the player so world+0xf8[0]
         # exists for the player's carrier assignment. This also spawns the hangar.
         if CARRIER_PROBE:
-            car_msg = repl_create_carrier(NID_CARRIER, team_idx=0, pos=GOV_CARRIER_POS)
+            car_msg = repl_create_carrier(NID_CARRIER, team_idx=0, pos=GOV_CARRIER_POS,
+                                          orient=GOV_FRAME.quat)
             log(f"  [repl] creating Carrier net_id={NID_CARRIER} pos={GOV_CARRIER_POS}: {car_msg.hex()}")
             send_msg(conn, car_msg)
             time.sleep(0.3)
@@ -4794,7 +4827,8 @@ def handle(conn, addr):
         # Step 4b: enemy PIRATE carrier (team 1) at an offset position. team_idx=1
         # indexes world+0xf8[1] (the pirate faction).
         if PIRATE_CARRIER:
-            pcar = repl_create_carrier(NID_CARRIER2, team_idx=1, pos=PIRATE_CARRIER_POS)
+            pcar = repl_create_carrier(NID_CARRIER2, team_idx=1, pos=PIRATE_CARRIER_POS,
+                                       orient=PIRATE_FRAME.quat)
             log(f"  [repl] creating PIRATE Carrier net_id={NID_CARRIER2} "
                 f"team=1 pos={PIRATE_CARRIER_POS}: {pcar.hex()}")
             send_msg(conn, pcar)
@@ -4863,9 +4897,7 @@ def handle(conn, addr):
         # verify weapons connect. owner_nid=-1 -> owner field 0 (no player); state 1 =
         # FLYING (free in space, not docked); no velocity sent -> stationary.
         if DUMMY_TARGETS:
-            tx, ty, tz = CARRIER_TUBES[SHIP_TUBE_INDEX % len(CARRIER_TUBES)]
-            gx, gy, gz = GOV_CARRIER_POS
-            base = (gx + tx, gy + ty, gz + tz)   # the local player's launch point
+            base = GOV_FRAME.to_world(CARRIER_TUBES[SHIP_TUBE_INDEX % len(CARRIER_TUBES)])  # launch point
             for i, (ox, oy, oz) in enumerate(DUMMY_OFFSETS):
                 dpos = (base[0] + ox * DUMMY_BRACKET,
                         base[1] + oy * DUMMY_BRACKET,
@@ -5363,9 +5395,7 @@ def handle(conn, addr):
                 cl.hp_synced = None          # s58: fresh ship = full health on every client
                 cl.last_damage_t = 0.0
                 # spawn point = this client's carrier + its assigned launch tube
-                carrier_pos = PIRATE_CARRIER_POS if cl.carrier_idx == 1 else GOV_CARRIER_POS
-                tx, ty, tz = CARRIER_TUBES[cl.tube]
-                cl.spawn_pos = (carrier_pos[0] + tx, carrier_pos[1] + ty, carrier_pos[2] + tz)
+                cl.spawn_pos = _frame(cl.carrier_idx).to_world(CARRIER_TUBES[cl.tube])
                 # s48: reset cached world pos to the (safe) spawn so the turret AI doesn't keep
                 # hitting the STALE death-spot position (which was near the enemy carrier) and
                 # instakill the player before their first post-respawn state update arrives.

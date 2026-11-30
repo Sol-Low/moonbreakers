@@ -117,3 +117,21 @@ Checked so far: a Rock's model instance gets the identity matrix (`FUN_0048a130`
 (`FUN_0040f1d0` → `FUN_007a5ec0`) and gs_stub sends a unit quat, and no .papa model matrix carries
 a scale — so the 2× is not in either create path. The carrier, ships and turrets are boned models
 and the 2× was measured from bone positions; rocks have no bones. That points to rocks at 1×.
+
+
+## 2026-11-30 — retail carrier placement (`MB_RETAIL_CARRIERS`, off by default)
+- `src/carrier_frame.py`: a carrier = position + yaw about Z. Everything carrier-local (turret
+  bones + mount quats, launch tubes, Flag_Platform, hull mesh, hull box, launch corridor) goes
+  through the frame in gs_stub / level_layout / collision_mesh. With the flag off the output is
+  byte-identical to before (golden check of turrets, flags, meshes, all three rock layouts).
+- `MB_RETAIL_CARRIERS=1 MB_LEVEL=<rock-field|broadsides|broken-moon>`: carriers placed + turned like
+  the retail factory table above (first entry assumed gov), rocks in retail's own coordinates
+  (`retail_rock_layout(native=True)`), and the LEVEL IS PINNED for the session (vote still picks
+  the mode). Moving carriers on a level swap needs a carrier re-create — each Player points at its
+  carrier (player+0x48), so destroying one under connected players likely crashes — not done.
+- Checks: turret mounts sit ≤1.3 u off the turned hull (same fit as unturned); no rock but the
+  moon inside a hull/corridor. Broken Moon keeps the moon at the origin, 3536 u from each carrier
+  centre, NOT cleared: if it swallows the carriers in game, rocks render at 2×; if it fits between
+  them, 1× (and ROCK_RADIUS halves).
+- GUI test: does the client accept a turned carrier (create quat) and draw turrets/tubes on it;
+  do launches leave along the turned tube; do torpedo hits and turret LOS still line up.

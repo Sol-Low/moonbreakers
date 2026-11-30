@@ -195,3 +195,13 @@ in the session doc.
 - ⬜ Not yet tested: item 1 level layouts + Broken Moon moon size, item 3 a player's gun shooting
   down a torpedo, item 5 cannon time-to-kill (balance, deferred), item 8 win bonus, rematch →
   lobby countdown → next level.
+
+## Retail carrier placement (2026-11-30, branch `retail-carriers`, flag off by default)
+Server Manager → Settings → Advanced: `MB_RETAIL_CARRIERS=1` and `MB_LEVEL=broken-moon`
+(or rock-field / broadsides), Save, restart the server. The level then stays fixed.
+- [ ] Both carriers appear, turned (Broken Moon: on opposite sides of the moon), no crash on join.
+- [ ] Turrets sit on the hull, not floating; hangar turrets inside the bay.
+- [ ] Launch: the ship leaves its tube along the carrier's new heading; no rock in the way.
+- [ ] Torpedo into the enemy carrier hits the hull (not empty space beside it); turret LOS sane.
+- [ ] CTF: flags on the green rings of the turned carriers; capture works.
+- [ ] **Moon size:** fits between the carriers (rocks are 1×) or swallows them (2×)? Note which.

@@ -63,15 +63,20 @@ def load_papa_mesh(path):
 
 
 class CollisionMesh:
-    """A triangle mesh placed in the world: world = model * scale + position (no rotation —
-    the carriers spawn with the identity orientation). All queries are vectorised numpy over
+    """A triangle mesh placed in the world: world = Rz(yaw) * model * scale + position (yaw 0 unless
+    the carrier is turned, carrier_frame.py). All queries are vectorised numpy over
     every triangle (8k triangles ≈ 0.5 ms per ray), which is plenty for torpedo flights and
     per-turret line-of-sight at a few Hz."""
 
-    def __init__(self, V, F, scale=1.0, position=(0.0, 0.0, 0.0)):
+    def __init__(self, V, F, scale=1.0, position=(0.0, 0.0, 0.0), yaw_deg=0.0):
         self.scale = float(scale)
         self.position = np.asarray(position, dtype=np.float64)
-        W = V * self.scale + self.position
+        W = V * self.scale
+        if yaw_deg:                                  # carrier turned about +Z (carrier_frame.Frame)
+            r = np.radians(yaw_deg)
+            c, s = np.cos(r), np.sin(r)
+            W = np.column_stack((W[:, 0] * c - W[:, 1] * s, W[:, 0] * s + W[:, 1] * c, W[:, 2]))
+        W = W + self.position
         self.v0 = W[F[:, 0]]
         self.e1 = W[F[:, 1]] - self.v0
         self.e2 = W[F[:, 2]] - self.v0
@@ -79,9 +84,9 @@ class CollisionMesh:
         self.bounds = (W.min(axis=0), W.max(axis=0))
 
     @classmethod
-    def from_papa(cls, path, scale=1.0, position=(0.0, 0.0, 0.0)):
+    def from_papa(cls, path, scale=1.0, position=(0.0, 0.0, 0.0), yaw_deg=0.0):
         V, F = load_papa_mesh(path)
-        return cls(V, F, scale, position)
+        return cls(V, F, scale, position, yaw_deg)
 
     def raycast(self, origin, direction, max_t=float("inf")):
         """Distance along the NORMALISED direction to the nearest triangle hit in front of
