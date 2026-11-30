@@ -1,7 +1,15 @@
 # Launcher & Server Manager
 
-Two programs make LAN play point-and-click, Minecraft style: **everyone** runs the
-launcher, **one person** (or a spare box) runs the Server Manager.
+LAN play is point-and-click, Minecraft style: **everyone** uses the launcher, **one person** (or a
+spare box) also runs the Server Manager.
+
+Since 2026-11-30 both live in **one window** (`src/mblauncher/gui_shell.py`) with a sidebar:
+**PLAY** (server list, Settings, Log, the PLAY button), **HOST** (Start/Stop, Overview, Settings, Logs)
+and **ADMIN** (Players, Live match, Live settings); a status bar shows the server state, players online
+and the join address. `./mb` opens it on PLAY, `./mb host` on HOST. A server started from HOST keeps
+running while you play from PLAY; closing the window stops it (it asks first), and "close the
+launcher when the game starts" just minimizes the window while you're hosting. `./mb host --headless`
+/ `--bg` are unchanged for dedicated boxes.
 
 | Program | Who | What it does |
 |---|---|---|
@@ -58,7 +66,7 @@ not long hostnames. IPv4 only. Internet play needs a VPN (Tailscale, ZeroTier…
 ./mb host --headless --quiet --config /srv/mb/server.json
 ```
 
-**Settings tab** → name + message of the day (shown in players' server lists), address to
+**HOST → Settings tab** → name + message of the day (shown in players' server lists), address to
 advertise (Automatic = this machine's LAN IP), ports, which game modes run, match length, lobby
 time, target dummies (off by default), rematch, auto-restart, the game folder (ship specs and collision meshes are
 read from `media/`), the data folder (player DB, admin token, logs, backups; default = the per-user folder
@@ -66,7 +74,7 @@ read from `media/`), the data folder (player DB, admin token, logs, backups; def
 `ubernet_stub.py`. **Start** → share the address shown on the Overview tab. Open the ports
 (TCP 8080, 9090–9093 by default) in the firewall — Linux/ufw: `sudo ufw allow 8080,9090:9093/tcp`.
 
-The **Players** tab lists who's online per game server and everyone in the player DB, with
+**ADMIN → Players** lists who's online per game server and everyone in the player DB, with
 Rename and Give Cred (same operations as `mbdata.py rename|grant`). **Logs** shows each
 service's live output; stderr is also kept in `<data>/logs/<service>.stderr.log`, and each stub
 still writes its usual log (`ubernet_stub.log`, `gs_stub*.log`).

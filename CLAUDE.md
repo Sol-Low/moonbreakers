@@ -26,7 +26,7 @@ JSONs (`media/roids/specs/`) wherever one exists — check there before tuning.
 ./mb status                # = mb admin status; ./mb admin state ca, match ca end, say, config (docs/ADMIN_API.md)
 ./mb play                  # client for the launcher's last server, no window (--dry-run shows the plan)
 ./mb play --client 2       # 2nd local client (own exe copy mb_launcher_2.exe)
-./mb / ./mb host           # launcher / server manager windows
+./mb / ./mb host           # one window (gui_shell): PLAY / HOST / ADMIN sidebar
 python3 -m unittest discover -s tests -t .   # every pure module + player DB + HTTP/admin flows, no GUI
 python3 src/mbdata.py players  # inspect the player DB (rename/grant/claim/backup/export)
 ./tools/re/run_wdbg.sh tools/re/cmds_<x>.txt   # winedbg inside the Proton container (ONLY working way)

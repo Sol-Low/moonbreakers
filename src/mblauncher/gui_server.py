@@ -58,8 +58,12 @@ class FormDialog(simpledialog.Dialog):
 
 
 class ServerManagerApp:
-    def __init__(self, root, cfg_path=None):
-        self.root, self.cfg_path = root, cfg_path
+    """The host side. Standalone it owns `root` with one tab strip. Inside the combined window
+    (gui_shell) the controls + Overview / Settings / Logs build into `host` (the HOST page) and
+    Players / Live match / Live settings into `admin` (the ADMIN page); `shell` owns closing."""
+
+    def __init__(self, root, cfg_path=None, host=None, admin=None, shell=None):
+        self.root, self.cfg_path, self.shell = root, cfg_path, shell
         self.cfg = server.load_settings(cfg_path)
         self.sup = None
         self.busy = False
@@ -67,14 +71,23 @@ class ServerManagerApp:
         self.log_key = "ubernet"
         self._pending, self._pending_lock = [], threading.Lock()
         self._ticks = 0
-        self.fonts = apply_theme(root)
-        root.title("Moon Breakers Server Manager")
-        root.geometry("1080x800")
-        root.minsize(900, 620)
-        Header(root, "MOON BREAKERS", f"Server manager  ·  v{VERSION}", self.fonts).pack(fill="x")
-        self._build_controls()
-        self.nb = ttk.Notebook(root)
+        if shell is None:
+            self.fonts = apply_theme(root)
+            root.title("Moon Breakers Server Manager")
+            root.geometry("1080x800")
+            root.minsize(900, 620)
+            Header(root, "MOON BREAKERS", f"Server manager  ·  v{VERSION}", self.fonts).pack(fill="x")
+        else:
+            self.fonts = shell.fonts
+        host = host or root
+        self._build_controls(host)
+        self.nb = ttk.Notebook(host)
         self.nb.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        if admin is not None:
+            self.anb = ttk.Notebook(admin)       # the admin tabs get their own strip
+            self.anb.pack(fill="both", expand=True, padx=14, pady=(12, 14))
+        else:
+            self.anb = self.nb
         self._build_overview()
         self._build_settings()
         self._build_players()
@@ -84,11 +97,12 @@ class ServerManagerApp:
         self._load_form(self.cfg)
         self._refresh_join()
         self._tick()
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        if shell is None:
+            root.protocol("WM_DELETE_WINDOW", self.close)
 
     # ── layout ────────────────────────────────────────────────────────────────
-    def _build_controls(self):
-        bar = ttk.Frame(self.root, padding=(14, 12))
+    def _build_controls(self, parent):
+        bar = ttk.Frame(parent, padding=(14, 12))
         bar.pack(fill="x")
         self.start_btn = ttk.Button(bar, text="START", style="Accent.TButton", command=self.start)
         self.start_btn.pack(side="left")
@@ -231,8 +245,8 @@ class ServerManagerApp:
         return widget
 
     def _build_players(self):
-        tab = self.players_tab = ttk.Frame(self.nb, padding=(0, 12))
-        self.nb.add(tab, text="Players")
+        tab = self.players_tab = ttk.Frame(self.anb, padding=(0, 12))
+        self.anb.add(tab, text="Players")
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(1, weight=1)
         tab.rowconfigure(3, weight=2)
@@ -265,11 +279,11 @@ class ServerManagerApp:
             ttk.Button(actions, text=text, command=cmd).pack(side="left", padx=(0, 8))
         self.players_note = ttk.Label(tab, text="", style="Muted.TLabel")
         self.players_note.grid(row=5, column=0, sticky="w", pady=(6, 0))
-        self.nb.bind("<<NotebookTabChanged>>", lambda _e: self._tab_changed())
+        self.anb.bind("<<NotebookTabChanged>>", lambda _e: self._tab_changed())
 
     def _build_match(self):
-        tab = self.match_tab = ttk.Frame(self.nb, padding=(0, 12))
-        self.nb.add(tab, text="Live match")
+        tab = self.match_tab = ttk.Frame(self.anb, padding=(0, 12))
+        self.anb.add(tab, text="Live match")
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(2, weight=1)
         self._match_busy = self._config_busy = False
@@ -339,8 +353,8 @@ class ServerManagerApp:
         self.match_note.grid(row=7, column=0, sticky="w", pady=(8, 0))
 
     def _build_live_settings(self):
-        tab = self.live_settings_tab = ttk.Frame(self.nb, padding=(0, 12))
-        self.nb.add(tab, text="Live settings")
+        tab = self.live_settings_tab = ttk.Frame(self.anb, padding=(0, 12))
+        self.anb.add(tab, text="Live settings")
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(1, weight=1)
         top = ttk.Frame(tab)
@@ -604,8 +618,14 @@ class ServerManagerApp:
                 self.online_tree.insert("", "end", values=(player, names.get(port, port), st.get("phase", ""),
                                                            st.get("level", "")))
 
+    def _admin_visible(self):
+        return self.shell is None or self.shell.page == "admin"
+
     def _tab_changed(self):
-        current = self.nb.select()
+        """Refresh whichever admin tab just came into view (tab switch, or the shell showing ADMIN)."""
+        if not self._admin_visible():
+            return
+        current = self.anb.select()
         if current == str(self.players_tab):
             self.refresh_players()
         elif current == str(self.match_tab):
@@ -614,7 +634,7 @@ class ServerManagerApp:
             self._config_refresh()
 
     def _match_tab_visible(self):
-        return self.nb.select() == str(self.match_tab)
+        return self._admin_visible() and self.anb.select() == str(self.match_tab)
 
     def _running(self):
         return self.sup is not None and self.sup.running
@@ -1119,13 +1139,22 @@ class ServerManagerApp:
         copy_to_clipboard(self.root, text)
         self.state_detail.configure(text=f"Copied {text}")
 
-    def close(self):
+    def confirm_stop(self):
+        """Before the window closes: False when the user wants to keep it open; otherwise stops a running
+        server and returns True."""
         if self.sup and self.sup.running:
-            if not messagebox.askokcancel("Stop the server?", "Closing the Server Manager stops the server and "
+            if not messagebox.askokcancel("Stop the server?", "Closing this window stops the server and "
                                                               "disconnects everyone. Close anyway?", parent=self.root):
-                return
+                return False
             self.sup.stop()
-        self.root.destroy()
+        return True
+
+    def close(self):
+        if self.shell is not None:
+            self.shell.close()
+            return
+        if self.confirm_stop():
+            self.root.destroy()
 
 
 def run(cfg_path=None):
