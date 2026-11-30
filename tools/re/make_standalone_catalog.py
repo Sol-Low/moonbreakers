@@ -11,7 +11,7 @@ price parser FUN_007251e0): ObjectName, DisplayName, ClassName, Description, VCA
 IsFree, DropDate, Expiration, ValidUsageCount, and Prices = {currencyCode: amount}.
 Ship IDs/ClassNames are the ones ubernet_stub.py already proves the client accepts.
 
-Usage: python3 wdbg/make_standalone_catalog.py   (then launch mb_standalone.exe)
+Usage: python3 tools/re/make_standalone_catalog.py   (then launch mb_standalone.exe)
 """
 import json, os, subprocess, sys
 

@@ -1,6 +1,6 @@
 """Host-side core: server settings -> stub processes (ubernet_stub + one gs_stub per game mode),
 and a Supervisor that runs, restarts and stops them. Used by server_manager.py (GUI and
---headless); run_server.sh remains the scripted equivalent."""
+--headless); `mb host --bg` / `mb stop` are the scripted equivalent."""
 import json
 import os
 import signal
@@ -376,7 +376,7 @@ class Supervisor:
                 busy.append(f"UberNet WebSocket ({self.cfg['websocket_port']})")
             if busy:
                 raise ServerError("Ports already in use: " + ", ".join(busy) +
-                                  ". Stop the other server (e.g. ./run_server.sh --kill) or change the ports.")
+                                  ". Stop the other server (e.g. ./mb stop) or change the ports.")
             try:
                 backup = backup_player_db(data)
                 note = f"[manager] player database backed up to {backup}" if backup else None

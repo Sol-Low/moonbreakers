@@ -1204,7 +1204,7 @@ MODE_CARRIER_ASSAULT = 0
 MODE_SEARCH_AND_DESTROY = 1
 MODE_CAPTURE_THE_FLAG = 2
 # Env-overridable so two gs_stub instances (different GAMESERVER_PORT) can run as
-# different modes simultaneously — see run_server.sh + ubernet_stub region routing.
+# different modes simultaneously — see mblauncher/server.py build_specs + ubernet_stub region routing.
 GAME_MODE = int(os.environ.get("MB_GAME_MODE", str(MODE_CARRIER_ASSAULT)))
 
 # Replicator net_id assignments (direct index into objects vector, FUN_004ead90)
@@ -1512,7 +1512,7 @@ LAUNCH_RECREATE_FLYING = False
 # ★2026-06-04 s17: spawn the ship AT a real carrier launch tube instead of origin.
 # Tubes are "spawn"-named bones in the carrier .papa, collected into carrier_spec+0x5c
 # by FUN_004e7ca0. Extracted the 12 gov-carrier tube LOCAL positions via winedbg
-# (wdbg/cmds_tubes.txt, bp 0x4e7fe2, read the vec3 at EAX). World pos = carrier world
+# (tools/re/cmds_tubes.txt, bp 0x4e7fe2, read the vec3 at EAX). World pos = carrier world
 # pos + carrier_rot * tube_local; with the carrier created at identity orientation we
 # add the local offset directly. Player is assigned a tube; world spawn = carrier + tube.
 SHIP_SPAWN_AT_CARRIER = True
@@ -1567,7 +1567,7 @@ TURRET_TYPE      = 0              # speclib->turrets[faction] index (0 = first /
 TURRET_TYPE_HEAVY  = 0
 TURRET_TYPE_HANGAR = 1
 # REAL turret bone offsets (carrier-LOCAL, same space as CARRIER_TUBES), extracted
-# 2026-06-16 via winedbg (wdbg/cmds_turrets.txt, bp 0x4e814e in FUN_004e7ca0, read
+# 2026-06-16 via winedbg (tools/re/cmds_turrets.txt, bp 0x4e814e in FUN_004e7ca0, read
 # the vec3 from FUN_004269f0; decoded big-endian). 20 turret bones per carrier. Both
 # carriers share 16; gov & pirate differ only on the 4 hangar turrets' X. World pos =
 # carrier world pos + local (carriers spawned at identity orientation). Z is "up".
@@ -4191,7 +4191,7 @@ def _lobby_reset_empty():
 # health (CA), kills (S&D), captures (CTF) — and a tie picks a random team. Search and Destroy also
 # ends early once the kill totals differ and a team reaches SAD_KILL_LIMIT: 70, the shipped game's
 # target (community guide; this debug client build says 1000). The HUD meter divides by the
-# client's own copy, baked by wdbg/patch_url_permanent.py MB_SAD_KILLS — keep the two equal.
+# client's own copy, baked by src/patch_url_permanent.py MB_SAD_KILLS — keep the two equal.
 # S&D has no flags and no carrier damage (both are mode-gated already).
 MATCH_SECS     = float(os.environ.get("MB_MATCH_SECS", str(match_stats.MATCH_SECS)))  # 0 = no limit
 SAD_KILL_LIMIT = int(os.environ.get("MB_SAD_KILL_LIMIT", str(match_stats.SAD_KILL_LIMIT)))

@@ -8,7 +8,7 @@ package finishes with "(1 failed)" and the consumer bails. First hit (s60):
 /roids/standalone/catalog.json was edited to a 2-ship catalog during the project, so
 the standalone harness died with "Could not load item catalog".
 
-Usage:  python3 wdbg/fix_manifest_entry.py /roids/standalone/catalog.json [more paths]
+Usage:  python3 tools/re/fix_manifest_entry.py /roids/standalone/catalog.json [more paths]
 Backs up manifest.txt to manifest.txt.orig once.
 """
 import hashlib, os, re, shutil, sys
