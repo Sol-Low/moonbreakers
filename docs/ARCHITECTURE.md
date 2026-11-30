@@ -86,7 +86,9 @@ Client dispatcher `FUN_00734400`. Messages are `[type varint]...`:
 | 1 | CREATE | `[1][nid][objtype][deserialize-payload]` |
 | 1 | UPDATE (nid already known) | `[1][nid][deserialize-payload]` — **NO objtype byte** |
 | 2 | SUBMSG | `[2][nid][opcode][payload]` → object's processMessage |
-| 9 | heartbeat/timing | |
+| 0 | time sync (the 9-byte heartbeat) | `[0][f32][f32]` |
+| 3 | DESTROY | `[3][nid]` (client-only branch) |
+| 4 | shot lifetime / server-side branch | client→server `[4][shotNid]`; lifetime only, never a hit report |
 
 Routing of submsgs: on a pure client, `[2][nid][op]` goes to the object's
 **clientProcessMessage** (Ship vtable slot 6 @0x533ab0). gs_stub *receives* the
@@ -129,7 +131,7 @@ Server → client (clientProcessMessage):
 
 ### DamageInfo wire (Ship op3, parse `FUN_0042f330`)
 `uvarint weaponSpecIdx` · `f32×3 impact pos` · `svle instigator player nid` ·
-`svle idx2 (−1 safe)` · `f32 damage`. Implemented as `repl_damage()` in gs_stub.
+`svle instigator team idx (−1 = none; Team list)` · `f32 damage`. Implemented as `repl_damage()` in gs_stub.
 
 ### Ship create / launch state
 Create payload: `[dirty][speclen][spec][owner+1][40B config floats][pos][vel]...`
@@ -290,7 +292,8 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 | `ship+0x110` | is_local flag (= owner `+0x4a`) |
 | `ship+0x294` | remote playback clock (seed gate @0x533845/0x533868) |
 | `ship+0x428` | spec max speed (dead-reckon speed) |
-| `world+0xf8` | team/spawn array (carrier_idx indexes it) |
+| `world+0x10c` | the world's `vector<Team*>` (`FUN_00412320`). Player dirty 0x2 → `player+0x4c`, carrier create and turret faction all index it. (`world+0xf8` / `player+0x48` in older notes are **release mb.exe** offsets.) |
+| RoidsWorld lists | ships `+0x1ac`, carriers `+0x1d4`, turrets `+0x1e8` (server world clear `FUN_004950c0`) |
 | `FUN_004ef740` / `FUN_004c4a20` | ship-spec master preloader / content gate |
 | `0x91cd7c` (.rdata) | client state-send period (MB_SEND_HZ patch target) |
 | `FUN_0042f330` | DamageInfo wire parse |
@@ -304,7 +307,7 @@ i.e. `turret+0xf0 == -1`) then dirty-gated: `&1` f32→+0xf8 · `&2` pos f32×3�
 · `&4` orient f32×4→+0x10c · `&8` 1B→+0x170 · `&0x10` varint targetNid→+0x14c.
 **Position is not in the create block** (ctor receives (0,0,0)) — it must come via
 `dirty&0x02`. `type` indexes `speclib->turrets[faction]`; `faction` indexes the
-team array `world+0x10c` (distinct from the carrier's `world+0xf8`). Implemented
+team array `world+0x10c` (the same list the carrier's team_idx and Player dirty 0x2 use). Implemented
 as `repl_create_turret()` in gs_stub.
 **Turret health (s59)** = `turret+0xf8`, init from `turretSpec+4` = json `startingHealth`
 (heavy 10000 / hangar 20000); replicated by **dirty `0x01` f32**; HUD bar under the

@@ -380,7 +380,7 @@ Make a session survive normal play.
   (`FUN_0042fbb0`), sub2 shot-event (`FUN_00535a90`).
 - Per-ship tick `FUN_00531590` → `FUN_00531350` integrator; remote/local gate = `ship+0x110`
   (= owner `+0x4a`); motion via interp ring + `0x294` dead-reckon buffer.
-- Teams: `carrier_idx → world+0xf8[idx]`. Net ids: self 1/5, remote players 2000+slot,
+- Teams: `carrier_idx → Team list world+0x10c[idx]` (→ `player+0x4c`). Net ids: self 1/5, remote players 2000+slot,
   remote ships 2100+slot, shots 1000+slot*100.
 - Accounts / economy: `src/mbdata.py` (SQLite `moonbreakers.db`, shared by ubernet_stub and every
   gs_stub; design in `docs/design/PLAYER_DATA.md`).

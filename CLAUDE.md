@@ -13,6 +13,8 @@ touching protocol/binary work).**
 2. `ROADMAP.md` — what works / what's next per track.
 3. `docs/sessions/<topic>.md` — dated discovery logs; only when you need the
    how/why behind a conclusion (may contain superseded hypotheses).
+   Offsets in pre-June-2026 session docs are often **release `mb.exe`** ones, not the debug
+   build the clients run (`docs/sessions/NOTES_AUDIT_2026-11-30.md`).
 Avoid re-deriving from `src/gs_stub.py` wholesale (5.4k lines) — its config flags
 are grouped under `# ──` banners; grep those first. Game rules that need no
 socket live in small pure modules next to it (`match_stats`, `weapon_damage`,

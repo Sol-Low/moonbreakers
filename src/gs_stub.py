@@ -132,18 +132,15 @@ def repl_create_skybox(net_id, name):
 
 def repl_create_carrier(net_id, team_idx=0, pos=(0.0, 0.0, 0.0),
                         orient=(0.0, 0.0, 0.0, 1.0)):
-    """Carrier create (obj_type=3). Carrier::Deserialize (retail vtable[5]=
-    FUN_00405bc0) wire format, decoded 2026-05-30:
+    """Carrier create (obj_type=3), Carrier::Deserialize FUN_0040fe10 (debug build):
       [1B dirty][zz team_idx][7x4B floats = pos(3) + orient(4)]
-      (the dirty&1 trailing field omitted since dirty=0)
-    On create it calls FUN_00405650(this, world+0xf8[team_idx], &pos, &orient)
-    -> reads world+0xf8[team_idx]. PROBE: if world+0xf8 is empty/null on the
-    client (our static analysis says nothing populates it client-side), this
-    derefs into nothing -> crash. The crash addr (logged by the game's own SEH
-    handler) confirms slots absent AND lets us read the DEBUG world+0xf8 offset
-    (retail->debug structs are ~+0x18 shifted)."""
+      (the dirty&1 health field omitted since dirty=0)
+    While fresh (carrier+0x9c == 0) it calls FUN_0040f1d0(team, &pos, &orient) with
+    team = the world's Team list (world+0x10c, FUN_00412320)[team_idx] — the same list
+    Player dirty 0x2 and the turret faction index. (Decoded 2026-05-30 on release mb.exe,
+    FUN_00405bc0 / world+0xf8; re-checked on the debug build 2026-11-30.)"""
     payload = bytes([0x00])          # dirty flags = 0
-    payload += zigzag(team_idx)       # team/slot index into world+0xf8
+    payload += zigzag(team_idx)       # index into the world's Team list (world+0x10c)
     for f in pos:
         payload += struct.pack("<f", f)
     for f in orient:
@@ -1107,13 +1104,14 @@ def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
       [VLE spec_idx][4B px][4B py][4B pz][zz owner_nid][zz carrier_idx][4B flag]
     Deploy fires only if player+0x46 (local, set by op0) && player+0x64 (carrier
     bind, set by localPlayerTeamAssigned — CONFIRMED fired). spec_idx→world+0x190
-    ship-spec table; owner_nid→replicator lookup; carrier_idx→world+0xf8."""
+    ship-spec table; owner_nid→replicator lookup; carrier_idx→Team list (world+0x10c in the
+    debug build; the release-build offsets above are unverified there)."""
     p = bytes([0x02])                 # opcode 2 = deploy
     p += vle(spec_idx)                # ship-spec index (world+0x190[spec_idx])
     for f in pos:
         p += struct.pack("<f", f)     # spawn transform vec3
     p += zigzag(owner_nid)            # owner player net_id
-    p += zigzag(carrier_idx)          # carrier slot in world+0xf8
+    p += zigzag(carrier_idx)          # team index
     p += struct.pack("<I", flag & 0xFFFFFFFF)
     return p
 
@@ -1221,12 +1219,13 @@ GAME_MODE = int(os.environ.get("MB_GAME_MODE", str(MODE_CARRIER_ASSAULT)))
 NID_MCO     = 0   # MasterControlObject (world state holder)
 NID_PLAYER  = 1   # roids::Player
 NID_SKYBOX  = 2   # Skybox (zero-state visual; black→stars test)
-NID_CARRIER = 3   # Carrier (world+0xf8 probe)
+NID_CARRIER = 3   # Carrier (gov, team 0)
 NID_SHIP    = 5   # Ship (local player's flyable ship)
 NID_CARRIER2 = 4  # second (pirate) Carrier, team_idx 1
 
 # ★2026-06-03 s15: spawn the enemy PIRATE carrier (team 1). The carrier's faction
-# comes from world+0xf8[team_idx] (government=0, pirates=1 per the faction strings @0x915810/1c).
+# comes from the world's Team list [team_idx] (government=0, pirates=1 per the faction strings
+# @0x915810/1c).
 PIRATE_CARRIER     = True
 # Carriers face off on OPPOSITE horizontal sides at the SAME height. +Z is "up" in
 # this game (pirate carrier at (0,0,3000) rendered "way above"), so we separate the
@@ -1290,7 +1289,7 @@ ASTEROID_SEED    = 1337  # deterministic layout so reconnects look identical
 # Rocks COLLIDE (confirmed 2026-06-04): level_layout.py keeps each rock's collision radius off both
 # carrier hulls and their launch corridors (s72 — the old 1200 u centre bubble let rocks clip the hull).
 
-# Experimental: replicate a Carrier after match entry to probe world+0xf8.
+# Replicate the carriers on join (named from the s15 probe; no longer experimental).
 CARRIER_PROBE = True
 # Experimental: assign local Player to the carrier (Player Deserialize bit 0x2).
 CARRIER_ASSIGN = True
@@ -2395,7 +2394,7 @@ class ClientState:
         self.name = PLAYER_NAME if self.slot == 0 else f"Player{self.slot + 1}"
         self.player_id = None
         # Opposite teams: even slots = gov carrier (team 0, -X), odd slots = pirate
-        # carrier (team 1, +X). carrier_idx -> world+0xf8[idx] drives the player's team;
+        # carrier (team 1, +X). carrier_idx = the player's Team index (player+0x4c) drives its team;
         # the spawn carrier + ship-spec UI follow it. Each client is its own player_nid 1
         # at its carrier_idx, and sees the other client on the opposite team.
         # MP_FORCE_CARRIER_IDX (debug): pin EVERY player to one team to disentangle a
@@ -4809,14 +4808,14 @@ def handle(conn, addr):
 
         # ---- CORRECTED ORDER 2026-05-30 (so the ship-select menu can populate) ----
         # The hangar ship-select screen is brought up by localPlayerTeamAssigned
-        # (fired by op0). That screen needs the player's carrier/team (player+0x48)
-        # ALREADY set, else it has nothing to populate (no menu). So: create the
-        # carrier FIRST (populates world+0xf8[0]), create the Player WITH the carrier
-        # assignment (Deserialize bit 0x2 -> player+0x48 = world+0xf8[0]), set Match
-        # state, and fire op0 LAST.
+        # (fired by op0). That screen needs the player's team (Deserialize bit 0x2 ->
+        # player+0x4c = Team*) ALREADY set, else it has nothing to populate (no menu). So:
+        # carriers, then the Player WITH its team, Match state, and op0 LAST.
+        # 2026-11-30 audit: bit 0x2 indexes the world's Team list, not a carrier — the
+        # carrier-first order is what has always run (kept), but not because the player
+        # points at its carrier. Retail destroys + recreates carriers every match.
 
-        # Step 4: create Carrier (obj_type=3) BEFORE the player so world+0xf8[0]
-        # exists for the player's carrier assignment. This also spawns the hangar.
+        # Step 4: create Carrier (obj_type=3) before the player. This also spawns the hangar.
         if CARRIER_PROBE:
             car_msg = repl_create_carrier(NID_CARRIER, team_idx=0, pos=GOV_CARRIER_POS,
                                           orient=GOV_FRAME.quat)
@@ -4824,8 +4823,7 @@ def handle(conn, addr):
             send_msg(conn, car_msg)
             time.sleep(0.3)
 
-        # Step 4b: enemy PIRATE carrier (team 1) at an offset position. team_idx=1
-        # indexes world+0xf8[1] (the pirate faction).
+        # Step 4b: enemy PIRATE carrier (team 1). team_idx=1 = the pirate Team.
         if PIRATE_CARRIER:
             pcar = repl_create_carrier(NID_CARRIER2, team_idx=1, pos=PIRATE_CARRIER_POS,
                                        orient=PIRATE_FRAME.quat)
@@ -4910,9 +4908,8 @@ def handle(conn, addr):
             time.sleep(0.3)
 
         # Step 5: create Player (obj_type=1, net_id=1) WITH carrier assignment.
-        # Deserialize reads [dirty][name (first-time)][bit2: zigzag carrier_idx ->
-        # player+0x48 = world+0xf8[carrier_idx]]. dirty=0x02 selects the carrier
-        # field; name_len=0. The on-carrier local setup is skipped here (player+0x46
+        # Deserialize FUN_00479c50 reads [dirty][name (first-time)][bit2: zigzag team idx ->
+        # player+0x4c = Team list[idx]]. dirty=0x02 selects the team field. The on-carrier local setup is skipped here (player+0x46
         # not yet set) and runs later when op0 sets local.
         if CARRIER_ASSIGN:
             # [1][nid][objtype=1][dirty=0x02][name_len][name][zigzag carrier_idx]
@@ -4928,7 +4925,7 @@ def handle(conn, addr):
         # state transitions. This identifies the local player so HumanUI.mPlayer is
         # set; the lobby UI (lobby_ui.cpp) asserts mPlayer when it's created, so the
         # local player MUST be known before the Lobby/Match phase builds its UI.
-        # player+0x48 (carrier) is already set from the Player+carrier create above.
+        # The player's team (player+0x4c) is already set from the create above.
         local_msg = repl_submsg(cl.player_nid, bytes([0x00]))
         log(f"  [repl] Player net_id={cl.player_nid} LOCAL-assign (opcode 0): {local_msg.hex()}")
         send_msg(conn, local_msg)
