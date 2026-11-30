@@ -127,11 +127,29 @@ and the 2× was measured from bone positions; rocks have no bones. That points t
 - `MB_RETAIL_CARRIERS=1 MB_LEVEL=<rock-field|broadsides|broken-moon>`: carriers placed + turned like
   the retail factory table above (first entry assumed gov), rocks in retail's own coordinates
   (`retail_rock_layout(native=True)`), and the LEVEL IS PINNED for the session (vote still picks
-  the mode). Moving carriers on a level swap needs a carrier re-create — each Player points at its
-  carrier (player+0x48), so destroying one under connected players likely crashes — not done.
+  the mode). Moving carriers on a level swap needs a carrier re-create — not done yet, but SAFE
+  (see "level change, retail" below; the old "player+0x48 = carrier pointer" note was wrong).
 - Checks: turret mounts sit ≤1.3 u off the turned hull (same fit as unturned); no rock but the
   moon inside a hull/corridor. Broken Moon keeps the moon at the origin, 3536 u from each carrier
   centre, NOT cleared: if it swallows the carriers in game, rocks render at 2×; if it fits between
   them, 1× (and ROCK_RADIUS halves).
 - GUI test: does the client accept a turned carrier (create quat) and draw turrets/tubes on it;
   do launches leave along the turned tube; do torpedo hits and turret LOS still line up.
+
+### Level change, retail (mb_debug.exe, verified 2026-11-30)
+- Lobby entry FUN_00494710 (phase 2; phase 1 FUN_004946d0 too) calls FUN_004950c0 = server-only
+  world clear (asserts isServer): drops the Level (scoped_ptr reset), then destroys every ship
+  (FUN_00530f50), carrier (FUN_0040f4b0 → FUN_00410160) and turret (FUN_0056a540). Those go out as
+  ordinary replicated destroys while players stay connected.
+- Match start FUN_00494790: reset each player (FUN_0047a690), FUN_00495470 builds a NEW Level
+  (FUN_0045ccf0 picks the factory by key → fresh carriers/turrets/rocks/skybox, fresh net ids),
+  then phase 3.
+- Client carrier destroy FUN_004100e0: if registered (carrier+0x90 = world) FUN_00410160 removes it
+  from world->carriers and the other world lists (FUN_0042f750), frees its owned parts (+0xbc,
+  +0xc4), then deletes. Nothing dangles.
+- Player dirty 0x2 → player+0x4c = Team* from the world's team vector (FUN_00412320), which
+  persists; player+0x48 is a bool. Players never hold a carrier pointer.
+- `carriers.size() >= 2` (FUN_00493120) is the server winner check, skipped when empty.
+→ gs_stub can do the same: ships gone (rematch reset already), destroy turrets + carriers, gap,
+  create carriers + turrets at the new level's frames with NEW nids (s69/s72 lesson: never
+  re-create a nid in the same burst).
