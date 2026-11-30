@@ -44,7 +44,10 @@ Binary addresses refer to `mb_debug.exe` (== patched `mb_server.exe`), image bas
   `# ──` section banners).
 - **Both stubs bind 0.0.0.0.** LAN play = open ports 8080/9090/9091 to the subnet.
 - **Layout:** all Python lives in `src/` (stubs, gameplay modules, `mblauncher/`); data files
-  (`moonbreakers.db`, logs, `status/`, `backups/`) default to the repo root.
+  (`moonbreakers.db`, `admin.token`, logs, `status/`, `backups/`) live in the per-user data folder
+  (`src/mbpaths.py`: `~/.local/share/moonbreakers`, `%APPDATA%\MoonBreakers`), overridden by
+  `MB_DATA_DIR` / the server manager's `data_dir`. Until 2026-11-30 they sat in the repo root;
+  the first server start moves an old DB + token + backups across once (`migrate_legacy`).
 
 ## 2. Why the client is patched
 

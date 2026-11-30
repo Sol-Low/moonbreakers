@@ -6,7 +6,7 @@ import traceback
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import ROOT, VERSION, server, settings, steam
+from . import VERSION, server, settings, steam
 from .gui_common import (C, Dispatcher, Header, ScrollFrame, append_text, apply_theme, copy_to_clipboard,
                          enable_dpi_awareness, open_path, scrolled_text, set_text)
 
@@ -208,7 +208,7 @@ class ServerManagerApp:
             side="left", padx=(6, 0))
         ttk.Label(files, style="Muted.TLabel", wraplength=380, text=(
             f"Game folder: ship specs are read from it (empty = find in Steam). Data folder: player database "
-            f"and logs (empty = {ROOT}).")).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+            f"and logs (empty = {server.data_dir({})}).")).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         adv = ttk.LabelFrame(outer, text="Advanced: extra server settings (KEY=VALUE per line, see gs_stub.py)", padding=12)
         adv.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(12, 0))

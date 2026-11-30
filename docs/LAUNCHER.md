@@ -61,8 +61,8 @@ not long hostnames. IPv4 only. Internet play needs a VPN (Tailscale, ZeroTier…
 **Settings tab** → name + message of the day (shown in players' server lists), address to
 advertise (Automatic = this machine's LAN IP), ports, which game modes run, match length, lobby
 time, target dummies (off by default), rematch, auto-restart, the game folder (ship specs and collision meshes are
-read from `media/`), the data folder (player DB + logs; default = this repo folder, same as
-`run_server.sh`), and *Advanced*: extra `KEY=VALUE` lines for any `MB_*` knob in `gs_stub.py` /
+read from `media/`), the data folder (player DB, admin token, logs, backups; default = the per-user folder
+`~/.local/share/moonbreakers`, `%APPDATA%\MoonBreakers` on Windows — see `src/mbpaths.py`), and *Advanced*: extra `KEY=VALUE` lines for any `MB_*` knob in `gs_stub.py` /
 `ubernet_stub.py`. **Start** → share the address shown on the Overview tab. Open the ports
 (TCP 8080, 9090–9093 by default) in the firewall — Linux/ufw: `sudo ufw allow 8080,9090:9093/tcp`.
 

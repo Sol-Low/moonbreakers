@@ -46,9 +46,8 @@ SESSION_KINDS = ("game", "match")
 NAME_SOURCES = ("default", "steam", "manual")
 BLOB_KEYS = ("KeyBindings", "ProfileItems")
 
-DEFAULT_DB = os.path.join(
-    os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "moonbreakers.db")
+import mbpaths  # noqa: E402
+DEFAULT_DB = os.path.join(mbpaths.data_dir(), mbpaths.DB_FILE)   # MB_DATA_DIR, else the per-user folder
 
 # Fresh-profile defaults: every known first-time/help prompt already seen, so a
 # brand-new player starts with tutorials OFF. Mirrors ubernet_stub._DEFAULT_HELP_SEEN.

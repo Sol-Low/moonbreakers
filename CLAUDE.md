@@ -32,7 +32,7 @@ python3 src/mbdata.py players  # inspect the player DB (rename/grant/claim/backu
 ./tools/re/run_wdbg.sh tools/re/cmds_<x>.txt   # winedbg inside the Proton container (ONLY working way)
 ```
 - Stub logs: `gs_stub.log` (CA), `gs_stub_ctf.log`, `gs_stub_sad.log`, `ubernet_stub.log` in the
-  data folder (server manager `data_dir`; "" = repo root). Restart one mode: `./mb admin restart ctf`.
+  data folder `~/.local/share/moonbreakers` (src/mbpaths.py; server manager `data_dir` overrides). Restart one mode: `./mb admin restart ctf`.
 - Game logs: `~/.config/moonbreakers/logs/game*.log`.
 - Testing needs the GUI/hardware → the **user** runs the game and reports;
   don't expect to validate visually yourself. Restart gs_stub after edits

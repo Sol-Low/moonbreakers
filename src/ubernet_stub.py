@@ -26,7 +26,8 @@ GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
 GAMESERVER_PORT_CTF = int(os.environ.get("GAMESERVER_PORT_CTF", "9092"))
 GAMESERVER_PORT_SAD = int(os.environ.get("GAMESERVER_PORT_SAD", "9093"))
 # Player DB, logs and status/ default to the repo root (this file lives in src/).
-_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import mbpaths
+_DATA_DIR = mbpaths.resolve_data_dir()   # MB_DATA_DIR, else the per-user folder (mbpaths.py)
 
 # ── Game-mode-as-region routing ──────────────────────────────────────────────
 # The game has no client-side mode picker we can drive, but the matchmaker DOES
