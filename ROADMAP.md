@@ -56,6 +56,26 @@ are all that is left; everything a dev box can settle is done.
     - ✅ Player ↔ player chat works with two clients (2026-11-29). In-match chat is team-only in the
       client; gs_stub relays it to both teams (`MB_CHAT_TEAM_ONLY=1` = retail).
     - ⬜ Level swap (asteroids present, none clipping) and the lobby countdown still need a re-test.
+14. ⬜ **Original map layouts, part 2: move the carriers on a level change** (branch `retail-carriers`).
+    Part 1 is built but not GUI-tested. `MB_RETAIL_CARRIERS=1` + `MB_LEVEL=<key>` places and turns
+    the carriers like the original game (`carrier_frame.py`), but the level stays fixed for the session.
+    Retail rebuilds the whole level every match while players stay connected (verified 2026-11-30,
+    docs/sessions/RETAIL_RULES_2026-11-12.md "Level change, retail"); players hold their Team, not a
+    carrier, so this is safe. Plan:
+    - Make the carrier-derived state rebuildable: `GOV_FRAME`/`PIRATE_FRAME`, `CARRIERS`,
+      `_carrier_meshes`, `_carrier_hp`, `TURRETS` (+ health, AI state), `FLAGS` are built once at
+      import today. One `_build_carrier_world(frames, nid_band)` that returns all of them, swapped
+      under `_world_lock`.
+    - Carrier + turret nids alternate between two bands (like rocks, `level_layout.other_band`), so a
+      new carrier never reuses a nid in the same burst (s69/s72 lesson).
+    - In `_world_diff_msgs`, when the level changes: destroy turrets, then carriers (retail order is
+      ships → carriers → turrets; ships are already gone after the rematch reset), `SKYBOX_GAP`, then
+      create carriers (with `orient=frame.quat`), turrets, flags, rocks (`native=True`).
+    - Everything that names `NID_CARRIER`/`NID_CARRIER2` or turret nids directly (join catch-up,
+      damage, health sync, win check, admin state) has to read the current band instead.
+    - Then drop the level pin in `_apply_vote_to_world` (`and not RETAIL_CARRIERS`).
+    - GUI test: Rock Field → Broadsides → Broken Moon rotation with two clients; check turret health
+      bars, carrier HP bar, CTF flags and launches after each swap, and a late joiner.
 
 ---
 
