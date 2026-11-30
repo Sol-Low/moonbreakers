@@ -9,8 +9,10 @@ launcher, **one person** (or a spare box) runs the Server Manager.
 | `src/server_manager.py` | the host | runs the backend (`ubernet_stub.py` + one `gs_stub.py` per game mode) as child processes, restarts them if they crash, shows who's online, edits settings; `--headless` for a dedicated box |
 
 Both are plain Python 3 + tkinter (standard library only) and work on Linux and Windows.
-The shell tooling (`run_server.sh`, `run_game.sh`, `build_lan_client.sh`) still works and is
-what development uses — just don't run it and the Server Manager on the same ports at once.
+Both start from the one command in the repo root: `./mb` (launcher) and `./mb host` (server
+manager); `mb.bat` on Windows. `./mb help` lists the scripted forms (`mb play`, `mb host --bg`,
+`mb stop`, `mb admin`). The old `run_server.sh` / `run_game.sh` / `build_lan_client.sh` were
+removed 2026-11-30.
 
 ## Players
 
@@ -19,7 +21,7 @@ installer; Debian/Ubuntu: `sudo apt install python3-tk`), and on Linux one of Pr
 Proton build in Steam), protontricks, or Wine. Copy this repo folder to your machine.
 
 ```sh
-python3 src/launcher.py          # Windows: py src\launcher.py (or double-click it)
+./mb          # Windows: mb.bat (double-click it)
 ```
 
 1. **Settings** — the game folder is filled in automatically from your Steam libraries (Browse… if
@@ -31,7 +33,7 @@ python3 src/launcher.py          # Windows: py src\launcher.py (or double-click 
 What PLAY does:
 - asks the server for `/launcher/info` (offline → it asks whether to start anyway);
 - writes `mb_launcher.exe` next to the Steam files: `mb_debug.exe` (or a `.orig` copy) + the
-  patches from `wdbg/patch_url_permanent.py` with the server's URL baked in. It is re-built only when
+  patches from `src/patch_url_permanent.py` with the server's URL baked in. It is re-built only when
   the server, your client options, the source exe or the patcher change
   (`.mb_launcher.exe.baked.json` records the last build). The Steam files themselves are never
   modified; `steam_appid.txt` is added if missing so the exe runs outside Steam;
@@ -42,7 +44,7 @@ What PLAY does:
 - warns if the server wants a newer launcher than yours;
 - starts the game detached (the launcher can close) with output in `game.log` in the settings folder.
 
-No window? `python3 src/launcher.py --play 192.168.1.50` does the same from a terminal;
+No window? `./mb play 192.168.1.50` does the same from a terminal;
 add `--dry-run` to only print the plan (game folder, source build, server state, command).
 
 Limits: the address must fit the client's 31-character URL slot (`http://host:port/`) — use IPs,
@@ -51,9 +53,9 @@ not long hostnames. IPv4 only. Internet play needs a VPN (Tailscale, ZeroTier…
 ## Hosts
 
 ```sh
-python3 src/server_manager.py                  # window
-python3 src/server_manager.py --headless       # dedicated: runs until Ctrl-C / SIGTERM
-python3 src/server_manager.py --headless --quiet --config /srv/mb/server.json
+./mb host                  # window
+./mb host --headless       # dedicated: runs until Ctrl-C / SIGTERM
+./mb host --headless --quiet --config /srv/mb/server.json
 ```
 
 **Settings tab** → name + message of the day (shown in players' server lists), address to
@@ -91,7 +93,7 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-Run `src/server_manager.py --headless` once by hand first: it writes the default settings file and
+Run `./mb host --headless` once by hand first: it writes the default settings file and
 prints where; edit `game_dir` if the game isn't in a Steam library on that box.
 
 ## How the pieces fit
@@ -152,7 +154,7 @@ A player without Python can use a frozen build (made on Windows; untested so far
 
 ```bat
 py -m pip install pyinstaller
-py -m PyInstaller --onefile --windowed --name MoonBreakersLauncher --paths src --paths wdbg src\launcher.py
+py -m PyInstaller --onefile --windowed --name MoonBreakersLauncher --paths src src\launcher.py
 ```
 
 The frozen launcher can join servers but can't host — the Server Manager runs the stubs with a

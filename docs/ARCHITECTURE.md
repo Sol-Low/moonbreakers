@@ -14,8 +14,8 @@ Binary addresses refer to `mb_debug.exe` (== patched `mb_server.exe`), image bas
 ```
 ┌────────────────────────────┐         ┌───────────────────────────────┐
 │  Game client (per player)  │  HTTP   │  ubernet_stub.py              │
-│  mb_server.exe /           │ ───────▶│  :8080 HTTP  — auth, matchmake,│
-│  mb_lan.exe                │  WS     │     profile, economy           │
+│  mb_launcher.exe           │ ───────▶│  :8080 HTTP  — auth, matchmake,│
+│  (baked by ./mb)           │  WS     │     profile, economy           │
 │  (patched mb_debug.exe,    │ ───────▶│  :9091 WebSocket               │
 │   runs under Proton)       │         └───────────────────────────────┘
 │                            │  TCP    ┌───────────────────────────────┐
@@ -53,7 +53,7 @@ reused as URL) passed to ctor `FUN_007712c0` by `FUN_0051ff10` — NOT an argv. 
 `standalone-build` argv only selects the client mode. So every client exe must have
 the server's address baked in.
 
-`wdbg/patch_url_permanent.py` rebuilds from `mb_debug.exe.orig`:
+`src/patch_url_permanent.py` rebuilds from `mb_debug.exe.orig`:
 | # | Patch | Detail |
 |---|-------|--------|
 | 1 | UberNet URL | detour + end-of-`.text` cave → `http://<ip>:8080/` (default localhost) |
@@ -70,14 +70,9 @@ end of the cave, copied into the heap `std::string` (`*(service+0x14)`, cap 31) 
 `REP MOVSD`. Because the slot is a constant size, the cave length — and thus the file
 offsets of the URL bytes (`URLSLOT_FILEOFF`) and the size immediate (`URLSIZE_FILEOFF`) —
 don't depend on the URL. So the server address can be **re-pointed by overwriting just
-those bytes**, no full re-patch. This is what makes runtime config work without Python:
-- **Linux:** `run_game.sh` reads `MB_SERVER_IP`/`MB_SERVER_URL` from `moonbreakers.conf`
-  and auto-bakes `mb_server.exe` (full patcher run) only when the target changed (cached
-  in `.mb_server.exe.baked`). One config line, normal `./run_game.sh`.
-- **Windows:** `build_lan_client.sh` emits `mb_lan.exe` + `mb_setip.ps1` (a PowerShell
-  poke of the two offsets — proven byte-identical to a full re-bake) + an interactive
-  `mb_lan.bat` that prompts for the IP and remembers it (`mb_server_ip.txt`). No Python
-  on the client.
+those bytes**, no full re-patch. The launcher (`./mb`, §8) re-runs the full patcher into its own `mb_launcher.exe` whenever the
+target server or options change (cached in `.mb_launcher.exe.baked.json`). The old
+`run_game.sh` / `build_lan_client.sh` + `mb_setip.ps1` offset-poke route was removed 2026-11-30.
 
 ## 3. Replicator wire protocol (TCP :9090)
 
@@ -334,18 +329,18 @@ one process = a real `roids::RoidsServer` (+`ServerUI`) + 8 `RoidsClientShell` v
 in-process fake UberNet (`StandaloneUberNetBackend`, no HTTP/TCP). `main` (`FUN_004d1e60`)
 only ever builds `RoidsSteamClientGame`; there is **no argv mode** — `standalone-build` /
 `standalone-server` are internal tags, and the only positional argv is the UberNet URL.
-`wdbg/patch_standalone.py` rewrites the ctor call in `main` (@0x4d22fe) →
-`mb_standalone.exe`; run with `./run_game.sh --exe mb_standalone.exe` (stubs not needed). The manifest entry for
-`/roids/standalone/catalog.json` must match the on-disk file (`wdbg/fix_manifest_entry.py`).
+`tools/re/patch_standalone.py` rewrites the ctor call in `main` (@0x4d22fe) →
+`mb_standalone.exe`; run with `./mb play --exe mb_standalone.exe` (stubs not needed). The manifest entry for
+`/roids/standalone/catalog.json` must match the on-disk file (`tools/re/fix_manifest_entry.py`).
 Keys: **F3..F9 = client views, F10 = server view** (keycodes F1=0x100; the banner text is
 off by one). `FUN_00461070` is string-equals, not an init guard (s31 note was wrong).
 Full map + catalog of other debug bits: `docs/sessions/STANDALONE_HARNESS_2026-09-10.md`.
 
 ## 7. Debugging workflow
 
-- **winedbg in the SLR container**: `./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt` — feeds a
+- **winedbg in the SLR container**: `./tools/re/run_wdbg.sh tools/re/cmds_<x>.txt` — feeds a
   command script on stdin; this is the only way that works (plain wine doesn't).
-  Probe scripts live in `wdbg/cmds_*.txt` (named by what they probe).
+  Probe scripts live in `tools/re/cmds_*.txt` (named by what they probe).
 - **winedbg gotcha:** `x/1x` prints a dword MSB-first — decode floats as
   big-endian (`struct '>f'`); little-endian gives garbage.
 - **Ghidra CLI** (`ghidra` ...): project `Moonbreakers`; switch binaries with

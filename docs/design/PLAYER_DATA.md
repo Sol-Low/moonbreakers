@@ -26,7 +26,7 @@ case.
   settable by an admin CLI; a background sync fills it from Steam when a key is
   configured and the box is online.
 - **Writers:** `ubernet_stub.py` (profile, currency) and **one `gs_stub.py` per
-  mode/region** (run_server.sh starts several) for match results. Multi-process access
+  mode/region** (the server manager starts several) for match results. Multi-process access
   is a hard requirement. Readers/writers total: a handful of threads.
 - **Scale:** a LAN of friends. Tens of players, kilobytes each, a few thousand ledger
   rows a year. Nothing here is a database-performance problem.

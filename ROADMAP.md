@@ -3,8 +3,8 @@
 Goal: a delisted game (Steam appid 208030) running playable LAN multiplayer **with
 persistent accounts and progression** via local stubs (`ubernet_stub.py` :8080/:9091
 auth+matchmake+profile+economy, `gs_stub.py` :9090 in-match) against the patched
-`mb_server.exe` client. Players run `python3 src/launcher.py`, the host `python3 src/server_manager.py`
-(docs/PLAYING.md, docs/LAUNCHER.md); dev loop: `./run_server.sh` + `./run_game.sh`.
+`mb_server.exe` client. Players run `./mb`, the host `./mb host`
+(docs/PLAYING.md, docs/LAUNCHER.md); dev loop: `./mb host --bg` + `./mb play` (+ `--client 2`).
 
 Status legend: ✅ done · 🔜 next / quick win · ⬜ todo · 🟡 partial/approx · ❓ needs research
 
@@ -43,7 +43,7 @@ are all that is left; everything a dev box can settle is done.
     - **Asteroids missing after a level swap** (b7f9467). The swap destroyed the old rocks and
       re-created the same nids (200+) in one burst, the s69 black-skybox failure. Rebuilds now
       alternate rock nid bands (200.. / 6000..) and the creates go out `SKYBOX_GAP` after the
-      destroys. Repro: `mbadmin match ca next --level broken-moon` then `match ca lobby`.
+      destroys. Repro: `./mb admin match ca next --level broken-moon` then `match ca lobby`.
     - **Asteroids clipping the carrier / launch path** (b7f9467, `level_layout.py`). Every rock now
       keeps its collision radius + 400 u off the carrier hull box and out of the launch corridors
       along the carrier's long axis. Moons that don't fit move outward instead of landing on a
@@ -177,7 +177,7 @@ RE detail: `docs/sessions/COMBAT_2026-06-08.md` + `docs/ARCHITECTURE.md` §5.
   Health = `ship+0x3d8`, replicated by Ship UPDATE dirty `0x80` (the real server's wire).
   gs_stub sends `repl_update_ship_health` on every hit + while regenerating, and the
   create's config floats carry real maxHealth/regenRate (were AB values → 30 HP ships).
-  Patch 6 is OFF. Probe: `wdbg/cmds_hp3d8.txt`.
+  Patch 6 is OFF. Probe: `tools/re/cmds_hp3d8.txt`.
 - ✅ **Turret + carrier health bars (s59/s60, GUI-confirmed, 4859963).** Turret:
   UPDATE dirty `0x01` f32 → `turret+0xf8` (sent on the spec scale: 10000 heavy / 20000
   hangar). Carrier: UPDATE dirty `0x01` zigzag-int → `carrier+0xd4`, max hardcoded
@@ -298,8 +298,8 @@ Make a session survive normal play.
   no patch): create interp scalar `0.0`→`-1.0` so the first real update re-seeds the clock
   in-domain; spawn pos/orient still apply. + `MP_INTERP_BUFFER=0.12` (first-emit-only
   sample_t offset) to trail the frontier and absorb TCP-burst jitter. Both ships see each
-  other's rotation in near-realtime on hardware. winedbg method/addrs: `wdbg/cmds_clockwatch.txt`
-  + `wdbg/cmds_bindwatch.txt`, project memory s38.
+  other's rotation in near-realtime on hardware. winedbg method/addrs: `tools/re/cmds_clockwatch.txt`
+  + `tools/re/cmds_bindwatch.txt`, project memory s38.
 - 🔜 **Latency/stutter reduction — LEVER FOUND + PARTLY VALIDATED (s36).** The client's
   state-send PERIOD is `_DAT_0091cd7c` (.rdata @0x91cd7c, stock 0.06667s/15 Hz, single xref in
   `FUN_00531590`'s local-send gate); `patch_url_permanent.py` Patch 4 (`MB_SEND_HZ`) rewrites
@@ -339,7 +339,7 @@ Make a session survive normal play.
     `speclib->turrets[faction]` non-empty / `type < size`).
   - s47b (2026-06-16): **turrets RENDER** (dirty&0x02 +0x158 applied on create; first test
     floated 2/carrier above the hulls). **Real bone offsets EXTRACTED** via winedbg
-    (`wdbg/cmds_turrets.txt`, bp 0x4e814e in `FUN_004e7ca0`: name~"turret" → pos from
+    (`tools/re/cmds_turrets.txt`, bp 0x4e814e in `FUN_004e7ca0`: name~"turret" → pos from
     `FUN_004269f0` → turret list `spec+0x84`). 20 mounts/carrier, carrier-local (X ±453,
     Y ±787, Z ±192); gov/pir share 16, differ on 4 hangar turrets' X. Baked into gs_stub
     as `CARRIER_TURRETS_GOV/_PIR` (net-ids 700..739). Awaiting visual confirm on the hull.
@@ -354,7 +354,7 @@ Make a session survive normal play.
 ---
 
 ## Known technical anchors
-- Patches in `wdbg/patch_url_permanent.py` (rebuilds `mb_server.exe` from `.orig`; the full patch
+- Patches in `src/patch_url_permanent.py` (rebuilds `mb_server.exe` from `.orig`; the full patch
   list is in docs/ARCHITECTURE.md). VA→file `.text`: `file = VA - 0x400c00`.
 - Ship submsg dispatcher `FUN_005339f0`: sub0 state (`FUN_00533c10`), sub1 primary
   (`FUN_0042fbb0`), sub2 shot-event (`FUN_00535a90`).

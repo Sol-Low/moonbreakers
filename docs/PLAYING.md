@@ -16,7 +16,7 @@ is kept on that server, tied to your Steam account.
 
 ## First time
 
-1. Open the launcher: `python3 src/launcher.py` (Windows: double-click `src\launcher.py`, or `py src\launcher.py`).
+1. Open the launcher: `./mb` (Windows: double-click `mb.bat`).
 2. **Settings:** the game folder should already be filled in. If it isn't, click *Find in Steam*, or
    *Browse…* to `…/steamapps/common/Moon Breakers`. You can set a player name; blank uses your
    Steam name.
