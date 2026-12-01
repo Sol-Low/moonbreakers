@@ -5100,6 +5100,8 @@ def handle(conn, addr):
             for c in others:
                 send_msg(conn, _player_create_msg(c.rplayer, c.name, c.carrier_idx))
                 log(f"  [mp] -> slot{cl.slot}: remote player {c.name!r} rnid={c.rplayer}")
+                if c.bounty:             # 2026-12-01: a late joiner sees an existing bounty marker
+                    send_msg(conn, repl_player_bounty(c.rplayer, c.bounty))
                 if MP_SHIPS and c.deployed and c.spawn_pos is not None:
                     send_msg(conn, _remote_ship_msg(c))
                     log(f"  [mp] -> slot{cl.slot}: remote ship rnid={c.rship}")
