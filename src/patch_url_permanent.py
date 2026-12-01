@@ -257,7 +257,7 @@ UI_FOCUS_NEW = bytes.fromhex("84c074618b4dfc884174") + b"\x90" * 7
 
 
 def build_patches(url=DEFAULT_URL, send_hz=30.0, launch_countdown=True, launch_scale=0.5,
-                  health=False, health_off=0x74, sad_kills=70, view_far=20000, ui_keep_focus=False):
+                  health=False, health_off=0x74, sad_kills=70, view_far=20000, ui_keep_focus=True):
     """[(file offset, original bytes, new bytes, description)] for one client build."""
     cave, _, _ = _url_cave(url)
     assert len(cave) <= CAVE_PAD, f"cave {len(cave)}B exceeds the ~{CAVE_PAD}B end-of-.text pad"
@@ -359,7 +359,7 @@ def main():
         health_off=int(os.environ.get("MB_HEALTH_OFF", "0x74"), 0),   # s57c: back to +0x74
         sad_kills=int(os.environ.get("MB_SAD_KILLS", "70")),
         view_far=int(os.environ.get("MB_VIEW_FAR", "20000")),
-        ui_keep_focus=os.environ.get("MB_UI_KEEP_FOCUS", "0") != "0",
+        ui_keep_focus=os.environ.get("MB_UI_KEEP_FOCUS", "1") != "0",
     )
     if options["launch_countdown"]:
         print("  (MB_LAUNCH_COUNTDOWN on -> overlay NOT suppressed; gs_stub drives player+0x50)")

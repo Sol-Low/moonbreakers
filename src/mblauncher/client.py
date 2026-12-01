@@ -48,7 +48,7 @@ CLIENT_DEFAULTS = {
     "launch_countdown": True,                       # patch 3 off = real "Launching in N"
     "close_on_launch": False,
     "view_far": 20000,                              # patch 8: camera far plane (stock 8000)
-    "ui_keep_focus": False,                         # patch 9: HUD keeps running unfocused (experimental)
+    "ui_keep_focus": True,                          # patch 9: HUD keeps running unfocused
     "player_name": "",                              # "" = the Steam persona name
 }
 
@@ -197,8 +197,7 @@ def patch_options(prefs, info=None):
             "launch_countdown": bool(prefs.get("launch_countdown", True))}
     view_far = prefs.get("view_far", 20000)
     opts["view_far"] = view_far if view_far in (8000, 15000, 20000) else 20000
-    if prefs.get("ui_keep_focus"):
-        opts["ui_keep_focus"] = True
+    opts["ui_keep_focus"] = bool(prefs.get("ui_keep_focus", True))
     kills = ((info or {}).get("client") or {}).get("sad_kills")
     if isinstance(kills, int) and kills > 0:
         opts["sad_kills"] = kills

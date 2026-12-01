@@ -175,14 +175,16 @@ class BakeTest(unittest.TestCase):
 
     def test_server_sets_kill_target(self):
         opts = client.patch_options({"send_hz": 60}, {"client": {"sad_kills": 25}})
-        self.assertEqual(opts, {"send_hz": 60.0, "launch_countdown": True, "view_far": 20000, "sad_kills": 25})
+        self.assertEqual(opts, {"send_hz": 60.0, "launch_countdown": True, "view_far": 20000,
+                                "ui_keep_focus": True, "sad_kills": 25})
 
     def test_view_distance_and_focus_options(self):
         self.assertEqual(client.patch_options({"view_far": 8000})["view_far"], 8000)
         self.assertEqual(client.patch_options({"view_far": 12345})["view_far"], 20000)
         self.assertTrue(client.patch_options({"ui_keep_focus": True})["ui_keep_focus"])
-        self.assertNotIn("ui_keep_focus", client.patch_options({}))
-        stock = {d for _, _, _, d in patcher.build_patches(view_far=8000)}
+        self.assertTrue(client.patch_options({})["ui_keep_focus"])                 # on by default
+        self.assertFalse(client.patch_options({"ui_keep_focus": False})["ui_keep_focus"])
+        stock = {d for _, _, _, d in patcher.build_patches(view_far=8000, ui_keep_focus=False)}
         self.assertFalse(any("far plane" in d or "ui::Root" in d for d in stock))
         both = [p for p in patcher.build_patches(view_far=15000, ui_keep_focus=True)
                 if "far plane" in p[3] or "ui::Root" in p[3]]
