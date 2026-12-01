@@ -3815,13 +3815,12 @@ def repl_player_chat(player_nid, text):
     return repl_submsg(player_nid, bytes([0x04]) + vle(len(b)) + b)
 
 def _chat_line_for(c, text):
-    """s72: the lobby chat panel appends every message to ONE text buffer with no break (client
-    0x47a760 case 4 -> HumanUI vtable+0x48 FUN_00451dd0 -> FUN_004679d0 -> FUN_0057a530), so two
-    notices ran together ("...Rock FieldVeto passed..."). A player on the lobby screen (not in the
-    match, not on the results) gets each line newline-terminated; the in-match HUD path
-    (FUN_00421200) already shows each message as its own line."""
-    lobby_screen = not c.in_match and _phase != PHASE_POST
-    return text + "\n" if lobby_screen else text
+    """Every line newline-terminated, like retail: the client sends its own chat text ending in
+    "\n" and the retail relay passed it through raw. Both the lobby panel (0x47a760 case 4 ->
+    FUN_00451dd0 -> FUN_004679d0 -> FUN_0057a530, s72) and the in-flight HUD (FUN_00421200 ->
+    FUN_0057a530) append to one text buffer, so without it the next message runs on
+    (2026-12-01 GUI: in-flight lines joined + mis-wrapped; s72 had only fixed the lobby)."""
+    return text + "\n"
 
 def _chat_command(cl, text):
     """Hook for "!" chat commands (map / mode voting). True = handled, don't relay."""

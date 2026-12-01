@@ -187,8 +187,8 @@ class BakeTest(unittest.TestCase):
         stock = {d for _, _, _, d in patcher.build_patches(view_far=8000, ui_keep_focus=False)}
         self.assertFalse(any("far plane" in d or "ui::Root" in d for d in stock))
         both = [p for p in patcher.build_patches(view_far=15000, ui_keep_focus=True)
-                if "far plane" in p[3] or "ui::Root" in p[3]]
-        self.assertEqual(len(both), 3)
+                if "far plane" in p[3] or "ui::Root" in p[3] or "chat box" in p[3]]
+        self.assertEqual(len(both), 4)
         self.assertTrue(all(len(old) == len(new) for _, old, new, _ in both))
         with self.assertRaises(ValueError):
             patcher.build_patches(view_far=9000)

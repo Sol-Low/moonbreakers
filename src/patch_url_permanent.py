@@ -255,6 +255,23 @@ UI_FOCUS_VA  = 0x577254
 UI_FOCUS_OLD = bytes.fromhex("8b4dfc8841748b55fc0fb6427485c07409")
 UI_FOCUS_NEW = bytes.fromhex("84c074618b4dfc884174") + b"\x90" * 7
 
+# ---- Patch 10 (CHAT WHILE TYPING / IN MENU) — 2026-12-01, rides the patch-9 option ----
+# Incoming HUD messages (FUN_00421200: chat 0x47a9a7, + 0x46e740 / 0x47ae32) are DROPPED, not
+# queued, when the gate HumanUI vtable+0x58 fails: FUN_0044f890 = Esc menu open (+0x234) -> no,
+# else base FUN_00421d10 = own chat box open (+0x17c) / ui::Root inactive (+0x74) / local player
+# has no ship (+0x94) / a popup showing (+0xd8 list). GUI-confirmed: lines sent while the
+# receiver had chat or the Esc menu open never appeared. In place (34 B @0x42123b), call the
+# base check directly (skips the menu test) with +0x17c zeroed around it (skips the chat-box
+# test); the root / ship / popup tests stay. ESI + EDI are saved by FUN_00421200's prologue.
+#   MOV ESI,[EBP-0x10] ; XOR EDI,EDI ; XCHG EDI,[ESI+0x17c] ; MOV ECX,ESI ; CALL 0x421d10
+#   MOV [ESI+0x17c],EDI ; TEST AL,AL ; JZ 0x42134d ; NOP NOP           -> falls into 0x42125d
+CHAT_GATE_VA  = 0x42123b
+CHAT_GATE_OLD = bytes.fromhex("8b45f08b108bf48b4df08b4258ffd03bf4e85fcf45000fb6c885c97505e9f0000000")
+CHAT_GATE_NEW = (bytes.fromhex("8b75f0" "31ff" "87be7c010000" "8bce")
+                 + b"\xe8" + struct.pack("<i", 0x421d10 - (CHAT_GATE_VA + 18))
+                 + bytes.fromhex("89be7c010000" "84c0")
+                 + b"\x0f\x84" + struct.pack("<i", 0x42134d - (CHAT_GATE_VA + 32)) + b"\x90\x90")
+
 
 def build_patches(url=DEFAULT_URL, send_hz=30.0, launch_countdown=True, launch_scale=0.5,
                   health=False, health_off=0x74, sad_kills=70, view_far=20000, ui_keep_focus=True):
@@ -291,6 +308,9 @@ def build_patches(url=DEFAULT_URL, send_hz=30.0, launch_countdown=True, launch_s
         assert len(UI_FOCUS_NEW) == len(UI_FOCUS_OLD)
         patches.append((f(UI_FOCUS_VA), UI_FOCUS_OLD, UI_FOCUS_NEW,
                         "ui::Root ignores 'deactivated' (HUD keeps running unfocused)"))
+        assert len(CHAT_GATE_NEW) == len(CHAT_GATE_OLD) == 34
+        patches.append((f(CHAT_GATE_VA), CHAT_GATE_OLD, CHAT_GATE_NEW,
+                        "HUD messages show with the chat box / Esc menu open"))
     if not launch_countdown:
         # Suppress the overlay (old behavior) only when the countdown is explicitly disabled.
         patches.append(

@@ -66,6 +66,7 @@ the server's address baked in.
 | 7 | `MB_SAD_KILLS` env (default 70) | S&D kill target `MOV EAX,1000` @0x493513 (`FUN_00493510`) → 70, the HUD kill meter's denominator (= gs_stub `MB_SAD_KILL_LIMIT`) |
 | 8 | view distance (launcher *View distance*, `MB_VIEW_FAR`, default 20000) | both 3D cameras (`FUN_0041b0d0`, `FUN_0052b310` → Camera ctor `FUN_0040a640(rect, fov, near 5, far)`, far → cam+0x118) load far from the 8000.0 @0x8f9730, which the Broadsides factory shares → the two FLDs (0x41b1b7, 0x52b40d) are repointed at the existing 15000.0 @0x91c79c / 20000.0 @0x91c798 |
 | 9 | HUD keeps running unfocused (launcher checkbox, `MB_UI_KEEP_FOCUS`, on by default; GUI-confirmed 2026-12-01) | window activation event (type 8) → `RoidsGame` `FUN_004c67e0` (input capture only) and `ui::Root` `FUN_00577220` (+0x74, forwards to every widget via `FUN_00576b60`); the patch makes `ui::Root` return early on "deactivated" (0x577254, 17 B in place) |
+| 10 | HUD messages while typing / in the Esc menu (same option as 9) | incoming HUD lines (`FUN_00421200`; chat from 0x47a9a7) are DROPPED when the gate vtable+0x58 fails: `FUN_0044f890` Esc menu (+0x234), base `FUN_00421d10` chat box open (+0x17c), root inactive (+0x74), no ship (+0x94), popup (+0xd8). 34 B in place @0x42123b: call the base directly with +0x17c zeroed around it; root/ship/popup tests kept |
 
 VA→file offsets: `.text` = VA − 0x400c00; `.rdata` = VA − 0x401400.
 **Do not revert** the Wine-compat NOP at 0x47e705 (`_CrtSetCheckCount` skip).
