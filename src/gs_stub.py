@@ -3672,6 +3672,29 @@ def _kill_log_record(victim, attacker):
     with _kill_log_lock:
         _kill_log.hit(victim, attacker, time.monotonic())
 
+# 2026-12-01: KILL FEED. Retail Ship death (server-only FUN_00534320, ship.cpp:0x599) toasts one
+# line per death after Player::onKill, each wording a coin flip (rand() & 1):
+#   killer + assist: LOC0108 obliterated / LOC0109 erased "... assisted by %2%"
+#   killer only:     LOC0110 obliterated / LOC0111 erased
+#   no killer:       LOC0112 "has augered in" / LOC0113 "has left behind a hole in space"
+KILL_FEED = os.environ.get("MB_KILL_FEED", "1") != "0"
+_KILL_LINES = {
+    "assist": ("!LOC0108:%0% has obliterated %1% assisted by %2%!\n",
+               "!LOC0109:%0% has erased %1% assisted by %2%!\n"),
+    "kill":   ("!LOC0110:%0% has obliterated %1%!\n", "!LOC0111:%0% has erased %1%!\n"),
+    "none":   ("!LOC0112:%0% has augered in!\n", "!LOC0113:%0% has left behind a hole in space!\n"),
+}
+
+def _kill_feed(victim, killer, assist):
+    if not KILL_FEED:
+        return
+    if killer is None:
+        _toast(random.choice(_KILL_LINES["none"]), victim.name)
+    elif assist is None:
+        _toast(random.choice(_KILL_LINES["kill"]), killer.name, victim.name)
+    else:
+        _toast(random.choice(_KILL_LINES["assist"]), killer.name, victim.name, assist.name)
+
 def _credit_death(victim):
     """Death + kill/assist (+ flag-carrier kill) counters for `victim` dying now."""
     with _kill_log_lock:
@@ -3689,6 +3712,7 @@ def _credit_death(victim):
                killer.name, victim.name, victim.bounty)
         _send_player_update(killer, lambda nid: repl_player_bounty_collected(
             nid, killer.stats.get(mbdata.BOUNTY_COUNTER, 0)))
+    _kill_feed(victim, killer, assist)           # after onKill's bounty line, as retail
     victim.life_score0 = _event_score(victim)    # the next life starts counting here
     if killer is not None and any(fr.state == "carried" and fr.carrier is victim
                                   for fr in _flags_rt.values()):
