@@ -112,7 +112,7 @@ so the specs, not the guide, are the source of truth.
 | Torpedo fireball | spec `explosionRadius`, (R−d)/R falloff | 🟡 s62, NEEDS GUI TEST |
 | Carrier dies to 15 torpedoes | 30,000,000 HP / 2,000,000 per armed torpedo | ✅ s59 |
 | CA / CTF / S&D score per event | `scoring/<mode>.json` × `xpBase` 100 | ✅ `mbdata.match_score` (s63) |
-| Bounty 500→250, 800→500, 1500→1000 | scoring spec `highValueTargetList` | 🟡 s73/s74, replicated like retail, NEEDS GUI TEST |
+| Bounty 500→250, 800→500, 1500→1000 | scoring spec `highValueTargetList` | ✅ placed + collected GUI-tested 2026-12-01 |
 
 ### Combat mechanics (Track A)
 - 🟡 **Per-weapon-class damage** (s73). Retail takeDamage = max(damage, target health ×
@@ -125,7 +125,7 @@ so the specs, not the guide, are the source of truth.
   1000 Cred for their killer (`MB_BOUNTIES`). s74: decoded and replicated like retail — the bounty
   rides Player dirty 0x80 (HUD marker), collected bounties 0x100, and the placed / raised /
   collected lines go out as retail event text. NEEDS GUI TEST.
-- 🟡 **Rocket remote detonation** (s74): Player message type 7 detonates the firer's newest armed
+- ✅ **Rocket remote detonation** (s74; GUI-confirmed 2026-12-01): Player message type 7 detonates the firer's newest armed
   `useTrigger` shot where it is (`MB_TRIGGER_DETONATE`). NEEDS GUI TEST. ⚠ Guide IDs this as the
   "pure virtual method" crash vector: short-lived spawnable + 2 players + latency.
 - 🟡 **Projectiles shootable** (s59/s74). Retail rule decoded: any hit destroys a torpedo or
@@ -146,7 +146,7 @@ so the specs, not the guide, are the source of truth.
 - ✅ **Search & Destroy** (s69), ✅ **Carrier Assault scoring + carrier HP** (s59/s63), ✅ **CTF
   scoring** (s63; a dropped flag is returned or re-grabbed on touch, else it goes home after
   `FLAG_RETURN_SECS`).
-- 🟡 **CTF flag carrier** (s74): the client slows a carrier's ship itself (top speed 80 + 20 % of
+- ✅ **CTF flag carrier** (s74; slowdown GUI-confirmed 2026-12-01): the client slows a carrier's ship itself (top speed 80 + 20 % of
   the rest) once the server says who has the flag — Player dirty 0x200, now sent. NEEDS GUI TEST.
 
 ### Turret behavior (Track E)
