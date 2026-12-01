@@ -1241,12 +1241,11 @@ CARRIER_SEPARATION = 5000.0   # s48: proper match spacing — far enough that en
                               # launch point. Was 1000 for close-range combat confirmation.
 # 2026-11-30: each carrier has a FRAME (position + yaw, carrier_frame.py); everything mounted on it
 # (turrets, tubes, hull mesh/box, Flag_Platform) is carrier-local and goes through the frame.
-# MB_RETAIL_CARRIERS=1 places them like retail's level factory for the STARTING level (MB_LEVEL key,
-# e.g. broken-moon) and pins the level for the session — moving carriers on a level swap needs a
-# carrier re-create (players hold a pointer to their carrier), not done yet. Default: gs_stub's
-# classic side-by-side placement, unchanged.
+# MB_RETAIL_CARRIERS (default on since 2026-12-01) places them like retail's level factory for the
+# current level and re-creates them on every level change (CarrierWorld, below). =0: gs_stub's
+# classic side-by-side placement for every level, rocks fitted around it.
 import carrier_frame
-RETAIL_CARRIERS = os.environ.get("MB_RETAIL_CARRIERS", "0") != "0"
+RETAIL_CARRIERS = os.environ.get("MB_RETAIL_CARRIERS", "1") != "0"   # 2026-12-01: default on
 _START_LEVEL_KEY = os.environ.get("MB_LEVEL", "rock-field").strip().lower().replace(" ", "-")
 _retail_frames = carrier_frame.retail_frames(_START_LEVEL_KEY) if RETAIL_CARRIERS else None
 RETAIL_CARRIERS = _retail_frames is not None          # an unknown level falls back to the default
@@ -1935,15 +1934,17 @@ def _turret_is_hangar(oy):
     (next nearest |Y|~=369/398), so tight windows uniquely select them on BOTH carriers."""
     return (-360.0 < oy < -320.0) or (270.0 < oy < 320.0)
 
-def _build_turret_registry():
+def _build_turret_registry(frames=None, base=None):
     """Deterministic turret table nid -> {pos(world), faction, orient, world_up, type,
     indestructible, dmg}. Single source of truth shared by the spawn loop and combat.
-    Mirrors CARRIER_TURRETS_*/ORIENTS_*; per-bone type via _turret_is_hangar."""
+    Mirrors CARRIER_TURRETS_*/ORIENTS_*; per-bone type via _turret_is_hangar.
+    frames = (gov, pirate) carrier frames, base = first nid (default: the current world)."""
+    gov, pir = frames or (GOV_FRAME, PIRATE_FRAME)
     reg = {}
-    nid = NID_TURRET_BASE
-    groups = [(GOV_FRAME, 0, CARRIER_TURRETS_GOV, CARRIER_TURRET_ORIENTS_GOV)]
+    nid = NID_TURRET_BASE if base is None else base
+    groups = [(gov, 0, CARRIER_TURRETS_GOV, CARRIER_TURRET_ORIENTS_GOV)]
     if PIRATE_CARRIER:
-        groups.append((PIRATE_FRAME, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
+        groups.append((pir, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
     for frame, faction, offs, oris in groups:
         for (ox, oy, oz), q in zip(offs, oris):
             hangar = _turret_is_hangar(oy)
@@ -1985,15 +1986,17 @@ NID_FLAG_BASE = 800          # clear of turrets(700..) / tracers(600) / rocks(20
 # In game this is the green capture ring on the carrier's top rear corner. Was (0, 0, 200).
 FLAG_BASE_OFFSET = (250.0, 430.0, 280.0)
 
-def _build_flag_registry():
+def _build_flag_registry(frames=None, base=None):
     """nid -> {pos(world), team}. One flag per carrier (gov team 0, pir team 1),
     positioned at that carrier's world pos + FLAG_BASE_OFFSET."""
+    gov, pir = frames or (GOV_FRAME, PIRATE_FRAME)
+    base = NID_FLAG_BASE if base is None else base
     reg = {}
-    groups = [(GOV_FRAME, 0)]
+    groups = [(gov, 0)]
     if PIRATE_CARRIER:
-        groups.append((PIRATE_FRAME, 1))
+        groups.append((pir, 1))
     for i, (frame, team) in enumerate(groups):
-        reg[NID_FLAG_BASE + i] = {"pos": frame.to_world(FLAG_BASE_OFFSET), "team": team}
+        reg[base + i] = {"pos": frame.to_world(FLAG_BASE_OFFSET), "team": team}
     return reg
 
 FLAGS = _build_flag_registry()
@@ -2226,11 +2229,13 @@ CARRIER_COLLISION_PAPA = os.path.join(os.path.dirname(os.path.dirname(SPECS_DIR)
 TURRET_LOS_MESH    = os.environ.get("MB_TURRET_LOS_MESH", "1") != "0"  # hull occludes turrets
 TURRET_LOS_SKIP    = 40.0    # u: start the LOS ray this far off the mount (it sits on the hull)
 _carrier_meshes = {}         # carrier nid -> collision_mesh.CollisionMesh in WORLD space
+_carrier_mesh_src = None     # (module, verts, faces) once loaded
 _carrier_mesh_status = "carrier collision mesh disabled (MB_CARRIER_MESH=0) -> AABB"
 if CARRIER_MESH:
     try:
         import collision_mesh as _cm
         _cv, _cf = _cm.load_papa_mesh(CARRIER_COLLISION_PAPA)
+        _carrier_mesh_src = (_cm, _cv, _cf)          # 2026-12-01: rebuilt per level
         for _nid, _c in CARRIERS.items():
             _carrier_meshes[_nid] = _cm.CollisionMesh(_cv, _cf, CARRIER_MESH_SCALE, _c["pos"],
                                                       yaw_deg=_c["frame"].yaw)
@@ -2285,6 +2290,90 @@ _turret_firing = {}
 # absent = not firing) and when its weapon is next ready (TURRET_PROJECTILES).
 _turret_aim_dir = {}
 _turret_next_fire = {}
+
+# ── 2026-12-01: CARRIER WORLD per level (ROADMAP 14) ─────────────────────────────────────────
+# Retail rebuilds the whole level every match while players stay connected (lobby entry clears the
+# server world FUN_004950c0, match start builds a new Level FUN_00495470); players hold their Team,
+# not a carrier. With MB_RETAIL_CARRIERS the carriers follow the level, so a level change destroys
+# the carriers, turrets and flags and creates them at the new level's placement. Carriers take
+# pos/orient only at create (Carrier::Deserialize binds while fresh), so they can't be moved.
+# Each rebuild uses the OTHER nid band — destroying and re-creating one nid in a burst broke the
+# skybox (s69) and the rocks (s72). Everything carrier-derived is one CarrierWorld, swapped whole
+# under _world_lock; the module globals (NID_CARRIER, CARRIERS, TURRETS, FLAGS, frames, HP tables,
+# meshes) are rebound to it, so code that reads them at call time follows automatically.
+CW_BANDS = ({"carrier": (NID_CARRIER, NID_CARRIER2), "turret": NID_TURRET_BASE, "flag": NID_FLAG_BASE},
+            {"carrier": (20000, 20001), "turret": 20100, "flag": 20200})
+
+class CarrierWorld:
+    def __init__(self, band, frames, carriers, turrets, flags, meshes):
+        self.band, self.frames = band, frames
+        self.carriers, self.turrets, self.flags, self.meshes = carriers, turrets, flags, meshes
+        self.carrier_nids = CW_BANDS[band]["carrier"]
+
+    def create_msgs(self):
+        """Carrier creates, then turret creates (full health)."""
+        msgs = [repl_create_carrier(nid, team_idx=c["team"], pos=c["pos"], orient=c["frame"].quat)
+                for nid, c in sorted(self.carriers.items())]
+        if SPAWN_TURRETS:
+            msgs += [repl_create_turret(tnid, type_idx=t["type"], faction=t["faction"],
+                                        pos=t["pos"], orient=t["orient"])
+                     for tnid, t in sorted(self.turrets.items())]
+        return msgs
+
+    def destroy_msgs(self):
+        """Retail world-clear order (FUN_004950c0): carriers, then turrets."""
+        msgs = [repl_destroy(nid) for nid in sorted(self.carriers)]
+        if SPAWN_TURRETS:
+            msgs += [repl_destroy(tnid) for tnid in sorted(self.turrets)]
+        return msgs
+
+    def flag_create_msgs(self):
+        return [repl_create_flag(fnid, team=f["team"], pos=f["pos"]) for fnid, f in sorted(self.flags.items())]
+
+    def flag_destroy_msgs(self):
+        return [repl_destroy(fnid) for fnid in sorted(self.flags)]
+
+def _level_frames(level_idx):
+    """(gov, pirate) frames for a level: retail placement with MB_RETAIL_CARRIERS, else classic."""
+    key = LEVELS[level_idx]["key"] if 0 <= level_idx < len(LEVELS) else ""
+    frames = carrier_frame.retail_frames(key) if RETAIL_CARRIERS else None
+    return tuple(frames or carrier_frame.default_frames(CARRIER_SEPARATION))
+
+def _make_carrier_world(level_idx, band):
+    frames = _level_frames(level_idx)
+    gov, pir = frames
+    b = CW_BANDS[band]
+    carriers = {b["carrier"][0]: {"team": 0, "pos": gov.pos, "frame": gov}}
+    if PIRATE_CARRIER:
+        carriers[b["carrier"][1]] = {"team": 1, "pos": pir.pos, "frame": pir}
+    meshes = {}
+    if _carrier_mesh_src is not None:
+        cm, cv, cf = _carrier_mesh_src
+        meshes = {nid: cm.CollisionMesh(cv, cf, CARRIER_MESH_SCALE, c["pos"], yaw_deg=c["frame"].yaw)
+                  for nid, c in carriers.items()}
+    return CarrierWorld(band, frames, carriers, _build_turret_registry(frames, b["turret"]),
+                        _build_flag_registry(frames, b["flag"]), meshes)
+
+def _install_carrier_world(cw):
+    """Make `cw` the server's carrier world (call under _world_lock, between the old world's
+    destroys and the new one's creates). HP full, turret AI state cleared, flags home."""
+    global _cw, GOV_FRAME, PIRATE_FRAME, GOV_CARRIER_POS, PIRATE_CARRIER_POS, NID_CARRIER, NID_CARRIER2
+    global CARRIERS, TURRETS, FLAGS, _carrier_meshes, _carrier_hp, _turret_hp, _flags_rt
+    with _carrier_lock, _turret_lock:
+        _cw = cw
+        GOV_FRAME, PIRATE_FRAME = cw.frames
+        GOV_CARRIER_POS, PIRATE_CARRIER_POS = GOV_FRAME.pos, PIRATE_FRAME.pos
+        NID_CARRIER, NID_CARRIER2 = cw.carrier_nids
+        CARRIERS, TURRETS, FLAGS, _carrier_meshes = cw.carriers, cw.turrets, cw.flags, cw.meshes
+        _carrier_hp = {nid: CARRIER_MAX_HP for nid in CARRIERS}
+        _turret_hp = {nid: TURRET_HP for nid in TURRETS}
+        _flags_rt = {nid: FlagRuntime(nid, f["team"], f["pos"]) for nid, f in FLAGS.items()}
+    for d in (_turret_target, _turret_firing, _turret_aim_dir, _turret_next_fire):
+        d.clear()
+    _reset_flags()
+
+# the world the module-level tables above were built for (band 0, the starting level)
+_cw = CarrierWorld(0, (GOV_FRAME, PIRATE_FRAME), CARRIERS, TURRETS, FLAGS, _carrier_meshes)
 
 # ── s45 client-driven shot despawn ───────────────────────────────────────────────
 # A server-spawned NetPersistentShot (torpedo/rocket) doesn't simulate its own flight on
@@ -3970,7 +4059,7 @@ def _mode_name(mode):
 def _level_name(idx):
     return LEVELS[idx]["name"] if 0 <= idx < len(LEVELS) else f"level {idx}"
 
-def _rock_layout(level_idx, base=NID_ROCK_BASE):
+def _rock_layout(level_idx, base=NID_ROCK_BASE, cw=None):
     """[(nid, create msg)] for a level's asteroid field (level_layout.py): a wide asteroid slab plus a
     few large moons, every rock kept off both carrier hulls and launch corridors. Deterministic per
     level, so every client and every reconnect agree; `base` = the nid band the world uses (s72: a
@@ -3978,8 +4067,11 @@ def _rock_layout(level_idx, base=NID_ROCK_BASE):
     if not ASTEROID_FIELD:
         return []
     key = LEVELS[level_idx]["key"] if 0 <= level_idx < len(LEVELS) else ""
-    carriers = [GOV_FRAME] + ([PIRATE_FRAME] if PIRATE_CARRIER else [])
-    native = RETAIL_CARRIERS and key == _START_LEVEL_KEY       # carriers placed for THIS level
+    gov, pir = (cw or _cw).frames                  # the carrier world these rocks keep clear of
+    carriers = [gov] + ([pir] if PIRATE_CARRIER else [])
+    # with MB_RETAIL_CARRIERS the carriers follow the level (CarrierWorld), so the rocks are
+    # always retail's own coordinates (the moon between the carriers, not cleared away)
+    native = RETAIL_CARRIERS
     rocks = (level_layout.retail_rock_layout(key, carriers, base, native=native)
              if RETAIL_LEVELS else None)
     if rocks is not None:
@@ -3987,7 +4079,6 @@ def _rock_layout(level_idx, base=NID_ROCK_BASE):
                 for nid, sel, pos, quat, spin in rocks]
     params = dict(LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"]),
                   spin_max=ASTEROID_SPIN_MAX, moon_spin_max=MOON_SPIN_MAX)
-    carriers = [GOV_FRAME] + ([PIRATE_FRAME] if PIRATE_CARRIER else [])
     return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
             for nid, sel, pos, quat, spin in level_layout.rock_layout(params, carriers, base)]
 
@@ -3998,7 +4089,7 @@ def _next_sky_nid(nid):
     return NID_SKYBOX_BASE + (nid - NID_SKYBOX_BASE + 1) % 100
 
 def _world_diff_msgs(old, new, old_sky=NID_SKYBOX, new_sky=NID_SKYBOX,
-                     old_rocks=NID_ROCK_BASE, new_rocks=NID_ROCK_BASE):
+                     old_rocks=NID_ROCK_BASE, new_rocks=NID_ROCK_BASE, old_cw=None, new_cw=None):
     """(destroys, creates) that turn a world built for (mode, level) `old` into `new`; send them with
     _send_world_diff (creates SKYBOX_GAP s after the destroys).
     s69: re-creating Skybox nid 2 right after destroying it left clients with a black sky (GUI test:
@@ -4007,21 +4098,27 @@ def _world_diff_msgs(old, new, old_sky=NID_SKYBOX, new_sky=NID_SKYBOX,
     level (and its Skybox) died at lobby start, a whole lobby earlier.
     s72: the rocks had the same problem — a Rock Field -> Broken Moon swap destroyed nids 200.. and
     re-created 200.. at once, and the new level had no asteroids (a fresh join showed them). The new
-    level's rocks now use the other nid band (level_layout.other_band) and arrive after the gap too."""
+    level's rocks now use the other nid band (level_layout.other_band) and arrive after the gap too.
+    2026-12-01: a new CarrierWorld (old_cw -> new_cw, MB_RETAIL_CARRIERS level change) also
+    destroys the old carriers / turrets / flags and creates the new ones, in their other band."""
     (old_mode, old_level), (new_mode, new_level) = old, new
+    old_cw, new_cw = old_cw or _cw, new_cw or _cw
+    swap_cw = new_cw is not old_cw
     old_flags = old_mode == MODE_CAPTURE_THE_FLAG
     new_flags = new_mode == MODE_CAPTURE_THE_FLAG
     swap_sky = new_sky != old_sky
     destroys = [repl_destroy(old_sky)] if swap_sky else []
     creates = []
-    if old_flags and not new_flags:
-        destroys += [repl_destroy(fnid) for fnid in sorted(FLAGS)]
-    if new_level != old_level or new_rocks != old_rocks:
-        destroys += [repl_destroy(nid) for nid, _ in _rock_layout(old_level, old_rocks)]
-        creates += [m for _, m in _rock_layout(new_level, new_rocks)]
-    if new_flags and not old_flags:
-        creates += [repl_create_flag(fnid, team=FLAGS[fnid]["team"], pos=FLAGS[fnid]["pos"])
-                    for fnid in sorted(FLAGS)]
+    if swap_cw:
+        destroys += old_cw.destroy_msgs()
+        creates += new_cw.create_msgs()
+    if old_flags and (swap_cw or not new_flags):
+        destroys += old_cw.flag_destroy_msgs()
+    if new_level != old_level or new_rocks != old_rocks or swap_cw:
+        destroys += [repl_destroy(nid) for nid, _ in _rock_layout(old_level, old_rocks, old_cw)]
+        creates += [m for _, m in _rock_layout(new_level, new_rocks, new_cw)]
+    if new_flags and (swap_cw or not old_flags):
+        creates += new_cw.flag_create_msgs()
     if swap_sky:
         creates.append(repl_create_skybox(new_sky, LEVELS[new_level]["skybox"] or "starcube3"))
     return destroys, creates
@@ -4040,10 +4137,8 @@ def _apply_vote_to_world(mode, level):
     """Match start: switch the shared world to the voted mode + level on every client."""
     global _built, _sky_nid, _rock_base, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
     with _world_lock:
-        old, old_sky, old_rocks = _built, _sky_nid, _rock_base
-        # MB_RETAIL_CARRIERS: the carriers are placed for the starting level and can't move yet,
-        # so the level stays put (the mode still follows the vote).
-        new = (mode, level if LEVEL_SWAP and not RETAIL_CARRIERS else old[1])
+        old, old_sky, old_rocks, old_cw = _built, _sky_nid, _rock_base, _cw
+        new = (mode, level if LEVEL_SWAP else old[1])
         if new == old:
             return
         if mode != GAME_MODE:
@@ -4053,12 +4148,20 @@ def _apply_vote_to_world(mode, level):
             _reset_flags()
         new_sky = _next_sky_nid(old_sky) if SKYBOX_SWAP and new[1] != old[1] else old_sky
         new_rocks = level_layout.other_band(old_rocks) if new[1] != old[1] else old_rocks
-        destroys, creates = _world_diff_msgs(old, new, old_sky, new_sky, old_rocks, new_rocks)
+        # MB_RETAIL_CARRIERS: the carriers follow the level (a fresh CarrierWorld, other nid band)
+        new_cw = (_make_carrier_world(new[1], 1 - old_cw.band)
+                  if RETAIL_CARRIERS and new[1] != old[1] else old_cw)
+        destroys, creates = _world_diff_msgs(old, new, old_sky, new_sky, old_rocks, new_rocks,
+                                             old_cw, new_cw)
         _built, _sky_nid, _rock_base = new, new_sky, new_rocks
+        if new_cw is not old_cw:
+            _install_carrier_world(new_cw)
         # still under _world_lock: a joiner's catch-up waits until the creates went out
         _send_world_diff(_broadcast_all, destroys, creates)
     sky = f", skybox nid {old_sky} -> {new_sky}" if new_sky != old_sky else ""
     rocks = f", rock nids {old_rocks}.. -> {new_rocks}.." if new_rocks != old_rocks else ""
+    if _cw is not old_cw:
+        rocks += f", carriers {old_cw.carrier_nids} -> {_cw.carrier_nids}"
     log(f"  [lobby] world: {_mode_name(old[0])} on {_level_name(old[1])} -> "
         f"{_mode_name(new[0])} on {_level_name(new[1])} ({len(destroys)} destroys, "
         f"{len(creates)} creates{sky}{rocks})")
@@ -4862,6 +4965,7 @@ def handle(conn, addr):
             built_at_join = _built               # s68: the voted mode + level this world is built for
             sky_at_join = _sky_nid               # s69: the current Skybox's net_id
             rocks_at_join = _rock_base           # s72: the current rock nid band
+            cw_at_join = _cw                     # 2026-12-01: the current carrier world
         sky_msg = repl_create_skybox(sky_at_join, LEVELS[built_at_join[1]]["skybox"] or "starcube3")
         log(f"  [repl] creating Skybox net_id={sky_at_join}: {sky_msg.hex()}")
         send_msg(conn, sky_msg)
@@ -4876,20 +4980,16 @@ def handle(conn, addr):
         # points at its carrier. Retail destroys + recreates carriers every match.
 
         # Step 4: create Carrier (obj_type=3) before the player. This also spawns the hangar.
-        if CARRIER_PROBE:
-            car_msg = repl_create_carrier(NID_CARRIER, team_idx=0, pos=GOV_CARRIER_POS,
-                                          orient=GOV_FRAME.quat)
-            log(f"  [repl] creating Carrier net_id={NID_CARRIER} pos={GOV_CARRIER_POS}: {car_msg.hex()}")
+        # Step 4b: + the enemy PIRATE carrier (team 1, team_idx=1 = the pirate Team). Both come
+        # from the carrier world snapshotted with _built (CarrierWorld, other band after a swap).
+        for cnid, c in sorted(cw_at_join.carriers.items()):
+            if c["team"] == 0 and not CARRIER_PROBE:
+                continue
+            car_msg = repl_create_carrier(cnid, team_idx=c["team"], pos=c["pos"],
+                                          orient=c["frame"].quat)
+            log(f"  [repl] creating carrier net_id={cnid} team={c['team']} pos={c['pos']}: "
+                f"{car_msg.hex()}")
             send_msg(conn, car_msg)
-            time.sleep(0.3)
-
-        # Step 4b: enemy PIRATE carrier (team 1). team_idx=1 = the pirate Team.
-        if PIRATE_CARRIER:
-            pcar = repl_create_carrier(NID_CARRIER2, team_idx=1, pos=PIRATE_CARRIER_POS,
-                                       orient=PIRATE_FRAME.quat)
-            log(f"  [repl] creating PIRATE Carrier net_id={NID_CARRIER2} "
-                f"team=1 pos={PIRATE_CARRIER_POS}: {pcar.hex()}")
-            send_msg(conn, pcar)
             time.sleep(0.3)
         # s59: a mid-match joiner's carriers are created at full health — send the real value.
         with _carrier_lock:
@@ -4903,8 +5003,8 @@ def handle(conn, addr):
         # (team_idx 0) -> faction 0, pirate carrier (team_idx 1) -> faction 1.
         # net_ids run NID_TURRET_BASE.. deterministically (gov block, then pirate).
         if SPAWN_TURRETS:
-            for tnid in sorted(TURRETS):
-                t = TURRETS[tnid]
+            for tnid in sorted(cw_at_join.turrets):
+                t = cw_at_join.turrets[tnid]
                 tmsg = repl_create_turret(tnid, type_idx=t["type"],
                                           faction=t["faction"], pos=t["pos"],
                                           orient=t["orient"])
@@ -4914,16 +5014,16 @@ def handle(conn, addr):
                     thp = _turret_hp.get(tnid, TURRET_HP)
                 if 0.0 < thp < TURRET_HP and not t["indestructible"]:
                     _send_turret_health(tnid, thp, conn=conn)
-            log(f"  [repl] turrets: {len(TURRETS)} spawned "
-                f"(nid {min(TURRETS)}..{max(TURRETS)})")
+            log(f"  [repl] turrets: {len(cw_at_join.turrets)} spawned "
+                f"(nid {min(cw_at_join.turrets)}..{max(cw_at_join.turrets)})")
             time.sleep(0.3)
 
         # Step 4b3: CTF flags (obj_type=7) — one He3 payload per carrier, team byte
         # picks the gov/pir model. Only in Capture-the-Flag mode (SPAWN_FLAGS gates on
         # GAME_MODE). Spawned AFTER the carriers so world+0x10c[team] is populated.
         if built_at_join[0] == MODE_CAPTURE_THE_FLAG:
-            for fnid in sorted(FLAGS):
-                f = FLAGS[fnid]
+            for fnid in sorted(cw_at_join.flags):
+                f = cw_at_join.flags[fnid]
                 fmsg = repl_create_flag(fnid, team=f["team"], pos=f["pos"])
                 log(f"  [repl] creating Flag net_id={fnid} team={f['team']} "
                     f"pos={f['pos']}: {fmsg.hex()}")
@@ -4944,7 +5044,7 @@ def handle(conn, addr):
         # Deterministic RNG so the layout is stable across reconnects; rocks are kept
         # clear of both carriers' launch zones.
         if ASTEROID_FIELD:
-            rocks = _rock_layout(built_at_join[1], rocks_at_join)
+            rocks = _rock_layout(built_at_join[1], rocks_at_join, cw_at_join)
             for _rnid, rock in rocks:
                 send_msg(conn, rock)
             log(f"  [repl] {_level_name(built_at_join[1])} rocks: {len(rocks)} "
@@ -5011,11 +5111,12 @@ def handle(conn, addr):
         with _world_lock:
             with _clients_lock:
                 cl.synced = True
-            if (_built, _sky_nid, _rock_base) != (built_at_join, sky_at_join, rocks_at_join):
+            if (_built, _sky_nid, _rock_base) != (built_at_join, sky_at_join, rocks_at_join) \
+                    or _cw is not cw_at_join:
                 # s68: rebuilt during the join
                 _send_world_diff(lambda m: send_msg(conn, m),
                                  *_world_diff_msgs(built_at_join, _built, sky_at_join, _sky_nid,
-                                                   rocks_at_join, _rock_base))
+                                                   rocks_at_join, _rock_base, cw_at_join, _cw))
 
         # Step 7: MCO world-state. The HumanUI screen state machine expects the
         # phase progression Idle->Lobby->Match (each transition fires
