@@ -1410,11 +1410,13 @@ RESPAWN_DELAY      = 4.0    # seconds after death before op0 (let the killcam pl
 # dirty 0x40 via repl_player_launch_time); the hangar overlay shows the remaining seconds.
 # Requires the launch-overlay un-suppressed in the exe: rebake with MB_LAUNCH_COUNTDOWN=1
 # (patch_url_permanent.py s54). Disable WAVE_SPAWN to revert to instant launch-on-pick.
-WAVE_SPAWN     = os.environ.get("MB_WAVE", "1") != "0"   # MB_WAVE=0 -> instant launch on
+# 2026-11-30: MB_WAVE_SECS sets the interval (Server Manager "Launch wave"); 0 = no waves.
+_WAVE_SECS     = float(os.environ.get("MB_WAVE_SECS", "15") or 15)
+WAVE_SPAWN     = os.environ.get("MB_WAVE", "1") != "0" and _WAVE_SECS > 0   # MB_WAVE=0 -> instant launch on
                         # pick (no countdown). Use it for winedbg runs: the 15s wave wait makes
                         # frame-counted debug scripts fire while you're still sitting in the tube.
-WAVE_INTERVAL  = 15.0   # seconds between spawn waves (guide: "respawn in waves every 15s or so")
-WAVE_MIN       = 3.0    # if the next wave is sooner than this, roll to the FOLLOWING wave so the
+WAVE_INTERVAL  = _WAVE_SECS if _WAVE_SECS > 0 else 15.0   # s between spawn waves (retail guide: "every 15s or so")
+WAVE_MIN       = min(3.0, WAVE_INTERVAL / 2)   # if the next wave is sooner than this, roll to the FOLLOWING wave so the
                         # countdown is always visible (avoids a ~0s instant launch on a lucky pick)
 # ★s56: hide the "Launching in N" overlay the authentic way — Ship submsg op 0
 # (repl_ship_launched). Sent to the launching client the moment the tube fires, i.e. exactly

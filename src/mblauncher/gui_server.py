@@ -199,9 +199,12 @@ class ServerManagerApp:
                     ttk.Spinbox(gameplay, from_=0, to=120, increment=5, width=6, textvariable=v["match_minutes"]), sticky="w")
         self._field(gameplay, 1, "Lobby time (seconds)",
                     ttk.Spinbox(gameplay, from_=10, to=600, increment=10, width=6, textvariable=v["lobby_seconds"]), sticky="w")
+        v["wave_seconds"] = tk.StringVar()
+        self._field(gameplay, 2, "Launch wave (seconds, 0 = launch on pick)",
+                    ttk.Spinbox(gameplay, from_=0, to=120, increment=5, width=6, textvariable=v["wave_seconds"]), sticky="w")
         for row, (key, text) in enumerate((("target_dummies", "Target dummies to shoot at"),
                                            ("rematch", "Start a new lobby after each match"),
-                                           ("auto_restart", "Restart a service automatically if it crashes")), 2):
+                                           ("auto_restart", "Restart a service automatically if it crashes")), 3):
             v[key] = tk.BooleanVar()
             ttk.Checkbutton(gameplay, text=text, variable=v[key]).grid(row=row, column=0, columnspan=2, sticky="w", pady=3)
 
@@ -408,7 +411,8 @@ class ServerManagerApp:
         v["name"].set(cfg.get("name", ""))
         v["motd"].set(cfg.get("motd", ""))
         v["advertise_ip"].set(cfg.get("advertise_ip") or AUTO_IP)
-        for key in ("ubernet_port", "websocket_port", "match_minutes", "lobby_seconds", "game_dir", "data_dir"):
+        for key in ("ubernet_port", "websocket_port", "match_minutes", "lobby_seconds", "wave_seconds",
+                    "game_dir", "data_dir"):
             v[key].set(str(cfg.get(key, "")))
         for m in server.MODES:
             mc = cfg["modes"].get(m["key"], {})
@@ -438,6 +442,7 @@ class ServerManagerApp:
             "advertise_ip": "" if ip in ("", AUTO_IP) else ip,
             "ubernet_port": num("ubernet_port"), "websocket_port": num("websocket_port"),
             "match_minutes": num("match_minutes"), "lobby_seconds": num("lobby_seconds"),
+            "wave_seconds": num("wave_seconds"),
             "game_dir": v["game_dir"].get().strip(), "data_dir": v["data_dir"].get().strip(),
             "target_dummies": v["target_dummies"].get(), "rematch": v["rematch"].get(),
             "auto_restart": v["auto_restart"].get(),

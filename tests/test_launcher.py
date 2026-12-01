@@ -240,6 +240,10 @@ class ServerSpecTest(unittest.TestCase):
         self.assertEqual(sad["MB_SPECS_DIR"], server.specs_dir(self.game))
         self.assertEqual((sad["MB_MATCH_SECS"], sad["MB_WAVE"]), ("900", "0"))
         self.assertEqual(sad["MB_DUMMIES"], "0")                                 # off unless the host ticks it
+        self.assertEqual(sad["MB_WAVE_SECS"], "15")                              # launch wave default
+        waves = {s.key: s.env for s in server.build_specs(settings.merge(self.cfg, {"wave_seconds": 0}))}
+        self.assertEqual(waves["ca"]["MB_WAVE_SECS"], "0")
+        self.assertTrue(any("Launch wave" in e for e in server.validate(settings.merge(self.cfg, {"wave_seconds": -1}))))
         self.assertEqual(ub["MB_MIN_LAUNCHER_VERSION"], server.MIN_LAUNCHER_VERSION)
         self.assertNotIn("MB_ADMIN_TOKEN", sad)                                  # s72: stubs make admin.token
         pinned = {s.key: s.env for s in server.build_specs(settings.merge(self.cfg, {"admin_token": " t0k "}))}

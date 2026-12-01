@@ -72,7 +72,8 @@ checkbox (for two local clients side by side). Both re-patch the client on the n
 
 **HOST → Settings tab** → name + message of the day (shown in players' server lists), address to
 advertise (Automatic = this machine's LAN IP), ports, which game modes run, match length, lobby
-time, target dummies (off by default), rematch, auto-restart, the game folder (ship specs and collision meshes are
+time, launch wave (seconds between tube launches, 15 = retail, 0 = launch as soon as you pick a ship;
+ADMIN → Live settings `WAVE_INTERVAL` changes it mid-session), target dummies (off by default), rematch, auto-restart, the game folder (ship specs and collision meshes are
 read from `media/`), the data folder (player DB, admin token, logs, backups; default = the per-user folder
 `~/.local/share/moonbreakers`, `%APPDATA%\MoonBreakers` on Windows — see `src/mbpaths.py`), and *Advanced*: extra `KEY=VALUE` lines for any `MB_*` knob in `gs_stub.py` /
 `ubernet_stub.py`. **Start** → share the address shown on the Overview tab. Open the ports

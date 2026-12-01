@@ -45,6 +45,7 @@ SERVER_DEFAULTS = {
     "data_dir": "",              # player DB, logs, status files; "" = the per-user folder (mbpaths)
     "match_minutes": 15,         # 0 = no match clock
     "lobby_seconds": 120,
+    "wave_seconds": 15,          # launch waves: seconds between tube launches, 0 = launch on pick
     "target_dummies": False,     # practice bots; off for real matches
     "rematch": True,
     "auto_restart": True,
@@ -166,7 +167,8 @@ def validate(cfg):
         errors.append("Game folder not found — set it in Settings (the server reads ship specs from the game files).")
     elif not os.path.isdir(specs_dir(gd)):
         errors.append(f"{gd} has no media/roids/specs/ships — pick the Moon Breakers install folder.")
-    for key, label in (("match_minutes", "Match length"), ("lobby_seconds", "Lobby time")):
+    for key, label in (("match_minutes", "Match length"), ("lobby_seconds", "Lobby time"),
+                       ("wave_seconds", "Launch wave")):
         try:
             if float(cfg.get(key)) < 0:
                 raise ValueError
@@ -210,6 +212,7 @@ def build_specs(cfg):
     gameplay = {
         "MB_MATCH_SECS": f"{float(cfg['match_minutes']) * 60:g}",
         "MB_LOBBY_SECS": f"{float(cfg['lobby_seconds']):g}",
+        "MB_WAVE_SECS": f"{float(cfg.get('wave_seconds', 15)):g}",
         "MB_DUMMIES": "1" if cfg.get("target_dummies") else "0",
         "MB_REMATCH": "1" if cfg.get("rematch", True) else "0",
     }
