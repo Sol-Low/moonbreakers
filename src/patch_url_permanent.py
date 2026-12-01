@@ -243,7 +243,7 @@ VIEW_FAR_SITES = (0x41b1b7, 0x52b40d)                   # FLD dword [0x8f9730]
 VIEW_FAR_OLD   = bytes.fromhex("d90530978f00")
 VIEW_FAR_CONST = {8000: 0x8f9730, 15000: 0x91c79c, 20000: 0x91c798}
 
-# ---- Patch 9 (UI KEEPS FOCUS) — 2026-11-30, experimental ----
+# ---- Patch 9 (UI KEEPS FOCUS) — 2026-11-30, GUI-confirmed 2026-12-01 ----
 # An unfocused client stops showing HUD event lines / chat. The window's activation event (type 8,
 # FUN_004c7830 = its active bool) goes to RoidsGame (FUN_004c67e0: input capture/polling only) and
 # to ui::Root (FUN_00577220), which stores it at +0x74 and forwards the event to every widget

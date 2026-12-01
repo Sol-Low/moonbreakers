@@ -65,7 +65,7 @@ the server's address baked in.
 | 4 | `MB_SEND_HZ` env (default 30) | client state-send period `.rdata` @0x91cd7c (stock 15 Hz) |
 | 7 | `MB_SAD_KILLS` env (default 70) | S&D kill target `MOV EAX,1000` @0x493513 (`FUN_00493510`) → 70, the HUD kill meter's denominator (= gs_stub `MB_SAD_KILL_LIMIT`) |
 | 8 | view distance (launcher *View distance*, `MB_VIEW_FAR`, default 20000) | both 3D cameras (`FUN_0041b0d0`, `FUN_0052b310` → Camera ctor `FUN_0040a640(rect, fov, near 5, far)`, far → cam+0x118) load far from the 8000.0 @0x8f9730, which the Broadsides factory shares → the two FLDs (0x41b1b7, 0x52b40d) are repointed at the existing 15000.0 @0x91c79c / 20000.0 @0x91c798 |
-| 9 | HUD keeps running unfocused (launcher checkbox, `MB_UI_KEEP_FOCUS`, off; **experimental**) | window activation event (type 8) → `RoidsGame` `FUN_004c67e0` (input capture only) and `ui::Root` `FUN_00577220` (+0x74, forwards to every widget via `FUN_00576b60`); the patch makes `ui::Root` return early on "deactivated" (0x577254, 17 B in place) |
+| 9 | HUD keeps running unfocused (launcher checkbox, `MB_UI_KEEP_FOCUS`, off; GUI-confirmed 2026-12-01) | window activation event (type 8) → `RoidsGame` `FUN_004c67e0` (input capture only) and `ui::Root` `FUN_00577220` (+0x74, forwards to every widget via `FUN_00576b60`); the patch makes `ui::Root` return early on "deactivated" (0x577254, 17 B in place) |
 
 VA→file offsets: `.text` = VA − 0x400c00; `.rdata` = VA − 0x401400.
 **Do not revert** the Wine-compat NOP at 0x47e705 (`_CrtSetCheckCount` skip).

@@ -67,7 +67,7 @@ not long hostnames. IPv4 only. Internet play needs a VPN (Tailscale, ZeroTier…
 ```
 
 **PLAY → Settings → Client options** also has *View distance* (8 km = the original, 15 km, 20 km
-default — the camera's far plane) and an experimental *keep the HUD updating when unfocused*
+default — the camera's far plane) and a *keep the HUD updating when unfocused*
 checkbox (for two local clients side by side). Both re-patch the client on the next Play.
 
 **HOST → Settings tab** → name + message of the day (shown in players' server lists), address to
