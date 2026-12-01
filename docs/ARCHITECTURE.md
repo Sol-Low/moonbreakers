@@ -220,6 +220,9 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
   `0x479e90` → relay `FUN_0047a3c0`, 0.5 s rate limit, one type team-only); server → client
   SMT_Chat = Player msg type 4 `[len][text]` on the recipient's player (lobby chat panel in
   phase 2, HUD line otherwise). gs_stub relays with a `name:` prefix (`MB_CHAT_TEAM_TYPE`).
+  The lobby panel's send (`FUN_00466fb0`, type 3) needs the local player's **connected** flag
+  (player+0x48 = Player dirty 0x01, a byte read between the name and the 0x02 team); gs_stub sends
+  it in every player create since 2026-12-01 (before that every player read as "disconnected").
 - Match lifecycle (s64): phases 1 Idle · 2 Lobby · 3 Match · 4 Post-match (8 s) · 5 Match over
   (1 s) · 6 Results submit; server-only (`RoidsWorld_Update 0x493a10`, SetPhase `FUN_00494630`
   writes W+0x134/0x138 and dirties the MCO). Client UI reacts to edges only (HumanUI

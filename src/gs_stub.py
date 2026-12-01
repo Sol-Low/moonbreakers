@@ -2460,12 +2460,23 @@ class ClientState:
         self.samples = collections.deque(maxlen=24)  # (recv_t, pos, quat) for upsampling
         self.samples_lock = threading.Lock()
 
+# 2026-12-01: Player dirty 0x01 = player+0x48 "connected" (Player::Deserialize FUN_00479c50). Never
+# sent before, so every player read as disconnected: the lobby chat panel's send (FUN_00466fb0)
+# silently refuses for a disconnected local player, the roster sorts connected players first
+# (FUN_00465810), and the player label gets ", disconnected" (FUN_0052b310). MB_PLAYER_CONNECTED=0
+# reverts to the old create.
+PLAYER_CONNECTED = os.environ.get("MB_PLAYER_CONNECTED", "1") != "0"
+
 def _player_create_msg(nid, name, carrier_idx):
-    """[1][nid][OBJ_PLAYER][dirty=0x02][name][zigzag carrier_idx]. Used both for a
-    client's own player (nid=1) and for remote players (nid=rplayer, no op0)."""
+    """[1][nid][OBJ_PLAYER][dirty=0x03][name][connected=1][zigzag carrier_idx] — Deserialize reads
+    the name (first create), then the 0x01 byte, then the 0x02 team. Used both for a client's own
+    player (nid=1) and for remote players (nid=rplayer, no op0)."""
     nb = name.encode()
+    if not PLAYER_CONNECTED:
+        return (vle(1) + vle(nid) + vle(OBJ_PLAYER)
+                + vle(0x02) + vle(len(nb)) + nb + zigzag(carrier_idx))
     return (vle(1) + vle(nid) + vle(OBJ_PLAYER)
-            + vle(0x02) + vle(len(nb)) + nb + zigzag(carrier_idx))
+            + vle(0x03) + vle(len(nb)) + nb + b"\x01" + zigzag(carrier_idx))
 
 # s23: a remote ship self-simulates iff ship+0x110 != 0, and the bind sets
 # ship+0x110 = ownerPlayer+0x4a (the "is local player" flag). In this DEBUG build
