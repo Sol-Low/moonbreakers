@@ -204,6 +204,12 @@ def patch_options(prefs, info=None):
     return opts
 
 
+# Hash of the patcher AS LOADED: hashing the file at bake time let a launcher that was opened before
+# a patcher update record the new hash for a bake done with the old code (2026-12-01: the chat-gate
+# patch was missing, but the marker said "current").
+PATCHER_SHA256 = file_sha256(patcher.__file__)
+
+
 def ensure_client(game_dir, url, options, exe_name=CLIENT_EXE, log=print):
     """Bake <game_dir>/<exe_name> for url unless the marker says it's already current.
     Returns (exe path, whether it was rebuilt)."""
@@ -211,7 +217,7 @@ def ensure_client(game_dir, url, options, exe_name=CLIENT_EXE, log=print):
     marker = os.path.join(game_dir, f".{exe_name}.baked.json")
     src, sha = find_source(game_dir)
     want = {"url": url, "options": options, "source_sha256": sha,
-            "patcher_sha256": file_sha256(patcher.__file__)}
+            "patcher_sha256": PATCHER_SHA256}
     try:
         with open(marker, encoding="utf-8") as fh:
             have = json.load(fh)
