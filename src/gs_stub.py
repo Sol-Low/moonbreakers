@@ -527,7 +527,8 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
     """Ship create (obj_type=4) — spawn the local player's flyable ship.
     Client Ship::Deserialize (debug FUN_00533380) first-time read order:
       [VLE dirty][VLE spec_len][spec][VLE owner_nid+1][10x4B config floats]
-      (if dirty&0x10) 3x4B pos ; (if dirty&0x40) 4x4B vel ; <bind: FUN_0052f840>
+      (if dirty&0x10) 3x4B pos ; (if dirty&0x40) 4x4B orient quat (x,y,z,w; else identity)
+      ; <bind: FUN_0052f840>
       (if dirty&0x1)  1B -> ship+0xf8 (launch-state enum)
     dirty=0 skips everything past the config floats (the OLD behavior: ship is born
     inert at state 0 -> "Launching in 0" forever). ship_state!=0 sets dirty bit 0x1
@@ -1256,6 +1257,13 @@ PIRATE_CARRIER_POS = PIRATE_FRAME.pos   # team 1
 
 def _frame(team):
     return PIRATE_FRAME if team == 1 else GOV_FRAME
+
+def _spawn_orient(cl):
+    """A ship spawned in a tube faces along its carrier: the client flings it out along its own
+    facing (state 3), so a turned carrier needs its yaw on the ship create (dirty 0x40). None for
+    an unturned carrier = identity, the classic bytes."""
+    frame = _frame(cl.carrier_idx)
+    return frame.quat if frame.yaw else None
 # s68: the two MCO bytes once taken for team factions (s17 "TEAM1/TEAM2_FACTION") are the lobby
 # veto counts W+0x13c/W+0x140 — nothing but the lobby panel and the veto tally reads them.
 
@@ -2592,7 +2600,8 @@ def _remote_ship_msg(cl):
     sequence / op2 / op3 (those are the owning client's local UI only)."""
     owner = -1 if MP_REMOTE_SHIP_OWNERLESS else cl.rplayer
     return repl_create_ship(cl.rship, spec_name=cl.spec,
-                            owner_nid=owner, ship_state=1, pos=cl.spawn_pos, cfg=_ship_cfg(cl))
+                            owner_nid=owner, ship_state=1, pos=cl.spawn_pos, cfg=_ship_cfg(cl),
+                            orient=_spawn_orient(cl))
 
 def _broadcast_others(cl, msg):
     """Send a framed message to every connected client except cl."""
@@ -4686,19 +4695,19 @@ def _interp_emitter():
         if slp > 0:
             time.sleep(slp)
 
-def spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=None):
+def spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=None, orient=None):
     """★s54: create the ship DOCKED in the launch tube (state 2 = SPAWN). No motion yet
     (Ship_DeadReckonIntegrate only moves in state 3), so the player sits in their ship in the
     tube — this is what engages the launch-wait camera + the 'Launching in N' overlay. Held in
     state 2 (the server-gated state machine never self-advances on a pure client) until
     fire_launch_tube pushes 3->1 at the wave boundary."""
     ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
-                            ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos, cfg=cfg)
+                            ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos, cfg=cfg, orient=orient)
     log(f"  [server][LAUNCH] spawn Ship nid={net_id} ({spec!r}) DOCKED "
         f"state={LAUNCH_SEQ_CREATE} pos={spawn_pos}: {ship.hex()}")
     send_msg(conn, ship)
 
-def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None):
+def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None, orient=None):
     """★s54: fire the tube — push state 2->3 (LAUNCHING) then ->1 (FLYING) after the engine's
     own tube duration. Call once the countdown has elapsed (wave boundary).
     ★s55 DIAGNOSTIC: if LAUNCH_RECREATE_FLYING, instead DESTROY the docked tube ship and
@@ -4708,7 +4717,8 @@ def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None):
         log(f"  [server][LAUNCH][s55] destroy docked tube ship nid={net_id}")
         time.sleep(0.1)
         ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
-                                ship_state=LAUNCH_BACKSTOP_STATE, pos=spawn_pos, cfg=cfg)
+                                ship_state=LAUNCH_BACKSTOP_STATE, pos=spawn_pos, cfg=cfg,
+                                orient=orient)
         log(f"  [server][LAUNCH][s55] RE-CREATE Ship nid={net_id} FLYING(state="
             f"{LAUNCH_BACKSTOP_STATE}) at tube pos={spawn_pos}: {ship.hex()}")
         send_msg(conn, ship)
@@ -4745,12 +4755,12 @@ def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None):
     log(f"  [server][LAUNCH] state->FLYING(1) after tube nid={net_id}: {upd.hex()}")
     send_msg(conn, upd)
 
-def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos, cfg=None):
+def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos, cfg=None, orient=None):
     """Legacy one-shot launch (instant, no countdown): spawn docked then fire immediately.
     Used by the WAVE_SPAWN=False path."""
-    spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg)
+    spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg, orient=orient)
     time.sleep(LAUNCH_SEQ_DELAY)
-    fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg)
+    fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg, orient=orient)
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -5410,7 +5420,7 @@ def handle(conn, addr):
                     cl.deployed = True
                     cl.deploy_t = time.monotonic()
                     spawn_ship_in_tube(conn, cl.ship_nid, picked, cl.player_nid, cl.spawn_pos,
-                                       cfg=_ship_cfg(cl))
+                                       cfg=_ship_cfg(cl), orient=_spawn_orient(cl))
                     if MP_SHIPS:
                         _broadcast_others(cl, _remote_ship_msg(cl))
                         log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
@@ -5427,7 +5437,7 @@ def handle(conn, addr):
                             if gen != c.life_gen or not c.deployed:
                                 return                   # s64: a rematch reset took the ship
                             fire_launch_tube(c.conn, c.ship_nid, sp, c.player_nid, c.spawn_pos,
-                                             cfg=_ship_cfg(c))
+                                             cfg=_ship_cfg(c), orient=_spawn_orient(c))
                             log(f"  [server][WAVE] {c.name!r} TUBE FIRED (wave)")
                         except Exception as e:
                             log(f"  [server][WAVE] fire {c.name!r} failed: {e}")
@@ -5448,12 +5458,13 @@ def handle(conn, addr):
                         time.sleep(0.3)
                         if LAUNCH_SEQ:
                             send_launch_sequence(conn, cl.ship_nid, picked, cl.player_nid,
-                                                 cl.spawn_pos, cfg=_ship_cfg(cl))
+                                                 cl.spawn_pos, cfg=_ship_cfg(cl),
+                                                 orient=_spawn_orient(cl))
                         else:
                             ship = repl_create_ship(cl.ship_nid, spec_name=picked,
                                                     owner_nid=cl.player_nid,
                                                     ship_state=SHIP_STATE, pos=cl.spawn_pos,
-                                                    cfg=_ship_cfg(cl))
+                                                    cfg=_ship_cfg(cl), orient=_spawn_orient(cl))
                             log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
                                 f"({picked!r}) state={SHIP_STATE}: {ship.hex()}")
                             send_msg(conn, ship)
