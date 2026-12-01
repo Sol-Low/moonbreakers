@@ -231,9 +231,33 @@ HEALTH_DET_OLD = bytes.fromhex("c745fc00000000")          # MOV [EBP-4],0  (7B, 
 SAD_KILLS_VA  = 0x493513
 SAD_KILLS_OLD = bytes.fromhex("b8e8030000")               # MOV EAX,0x3e8
 
+# ---- Patch 8 (VIEW DISTANCE) — 2026-11-30 ----
+# Both 3D cameras are built by the Camera ctor FUN_0040a640(rect, fov, near, far) (far -> cam+0x118,
+# used by the projection FUN_0040ace0 -> FUN_007a6fd0): the HUD/game view FUN_0041b0d0 (fov 105) and
+# FUN_0052b310 (fov 100), both near 5 and far = the 8000.0 at .rdata 0x8f9730. That constant is
+# SHARED with the Broadsides factory (rock placement), so don't edit it: repoint the two camera FLDs
+# at another existing read-only constant instead — 15000.0 @0x91c79c / 20000.0 @0x91c798 (both only
+# read by the no-camera fallback view FUN_0052c800). Depth step at max range with a 24-bit buffer:
+# ~0.8 u at 8 km, ~5 u at 20 km — fine for ships/rocks/carriers.
+VIEW_FAR_SITES = (0x41b1b7, 0x52b40d)                   # FLD dword [0x8f9730]
+VIEW_FAR_OLD   = bytes.fromhex("d90530978f00")
+VIEW_FAR_CONST = {8000: 0x8f9730, 15000: 0x91c79c, 20000: 0x91c798}
+
+# ---- Patch 9 (UI KEEPS FOCUS) — 2026-11-30, experimental ----
+# An unfocused client stops showing HUD event lines / chat. The window's activation event (type 8,
+# FUN_004c7830 = its active bool) goes to RoidsGame (FUN_004c67e0: input capture/polling only) and
+# to ui::Root (FUN_00577220), which stores it at +0x74 and forwards the event to every widget
+# (FUN_00576b60). This keeps the UI tree from ever hearing "deactivated": at 0x577254, if the event
+# says inactive, return before storing / logging / forwarding; "activated" runs as before. RoidsGame
+# still sees both, so keyboard/mouse/pad capture is released on focus loss as usual. In place:
+#   TEST AL,AL ; JZ 0x5772b9 (the epilogue; nothing pushed) ; MOV ECX,[EBP-4] ; MOV [ECX+0x74],AL ; 7x NOP
+UI_FOCUS_VA  = 0x577254
+UI_FOCUS_OLD = bytes.fromhex("8b4dfc8841748b55fc0fb6427485c07409")
+UI_FOCUS_NEW = bytes.fromhex("84c074618b4dfc884174") + b"\x90" * 7
+
 
 def build_patches(url=DEFAULT_URL, send_hz=30.0, launch_countdown=True, launch_scale=0.5,
-                  health=False, health_off=0x74, sad_kills=70):
+                  health=False, health_off=0x74, sad_kills=70, view_far=20000, ui_keep_focus=False):
     """[(file offset, original bytes, new bytes, description)] for one client build."""
     cave, _, _ = _url_cave(url)
     assert len(cave) <= CAVE_PAD, f"cave {len(cave)}B exceeds the ~{CAVE_PAD}B end-of-.text pad"
@@ -256,6 +280,17 @@ def build_patches(url=DEFAULT_URL, send_hz=30.0, launch_countdown=True, launch_s
         (fr(LAUNCH_VA),    LAUNCH_OLD,                      launch_new,   f"launch throw const @0x91e164 550 -> {550.0*launch_scale:g} (scale {launch_scale:g})"),
         (f(SAD_KILLS_VA),  SAD_KILLS_OLD,                   sad_kills_new, f"S&D kill target @0x{SAD_KILLS_VA:x} 1000 -> {sad_kills}"),
     ]
+    view_far = int(view_far)
+    if view_far not in VIEW_FAR_CONST:
+        raise ValueError(f"view distance must be one of {sorted(VIEW_FAR_CONST)}, got {view_far}")
+    if view_far != 8000:
+        far_new = b"\xd9\x05" + struct.pack("<I", VIEW_FAR_CONST[view_far])
+        patches += [(f(va), VIEW_FAR_OLD, far_new, f"camera far plane @0x{va:x} 8000 -> {view_far}")
+                    for va in VIEW_FAR_SITES]
+    if ui_keep_focus:
+        assert len(UI_FOCUS_NEW) == len(UI_FOCUS_OLD)
+        patches.append((f(UI_FOCUS_VA), UI_FOCUS_OLD, UI_FOCUS_NEW,
+                        "ui::Root ignores 'deactivated' (HUD keeps running unfocused)"))
     if not launch_countdown:
         # Suppress the overlay (old behavior) only when the countdown is explicitly disabled.
         patches.append(
@@ -323,6 +358,8 @@ def main():
         health=os.environ.get("MB_HEALTH", "0") != "0",   # s58: OFF (see header)
         health_off=int(os.environ.get("MB_HEALTH_OFF", "0x74"), 0),   # s57c: back to +0x74
         sad_kills=int(os.environ.get("MB_SAD_KILLS", "70")),
+        view_far=int(os.environ.get("MB_VIEW_FAR", "20000")),
+        ui_keep_focus=os.environ.get("MB_UI_KEEP_FOCUS", "0") != "0",
     )
     if options["launch_countdown"]:
         print("  (MB_LAUNCH_COUNTDOWN on -> overlay NOT suppressed; gs_stub drives player+0x50)")

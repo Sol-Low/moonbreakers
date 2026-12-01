@@ -130,7 +130,8 @@ class AddressTest(unittest.TestCase):
 
 def _fake_client(path, corrupt=False):
     """A zero-filled file carrying every patch site's original bytes (a stand-in mb_debug.exe)."""
-    sites = patcher.build_patches(health=True) + patcher.build_patches(launch_countdown=False)
+    sites = (patcher.build_patches(health=True, ui_keep_focus=True)
+             + patcher.build_patches(launch_countdown=False))
     data = bytearray(max(off + len(old) for off, old, _, _ in sites) + 64)
     for off, old, _, _ in sites:
         data[off:off + len(old)] = old
@@ -174,7 +175,21 @@ class BakeTest(unittest.TestCase):
 
     def test_server_sets_kill_target(self):
         opts = client.patch_options({"send_hz": 60}, {"client": {"sad_kills": 25}})
-        self.assertEqual(opts, {"send_hz": 60.0, "launch_countdown": True, "sad_kills": 25})
+        self.assertEqual(opts, {"send_hz": 60.0, "launch_countdown": True, "view_far": 20000, "sad_kills": 25})
+
+    def test_view_distance_and_focus_options(self):
+        self.assertEqual(client.patch_options({"view_far": 8000})["view_far"], 8000)
+        self.assertEqual(client.patch_options({"view_far": 12345})["view_far"], 20000)
+        self.assertTrue(client.patch_options({"ui_keep_focus": True})["ui_keep_focus"])
+        self.assertNotIn("ui_keep_focus", client.patch_options({}))
+        stock = {d for _, _, _, d in patcher.build_patches(view_far=8000)}
+        self.assertFalse(any("far plane" in d or "ui::Root" in d for d in stock))
+        both = [p for p in patcher.build_patches(view_far=15000, ui_keep_focus=True)
+                if "far plane" in p[3] or "ui::Root" in p[3]]
+        self.assertEqual(len(both), 3)
+        self.assertTrue(all(len(old) == len(new) for _, old, new, _ in both))
+        with self.assertRaises(ValueError):
+            patcher.build_patches(view_far=9000)
 
     def test_steam_appid(self):
         client.ensure_steam_appid(self.game)
