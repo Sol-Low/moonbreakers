@@ -255,7 +255,7 @@ UI_FOCUS_VA  = 0x577254
 UI_FOCUS_OLD = bytes.fromhex("8b4dfc8841748b55fc0fb6427485c07409")
 UI_FOCUS_NEW = bytes.fromhex("84c074618b4dfc884174") + b"\x90" * 7
 
-# ---- Patch 10 (CHAT WHILE TYPING / IN MENU) — 2026-12-01, rides the patch-9 option ----
+# ---- Patch 10 (CHAT WHILE TYPING / IN MENU) — 2026-12-01, rides the patch-9 option; GUI-confirmed (Esc menu) ----
 # Incoming HUD messages (FUN_00421200: chat 0x47a9a7, + 0x46e740 / 0x47ae32) are DROPPED, not
 # queued, when the gate HumanUI vtable+0x58 fails: FUN_0044f890 = Esc menu open (+0x234) -> no,
 # else base FUN_00421d10 = own chat box open (+0x17c) / ui::Root inactive (+0x74) / local player
