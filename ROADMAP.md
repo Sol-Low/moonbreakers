@@ -56,8 +56,8 @@ are all that is left; everything a dev box can settle is done.
     - ✅ Player ↔ player chat works with two clients (2026-11-29). In-match chat is team-only in the
       client; gs_stub relays it to both teams (`MB_CHAT_TEAM_ONLY=1` = retail).
     - ⬜ Level swap (asteroids present, none clipping) and the lobby countdown still need a re-test.
-14. 🟡 **Original map layouts, part 2: carriers move on a level change** (branch `carrier-swap`,
-    2026-12-01, NOT GUI-tested). `MB_RETAIL_CARRIERS` is now **on by default**: every level gets
+14. ✅ **Original map layouts, part 2: carriers move on a level change** (merged 2026-12-01;
+    GUI-tested: four swaps across all three maps and modes, layouts right). `MB_RETAIL_CARRIERS` is now **on by default**: every level gets
     retail's carrier placement and native rock coordinates. A level change (match start) builds a new
     `CarrierWorld` (carriers, turrets, flags, hull meshes, HP) in the other nid band (3/4, 700.., 800..
     ↔ 20000/20001, 20100.., 20200..), destroys the old carriers → turrets → flags → rocks → skybox,
