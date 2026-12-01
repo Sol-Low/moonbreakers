@@ -73,8 +73,8 @@ def main():
         print("The launcher window needs tkinter (Debian/Ubuntu: sudo apt install python3-tk). "
               "Or use --play ADDRESS.", file=sys.stderr)
         return 2
-    from mblauncher.gui_client import run
-    run()
+    from mblauncher.gui_shell import run
+    run(page="play")
     return 0
 
 

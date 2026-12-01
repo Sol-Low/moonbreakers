@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """mb — the one command for Moon Breakers (repo root: ./mb on Linux/macOS, mb.bat on Windows).
 
-    mb                          open the launcher window (players)
+    mb                          open the Moon Breakers window on PLAY (join + start the game)
     mb play [ADDRESS]           patch + start the game for a server, no window (default: last server)
     mb play --client 2          a SECOND game on this machine (its own exe copy) for two-client tests
     mb play --dry-run           show what play would do, change nothing
-    mb host                     open the server manager window (whoever hosts)
+    mb host                     the same window on HOST (run a server; ADMIN = players + live match)
     mb host --headless          run the server in this terminal until Ctrl-C (dedicated box)
     mb host --bg                run the server headless in the background (log in the data folder)
     mb stop                     stop a server started by `mb host`, in any form

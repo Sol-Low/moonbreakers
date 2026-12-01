@@ -44,8 +44,8 @@ Technical deep-dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Everything runs through one command in the repo root: `./mb` on Linux, `mb.bat` on Windows.
 
 ```sh
-./mb                     # launcher window: pick a server, it patches the client and starts the game
-./mb host                # server manager window: runs + supervises the backend, admin tabs
+./mb                     # the window, on PLAY: pick a server, it patches the client and starts the game
+./mb host                # the same window, on HOST: runs + supervises the backend; ADMIN = players/match
 ./mb host --headless     # dedicated box: run the backend in this terminal until Ctrl-C
 ./mb host --bg           # backend in the background (log in the data folder's logs/); ./mb stop ends it
 ./mb play [ADDRESS]      # start the game for a server without the window
