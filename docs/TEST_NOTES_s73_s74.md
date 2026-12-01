@@ -199,9 +199,10 @@ in the session doc.
 ## Retail carrier placement (2026-11-30, branch `retail-carriers`, flag off by default)
 Server Manager → Settings → Advanced: `MB_RETAIL_CARRIERS=1` and `MB_LEVEL=broken-moon`
 (or rock-field / broadsides), Save, restart the server. The level then stays fixed.
-- [ ] Both carriers appear, turned (Broken Moon: on opposite sides of the moon), no crash on join.
+- [x] Both carriers appear, turned (Broken Moon: on opposite sides of the moon), no crash on join. (2026-11-30)
 - [ ] Turrets sit on the hull, not floating; hangar turrets inside the bay.
-- [ ] Launch: the ship leaves its tube along the carrier's new heading; no rock in the way.
+- [x] Launch: the ship leaves its tube along the carrier's new heading (both teams, after 631e260). (2026-11-30)
 - [ ] Torpedo into the enemy carrier hits the hull (not empty space beside it); turret LOS sane.
 - [ ] CTF: flags on the green rings of the turned carriers; capture works.
-- [ ] **Moon size:** fits between the carriers (rocks are 1×) or swallows them (2×)? Note which.
+- [x] Moon + asteroids look right at 1x, moon level with the carriers (Broken Moon, 2026-11-30). **Moon size:** fits between the carriers (rocks are 1×) or swallows them (2×)? Note which.
+- [ ] Still to check with retail placement: Rock Field + Broadsides, turrets on the hull, torpedo hits, CTF flags.
