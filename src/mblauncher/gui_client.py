@@ -203,8 +203,7 @@ class LauncherApp:
         ttk.Label(opts, style="Muted.TLabel", text="How far away things are drawn. The original game "
                                                    "drew 8 km.").grid(row=4, column=2, sticky="w", pady=(12, 0))
         self.focus_var = tk.BooleanVar(value=bool(self.prefs.get("ui_keep_focus", False)))
-        ttk.Checkbutton(opts, text="Keep the HUD and chat updating when the game window isn't focused "
-                                   "(experimental)", variable=self.focus_var).grid(
+        ttk.Checkbutton(opts, text="Keep the HUD and chat updating when the game window isn't focused", variable=self.focus_var).grid(
             row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Label(opts, text="Player name").grid(row=3, column=0, sticky="w", pady=(12, 0))
         self.name_var = tk.StringVar(value=self.prefs.get("player_name", ""))
