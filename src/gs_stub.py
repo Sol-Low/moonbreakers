@@ -3463,6 +3463,20 @@ def _health_tick(now):
             continue
         _send_health(cl, now)
 
+COLLISION_DAMAGE   = os.environ.get("MB_COLLISION_DAMAGE", "1") != "0"
+COLLISION_WIDX     = 0xFFFFFFFF        # "no weapon" in a client damage record = a collision
+COLLISION_MAX      = 100000.0          # per-message sanity cap
+
+def _collision_damage(burst):
+    """Total client-reported collision damage in an op1 burst, or None if it holds no collision
+    record (then it's gunfire). Mixed bursts aren't expected; their bullets are ignored."""
+    if not burst:
+        return None
+    hits = [bl[2] for bl in burst if bl[1] == COLLISION_WIDX]
+    if not hits:
+        return None
+    return min(COLLISION_MAX, sum(max(0.0, d) for d in hits if d == d))
+
 def _primary_damage(cl, burst, target_hp=None):
     """Damage of one PRIMARY hit message from `cl`. The burst's f32 dmg arrives as 1.0 (the
     client leaves it for the server), so each bullet is POOL_DMG[its weaponSpecIdx] ×
@@ -5361,6 +5375,29 @@ def handle(conn, addr):
                 if is_live:
                     _hit_shot(_tnid, cl,
                               _primary_damage(cl, parse_primary_burst(data, _tnid, op=0x00)))
+                    continue
+
+            # 2026-12-01: COLLISION DAMAGE. The owning client computes its own ship's collision
+            # damage (Ship collision handler FUN_005353e0, local ship only: speed x closing factor
+            # x 4.0 vs rocks/carriers, x 1.0 vs ships, which also damages the other ship) and
+            # reports it as Ship op1 damage records with weaponSpecIdx = 0xFFFFFFFF, instigator
+            # and team -1 (bullets carry a real pool idx). Retail serverProcessMessage op1
+            # (FUN_0042fbb0) feeds each record to takeDamage. Before this, records aimed at the
+            # sender's OWN ship were dropped and a ram on an enemy counted as a gun hit.
+            if COLLISION_DAMAGE and COMBAT_ENABLED and len(data) >= 4 and data[0] == 0x02 \
+                    and data[2] == 0x01:
+                coll = _collision_damage(parse_primary_burst(data, data[1]))
+                if coll is not None:
+                    if data[1] == cl.ship_nid:
+                        victim = cl
+                    else:
+                        with _clients_lock:
+                            victim = next((c for c in _clients if c.rship == data[1] and c is not cl
+                                           and c.alive and c.deployed), None)
+                    if victim is not None and coll > 0.0:
+                        log(f"  [combat] collision {victim.name} -{coll:.0f}"
+                            f"{'' if victim is cl else f' (rammed by {cl.name})'}")
+                        apply_damage(victim, coll, victim.last_pos or (0.0, 0.0, 0.0))
                     continue
 
             if COMBAT_ENABLED and len(data) >= 3 and data[0] == 0x02 and data[2] == 0x01:

@@ -104,8 +104,13 @@ Own ship is always nid 5 *from that client's perspective*; each client sees the
 other's ship as an `rship` nid.
 
 ### Ship submsg opcodes
-Client → server (serverProcessMessage): `0` state update, `1` primary fire
-(`[2][enemy_rship_nid][01]` — nid is the **target**), `2` shot event (secondary).
+Client → server (serverProcessMessage): `0` state update, `1` **damage records** (`FUN_0042fbb0`:
+`[2][target nid][01][count][DamageInfo×count]` → takeDamage each; nid is the **target**), `2` shot
+event (secondary). Primary gunfire = records with a real weaponSpecIdx and dmg 1.0 (server rates
+it). **Collisions** (2026-12-01): the owning client's collision handler `FUN_005353e0` (local ship
+only) sends records with weaponSpecIdx 0xFFFFFFFF, instigator/team −1 and the real damage =
+impact speed × closing factor × 4.0 (rock/carrier) or × 1.0 (ship, which also sends a record at the
+other ship) — to its OWN ship nid 5 for self damage. gs_stub applies them (`MB_COLLISION_DAMAGE`).
 Player submsg `[2][1][07]` op7 = secondary fire (server-authoritative).
 
 Server → client (clientProcessMessage):
