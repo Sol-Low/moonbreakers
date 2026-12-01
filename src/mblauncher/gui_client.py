@@ -14,6 +14,7 @@ from .gui_common import (C, Dispatcher, Header, ScrollFrame, append_text, apply_
                          enable_dpi_awareness, modal, open_path, scrolled_text)
 
 REFRESH_MS = 15000
+VIEW_FAR_LABELS = {8000: "8 km (original)", 15000: "15 km", 20000: "20 km"}
 AUTO_PROTON = "Automatic"
 METHODS = ["auto", "proton", "protontricks", "wine"]
 
@@ -195,6 +196,16 @@ class LauncherApp:
         self.close_var = tk.BooleanVar(value=bool(self.prefs.get("close_on_launch", False)))
         ttk.Checkbutton(opts, text="Close the launcher once the game starts",
                         variable=self.close_var).grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(opts, text="View distance").grid(row=4, column=0, sticky="w", pady=(12, 0))
+        self.view_far_var = tk.StringVar(value=VIEW_FAR_LABELS.get(self.prefs.get("view_far", 20000), "20 km"))
+        ttk.Combobox(opts, textvariable=self.view_far_var, values=list(VIEW_FAR_LABELS.values()),
+                     state="readonly", width=12).grid(row=4, column=1, sticky="w", padx=10, pady=(12, 0))
+        ttk.Label(opts, style="Muted.TLabel", text="How far away things are drawn. The original game "
+                                                   "drew 8 km.").grid(row=4, column=2, sticky="w", pady=(12, 0))
+        self.focus_var = tk.BooleanVar(value=bool(self.prefs.get("ui_keep_focus", False)))
+        ttk.Checkbutton(opts, text="Keep the HUD and chat updating when the game window isn't focused "
+                                   "(experimental)", variable=self.focus_var).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Label(opts, text="Player name").grid(row=3, column=0, sticky="w", pady=(12, 0))
         self.name_var = tk.StringVar(value=self.prefs.get("player_name", ""))
         ttk.Entry(opts, textvariable=self.name_var, width=22).grid(row=3, column=1, sticky="w", padx=10, pady=(12, 0))
@@ -203,7 +214,8 @@ class LauncherApp:
         ttk.Label(opts, style="Muted.TLabel", text=f"Blank = your Steam name{persona}. "
                                                    "A name the host sets for you wins.").grid(
             row=3, column=2, sticky="w", pady=(12, 0))
-        for var in (self.send_hz_var, self.countdown_var, self.close_var, self.name_var):
+        for var in (self.send_hz_var, self.countdown_var, self.close_var, self.name_var,
+                    self.view_far_var, self.focus_var):
             var.trace_add("write", lambda *_: self._save_soon())
 
         ttk.Label(tab, text=f"Settings are saved automatically to {os.path.join(settings.config_dir(), client.SETTINGS_FILE)}",
@@ -513,6 +525,8 @@ class LauncherApp:
         prefs["launch_countdown"] = bool(self.countdown_var.get())
         prefs["close_on_launch"] = bool(self.close_var.get())
         prefs["player_name"] = " ".join(self.name_var.get().split())[:32]
+        prefs["view_far"] = next((k for k, v in VIEW_FAR_LABELS.items() if v == self.view_far_var.get()), 20000)
+        prefs["ui_keep_focus"] = bool(self.focus_var.get())
         return prefs
 
     def _save_soon(self):
