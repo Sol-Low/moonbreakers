@@ -13,6 +13,8 @@ touching protocol/binary work).**
 2. `ROADMAP.md` — what works / what's next per track.
 3. `docs/sessions/<topic>.md` — dated discovery logs; only when you need the
    how/why behind a conclusion (may contain superseded hypotheses).
+   Offsets in pre-June-2026 session docs are often **release `mb.exe`** ones, not the debug
+   build the clients run (`docs/sessions/NOTES_AUDIT_2026-11-30.md`).
 Avoid re-deriving from `src/gs_stub.py` wholesale (5.4k lines) — its config flags
 are grouped under `# ──` banners; grep those first. Game rules that need no
 socket live in small pure modules next to it (`match_stats`, `weapon_damage`,
@@ -22,21 +24,21 @@ JSONs (`media/roids/specs/`) wherever one exists — check there before tuning.
 
 ## Run / test
 ```sh
-./run_server.sh            # stubs up (--bg, --kill, --status); logs: gs_stub.log, ubernet_stub.log
+./mb host --bg             # backend up in the background (./mb stop; log: <data>/logs/host.log)
+./mb status                # = mb admin status; ./mb admin state ca, match ca end, say, config (docs/ADMIN_API.md)
+./mb play                  # client for the launcher's last server, no window (--dry-run shows the plan)
+./mb play --client 2       # 2nd local client (own exe copy mb_launcher_2.exe)
+./mb / ./mb host           # one window (gui_shell): PLAY / HOST / ADMIN sidebar
 python3 -m unittest discover -s tests -t .   # every pure module + player DB + HTTP/admin flows, no GUI
 python3 src/mbdata.py players  # inspect the player DB (rename/grant/claim/backup/export)
-python3 src/mbadmin.py status  # live admin/monitoring API: state ca, match ca end, dummies, config (docs/ADMIN_API.md)
-./run_game.sh              # client via protontricks (--bg → logs/game.log)
-./run_game.sh --exe mb_clientb.exe   # 2nd local client (byte-copy dodges pkill self-match)
-./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt # winedbg inside the Proton container (ONLY working way)
-python3 wdbg/patch_url_permanent.py  # rebuild mb_server.exe from .orig
-./build_lan_client.sh [ip]           # bake LAN IP → mb_lan.exe
-python3 src/launcher.py [--play ADDR --dry-run]  # player launcher GUI (docs/LAUNCHER.md)
-python3 src/server_manager.py [--headless]       # host GUI / dedicated box: supervises the stubs
+./tools/re/run_wdbg.sh tools/re/cmds_<x>.txt   # winedbg inside the Proton container (ONLY working way)
 ```
+- Stub logs: `gs_stub.log` (CA), `gs_stub_ctf.log`, `gs_stub_sad.log`, `ubernet_stub.log` in the
+  data folder `~/.local/share/moonbreakers` (src/mbpaths.py; server manager `data_dir` overrides). Restart one mode: `./mb admin restart ctf`.
+- Game logs: `~/.config/moonbreakers/logs/game*.log`.
 - Testing needs the GUI/hardware → the **user** runs the game and reports;
   don't expect to validate visually yourself. Restart gs_stub after edits
-  (run_in_background; never foreground `sleep`).
+  (`./mb admin restart <mode>`; never foreground `sleep`).
 - Ghidra CLI: project `Moonbreakers`; switch binaries with
   `ghidra program open --program mb_debug.exe` (not set-current).
 

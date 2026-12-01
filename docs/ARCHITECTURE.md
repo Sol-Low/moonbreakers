@@ -14,8 +14,8 @@ Binary addresses refer to `mb_debug.exe` (== patched `mb_server.exe`), image bas
 ```
 ┌────────────────────────────┐         ┌───────────────────────────────┐
 │  Game client (per player)  │  HTTP   │  ubernet_stub.py              │
-│  mb_server.exe /           │ ───────▶│  :8080 HTTP  — auth, matchmake,│
-│  mb_lan.exe                │  WS     │     profile, economy           │
+│  mb_launcher.exe           │ ───────▶│  :8080 HTTP  — auth, matchmake,│
+│  (baked by ./mb)           │  WS     │     profile, economy           │
 │  (patched mb_debug.exe,    │ ───────▶│  :9091 WebSocket               │
 │   runs under Proton)       │         └───────────────────────────────┘
 │                            │  TCP    ┌───────────────────────────────┐
@@ -44,7 +44,10 @@ Binary addresses refer to `mb_debug.exe` (== patched `mb_server.exe`), image bas
   `# ──` section banners).
 - **Both stubs bind 0.0.0.0.** LAN play = open ports 8080/9090/9091 to the subnet.
 - **Layout:** all Python lives in `src/` (stubs, gameplay modules, `mblauncher/`); data files
-  (`moonbreakers.db`, logs, `status/`, `backups/`) default to the repo root.
+  (`moonbreakers.db`, `admin.token`, logs, `status/`, `backups/`) live in the per-user data folder
+  (`src/mbpaths.py`: `~/.local/share/moonbreakers`, `%APPDATA%\MoonBreakers`), overridden by
+  `MB_DATA_DIR` / the server manager's `data_dir`. Until 2026-11-30 they sat in the repo root;
+  the first server start moves an old DB + token + backups across once (`migrate_legacy`).
 
 ## 2. Why the client is patched
 
@@ -53,7 +56,7 @@ reused as URL) passed to ctor `FUN_007712c0` by `FUN_0051ff10` — NOT an argv. 
 `standalone-build` argv only selects the client mode. So every client exe must have
 the server's address baked in.
 
-`wdbg/patch_url_permanent.py` rebuilds from `mb_debug.exe.orig`:
+`src/patch_url_permanent.py` rebuilds from `mb_debug.exe.orig`:
 | # | Patch | Detail |
 |---|-------|--------|
 | 1 | UberNet URL | detour + end-of-`.text` cave → `http://<ip>:8080/` (default localhost) |
@@ -70,14 +73,9 @@ end of the cave, copied into the heap `std::string` (`*(service+0x14)`, cap 31) 
 `REP MOVSD`. Because the slot is a constant size, the cave length — and thus the file
 offsets of the URL bytes (`URLSLOT_FILEOFF`) and the size immediate (`URLSIZE_FILEOFF`) —
 don't depend on the URL. So the server address can be **re-pointed by overwriting just
-those bytes**, no full re-patch. This is what makes runtime config work without Python:
-- **Linux:** `run_game.sh` reads `MB_SERVER_IP`/`MB_SERVER_URL` from `moonbreakers.conf`
-  and auto-bakes `mb_server.exe` (full patcher run) only when the target changed (cached
-  in `.mb_server.exe.baked`). One config line, normal `./run_game.sh`.
-- **Windows:** `build_lan_client.sh` emits `mb_lan.exe` + `mb_setip.ps1` (a PowerShell
-  poke of the two offsets — proven byte-identical to a full re-bake) + an interactive
-  `mb_lan.bat` that prompts for the IP and remembers it (`mb_server_ip.txt`). No Python
-  on the client.
+those bytes**, no full re-patch. The launcher (`./mb`, §8) re-runs the full patcher into its own `mb_launcher.exe` whenever the
+target server or options change (cached in `.mb_launcher.exe.baked.json`). The old
+`run_game.sh` / `build_lan_client.sh` + `mb_setip.ps1` offset-poke route was removed 2026-11-30.
 
 ## 3. Replicator wire protocol (TCP :9090)
 
@@ -88,7 +86,9 @@ Client dispatcher `FUN_00734400`. Messages are `[type varint]...`:
 | 1 | CREATE | `[1][nid][objtype][deserialize-payload]` |
 | 1 | UPDATE (nid already known) | `[1][nid][deserialize-payload]` — **NO objtype byte** |
 | 2 | SUBMSG | `[2][nid][opcode][payload]` → object's processMessage |
-| 9 | heartbeat/timing | |
+| 0 | time sync (the 9-byte heartbeat) | `[0][f32][f32]` |
+| 3 | DESTROY | `[3][nid]` (client-only branch) |
+| 4 | shot lifetime / server-side branch | client→server `[4][shotNid]`; lifetime only, never a hit report |
 
 Routing of submsgs: on a pure client, `[2][nid][op]` goes to the object's
 **clientProcessMessage** (Ship vtable slot 6 @0x533ab0). gs_stub *receives* the
@@ -131,7 +131,7 @@ Server → client (clientProcessMessage):
 
 ### DamageInfo wire (Ship op3, parse `FUN_0042f330`)
 `uvarint weaponSpecIdx` · `f32×3 impact pos` · `svle instigator player nid` ·
-`svle idx2 (−1 safe)` · `f32 damage`. Implemented as `repl_damage()` in gs_stub.
+`svle instigator team idx (−1 = none; Team list)` · `f32 damage`. Implemented as `repl_damage()` in gs_stub.
 
 ### Ship create / launch state
 Create payload: `[dirty][speclen][spec][owner+1][40B config floats][pos][vel]...`
@@ -292,7 +292,8 @@ JSONs `*_government.json` + `*_pirates.json`; `startingHealth`/`maxHealth`).
 | `ship+0x110` | is_local flag (= owner `+0x4a`) |
 | `ship+0x294` | remote playback clock (seed gate @0x533845/0x533868) |
 | `ship+0x428` | spec max speed (dead-reckon speed) |
-| `world+0xf8` | team/spawn array (carrier_idx indexes it) |
+| `world+0x10c` | the world's `vector<Team*>` (`FUN_00412320`). Player dirty 0x2 → `player+0x4c`, carrier create and turret faction all index it. (`world+0xf8` / `player+0x48` in older notes are **release mb.exe** offsets.) |
+| RoidsWorld lists | ships `+0x1ac`, carriers `+0x1d4`, turrets `+0x1e8` (server world clear `FUN_004950c0`) |
 | `FUN_004ef740` / `FUN_004c4a20` | ship-spec master preloader / content gate |
 | `0x91cd7c` (.rdata) | client state-send period (MB_SEND_HZ patch target) |
 | `FUN_0042f330` | DamageInfo wire parse |
@@ -306,7 +307,7 @@ i.e. `turret+0xf0 == -1`) then dirty-gated: `&1` f32→+0xf8 · `&2` pos f32×3�
 · `&4` orient f32×4→+0x10c · `&8` 1B→+0x170 · `&0x10` varint targetNid→+0x14c.
 **Position is not in the create block** (ctor receives (0,0,0)) — it must come via
 `dirty&0x02`. `type` indexes `speclib->turrets[faction]`; `faction` indexes the
-team array `world+0x10c` (distinct from the carrier's `world+0xf8`). Implemented
+team array `world+0x10c` (the same list the carrier's team_idx and Player dirty 0x2 use). Implemented
 as `repl_create_turret()` in gs_stub.
 **Turret health (s59)** = `turret+0xf8`, init from `turretSpec+4` = json `startingHealth`
 (heavy 10000 / hangar 20000); replicated by **dirty `0x01` f32**; HUD bar under the
@@ -334,18 +335,18 @@ one process = a real `roids::RoidsServer` (+`ServerUI`) + 8 `RoidsClientShell` v
 in-process fake UberNet (`StandaloneUberNetBackend`, no HTTP/TCP). `main` (`FUN_004d1e60`)
 only ever builds `RoidsSteamClientGame`; there is **no argv mode** — `standalone-build` /
 `standalone-server` are internal tags, and the only positional argv is the UberNet URL.
-`wdbg/patch_standalone.py` rewrites the ctor call in `main` (@0x4d22fe) →
-`mb_standalone.exe`; run with `./run_game.sh --exe mb_standalone.exe` (stubs not needed). The manifest entry for
-`/roids/standalone/catalog.json` must match the on-disk file (`wdbg/fix_manifest_entry.py`).
+`tools/re/patch_standalone.py` rewrites the ctor call in `main` (@0x4d22fe) →
+`mb_standalone.exe`; run with `./mb play --exe mb_standalone.exe` (stubs not needed). The manifest entry for
+`/roids/standalone/catalog.json` must match the on-disk file (`tools/re/fix_manifest_entry.py`).
 Keys: **F3..F9 = client views, F10 = server view** (keycodes F1=0x100; the banner text is
 off by one). `FUN_00461070` is string-equals, not an init guard (s31 note was wrong).
 Full map + catalog of other debug bits: `docs/sessions/STANDALONE_HARNESS_2026-09-10.md`.
 
 ## 7. Debugging workflow
 
-- **winedbg in the SLR container**: `./wdbg/run_wdbg.sh wdbg/cmds_<x>.txt` — feeds a
+- **winedbg in the SLR container**: `./tools/re/run_wdbg.sh tools/re/cmds_<x>.txt` — feeds a
   command script on stdin; this is the only way that works (plain wine doesn't).
-  Probe scripts live in `wdbg/cmds_*.txt` (named by what they probe).
+  Probe scripts live in `tools/re/cmds_*.txt` (named by what they probe).
 - **winedbg gotcha:** `x/1x` prints a dword MSB-first — decode floats as
   big-endian (`struct '>f'`); little-endian gives garbage.
 - **Ghidra CLI** (`ghidra` ...): project `Moonbreakers`; switch binaries with

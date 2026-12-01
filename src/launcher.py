@@ -15,7 +15,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
-def play_headless(address, dry_run):
+def play_headless(address, dry_run, exe_name=None):
     from mblauncher import VERSION, client, steam
     prefs = client.load_settings()
     game_dir = prefs.get("game_dir") if steam.is_game_dir(prefs.get("game_dir")) else next(iter(steam.find_game_dirs()), "")
@@ -37,7 +37,8 @@ def play_headless(address, dry_run):
         print(f"player name : {f'{ident[1]} (Steam {ident[0]})' if ident else 'unknown (no Steam login found)'}")
         if client.needs_update(st.info):
             print(f"warning     : this server wants launcher {st.info['launcher']['min_version']}+ (this is {VERSION})")
-        exe = os.path.join(game_dir, client.CLIENT_EXE)
+        exe_name = exe_name or client.CLIENT_EXE
+        exe = os.path.join(game_dir, exe_name)
         argv, env, desc = client.build_launch(prefs, game_dir, exe)
         print(f"launch      : {desc}: {' '.join(argv)}")
         print(f"  env       : {' '.join(f'{k}={v}' for k, v in env.items())}")
@@ -47,8 +48,11 @@ def play_headless(address, dry_run):
         if shown:
             print(f"server shows you as {shown}")
         client.ensure_steam_appid(game_dir)
-        exe, _ = client.ensure_client(game_dir, url, options)
-        proc, _ = client.launch(prefs, game_dir, exe, os.path.join(client.settings.config_dir(), "logs", "game.log"))
+        exe, _ = client.ensure_client(game_dir, url, options, exe_name=exe_name)
+        log_name = "game.log" if exe_name == client.CLIENT_EXE else f"game_{os.path.splitext(exe_name)[0]}.log"
+        log_path = os.path.join(client.settings.config_dir(), "logs", log_name)
+        proc, _ = client.launch(prefs, game_dir, exe, log_path)
+        print(f"log         : {log_path}")
         print(f"started pid {proc.pid}")
         return 0
     except (client.LaunchError, ValueError) as e:
@@ -69,8 +73,8 @@ def main():
         print("The launcher window needs tkinter (Debian/Ubuntu: sudo apt install python3-tk). "
               "Or use --play ADDRESS.", file=sys.stderr)
         return 2
-    from mblauncher.gui_client import run
-    run()
+    from mblauncher.gui_shell import run
+    run(page="play")
     return 0
 
 

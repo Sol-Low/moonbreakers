@@ -43,7 +43,7 @@ s43: the URL is stored as a FIXED-WIDTH 32-byte NUL-padded slot at the end of th
 and copied with REP MOVSD. Fixed width => the cave length (and the file offsets of the
 URL bytes URLSLOT_FILEOFF + the size immediate URLSIZE_FILEOFF) are independent of the
 URL, so a different server address can be swapped in by overwriting just those bytes
-(no full re-patch). run_game.sh (Linux) and mb_setip.ps1 (Windows) both rely on this.
+(no full re-patch). The old run_game.sh / mb_setip.ps1 relied on this (removed 2026-11-30; the launcher re-bakes).
 
 VA<->file (.text): file = VA - 0x400c00   (.text VA 0x401000 -> file 0x400)
 Executable cave: end-of-.text zero padding, VA 0x8f27a1 (file 0x4f1ba1, ~94 bytes free).
@@ -52,7 +52,7 @@ Detour site 0x4d456f: 8b4dec 83c110 51  (MOV ECX,[EBP-0x14]; ADD ECX,0x10; PUSH 
 """
 import os, struct, sys, tempfile
 
-# Game dir for the CLI (run_game.sh / build_lan_client.sh pass MB_GAMEDIR from moonbreakers.conf).
+# Game dir for the CLI (set MB_GAMEDIR; the launcher calls bake() directly).
 GD   = os.environ.get("MB_GAMEDIR", "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers")
 DEFAULT_URL = "http://localhost:8080/"
 
@@ -116,7 +116,7 @@ def _url_cave(url):
     return code + url_slot, f(data_va), f(CAVE_VA) + urlsize_code_off
 
 
-# Constant file offsets of the swappable fields (for build_lan_client.sh / mb_setip) — the same
+# Constant file offsets of the swappable fields (once used by build_lan_client.sh / mb_setip, removed 2026-11-30) — the same
 # for every URL because the slot is fixed-width.
 _, URLSLOT_FILEOFF, URLSIZE_FILEOFF = _url_cave(DEFAULT_URL)
 

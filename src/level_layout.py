@@ -62,15 +62,20 @@ def segment_distance(p, a, b):
 
 
 def clear_of_carriers(pos, radius, carriers):
-    """True when a rock of `radius` at `pos` keeps off every carrier hull and launch corridor."""
+    """True when a rock of `radius` at `pos` keeps off every carrier hull and launch corridor.
+    A carrier is its world position (unturned) or a carrier_frame.Frame (anything with to_local):
+    the hull box and launch axis are carrier-local, so a turned carrier is checked in its frame."""
     for c in carriers:
+        p = pos
+        if hasattr(c, "to_local"):
+            p, c = c.to_local(pos), (0.0, 0.0, 0.0)
         lo = [c[i] + CARRIER_HULL_MIN[i] for i in range(3)]
         hi = [c[i] + CARRIER_HULL_MAX[i] for i in range(3)]
-        if box_distance(pos, lo, hi) < radius + HULL_CLEARANCE:
+        if box_distance(p, lo, hi) < radius + HULL_CLEARANCE:
             return False
         for sign in (1.0, -1.0):
             end = [c[i] + sign * LAUNCH_AXIS[i] * LAUNCH_CORRIDOR_LENGTH for i in range(3)]
-            if segment_distance(pos, c, end) < radius + LAUNCH_CORRIDOR_RADIUS:
+            if segment_distance(p, c, end) < radius + LAUNCH_CORRIDOR_RADIUS:
                 return False
     return True
 
@@ -206,14 +211,18 @@ def _rand_axis(rng):
     return (r * math.cos(a), r * math.sin(a), z)
 
 
-def retail_rock_layout(key, carriers, base_nid):
-    """[(nid, spec_sel, pos, quat, spin)] for a retail level recipe (None for an unknown key), in
-    gs_stub's frame, every rock clear of the carriers. Deterministic per level."""
+def retail_rock_layout(key, carriers, base_nid, native=False):
+    """[(nid, spec_sel, pos, quat, spin)] for a retail level recipe (None for an unknown key), every
+    rock clear of the carriers. Deterministic per level.
+    native=False: turned into gs_stub's classic frame (carriers side by side on X, `place`).
+    native=True: retail's own coordinates, for carriers placed like retail (carrier_frame
+    RETAIL_CARRIERS); the moon is then never cleared away, so its size in game shows whether rocks
+    render at 1x (it fits between the carriers) or 2x (it swallows them)."""
     recipe = RETAIL_RECIPES.get(key)
     if recipe is None:
         return None
     rng = random.Random(recipe["seed"])
-    place = recipe["place"]
+    place = (lambda p: p) if native else recipe["place"]
     placed = []                                       # (sel, retail pos, quat, spin)
 
     def add(sel, pos, spin_param, check=True):
@@ -246,7 +255,8 @@ def retail_rock_layout(key, carriers, base_nid):
                 x, y, z = (rng.uniform(-h, h) for h in half)
                 add(sel, (c[0] + x * cs - y * sn, c[1] + x * sn + y * cs, c[2] + z), spin)
     out = [(sel, place(pos), quat, sp) for sel, pos, quat, sp in placed]
-    out = [r for r in out if clear_of_carriers(r[1], ROCK_RADIUS[r[0]], carriers)]
+    out = [r for r in out if (native and r[0] == 0)
+           or clear_of_carriers(r[1], ROCK_RADIUS[r[0]], carriers)]
     if len(out) > ROCK_NID_CAPACITY:
         raise ValueError(f"{len(out)} rocks exceed the {ROCK_NID_CAPACITY}-nid band")
     return [(base_nid + i, sel, pos, quat, sp) for i, (sel, pos, quat, sp) in enumerate(out)]

@@ -2,8 +2,8 @@
 
 The game's UberNet URL is a string baked into the exe (docs/ARCHITECTURE.md §2), so the
 launcher keeps its own patched copy, mb_launcher.exe, next to the Steam files and re-bakes
-it whenever the target server or client options change. mb_server.exe (run_game.sh) and
-mb_lan.exe (build_lan_client.sh) are left alone.
+it whenever the target server or client options change. Older hand-built copies (mb_server.exe,
+mb_lan.exe) are left alone.
 """
 import hashlib
 import json
@@ -18,9 +18,9 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
-from . import APPID, ROOT, VERSION, settings, steam
+from . import APPID, ROOT, SRC, VERSION, settings, steam
 
-sys.path.insert(0, os.path.join(ROOT, "wdbg"))
+sys.path.insert(0, SRC)                               # src/patch_url_permanent.py
 import patch_url_permanent as patcher  # noqa: E402
 
 SETTINGS_FILE = "launcher.json"
@@ -247,7 +247,7 @@ def _flatpak_protontricks():
 
 def available_methods(game_dir=None):
     """Usable launch methods, best first. protontricks leads when Steam already created the
-    game's Proton prefix (the path run_game.sh has always used); direct Proton creates one."""
+    game's Proton prefix (the path the old run_game.sh always used); direct Proton creates one."""
     if sys.platform == "win32":
         return ["native"]
     protontricks = bool(shutil.which("protontricks-launch") or _flatpak_protontricks())

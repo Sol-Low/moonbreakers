@@ -3,7 +3,7 @@
 .git
 .claude
 .env
-moonbreakers.conf
+
 ubernet_profile.json
 *.log
 *.log.prev
@@ -19,4 +19,4 @@ mb_*.exe
 legacy/
 docs/
 tests/
-wdbg/
+tools/

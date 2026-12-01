@@ -31,7 +31,8 @@ def find_token(data_dir=None, env=None):
     tok = (env.get("MB_ADMIN_TOKEN") or "").strip()
     if tok:
         return tok
-    for d in (data_dir, env.get("MB_DATA_DIR"), REPO_ROOT):
+    import mbpaths
+    for d in (data_dir, env.get("MB_DATA_DIR"), mbpaths.default_data_dir(), REPO_ROOT):
         if not d:
             continue
         try:

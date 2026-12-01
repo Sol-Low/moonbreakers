@@ -20,31 +20,31 @@ your changed settings over.
 ## Quick start
 
 ```sh
-./run_server.sh --bg                                  # or the Server Manager
-python3 src/mbadmin.py status                         # modes, phases, who's on
-python3 src/mbadmin.py state ca                       # live match: clock, scores, players by slot
-python3 src/mbadmin.py players                        # everyone, balances, W/L, K/D, online
-python3 src/mbadmin.py matches --mode ctf             # history: level, length, winner, how it ended
-python3 src/mbadmin.py match 12                       # one match, every player's line + Cred paid
+./mb host --bg                                  # or the Server Manager
+./mb admin status                         # modes, phases, who's on
+./mb admin state ca                       # live match: clock, scores, players by slot
+./mb admin players                        # everyone, balances, W/L, K/D, online
+./mb admin matches --mode ctf             # history: level, length, winner, how it ended
+./mb admin match 12                       # one match, every player's line + Cred paid
 
-python3 src/mbadmin.py grant 3 CR 5000                # player data
-python3 src/mbadmin.py give-item 3 LT_FTR_1_ENG_5     # upgrade + all lower levels
-python3 src/mbadmin.py ban 7
+./mb admin grant 3 CR 5000                # player data
+./mb admin give-item 3 LT_FTR_1_ENG_5     # upgrade + all lower levels
+./mb admin ban 7
 
-python3 src/mbadmin.py match ca start                 # skip the lobby countdown
-python3 src/mbadmin.py match ca end --team pirates    # results screen -> rematch lobby
-python3 src/mbadmin.py match ca lobby --secs 20
-python3 src/mbadmin.py match ca next --mode ctf --level broadsides
-python3 src/mbadmin.py score ctf gov 9                # CTF: captures; CA: carrier health %
-python3 src/mbadmin.py pstats sad 0 kills=69
-python3 src/mbadmin.py hp ca 1 50 | kill ca 1 | kick ca 1 afk
-python3 src/mbadmin.py dummies ca add 3 --pattern orbit --team gov
-python3 src/mbadmin.py say ca "restarting in 1 minute"
-python3 src/mbadmin.py config ca                      # every setting: value, default, live/restart
-python3 src/mbadmin.py config ca set MATCH_SECS 120 CTF_CAPTURE_LIMIT 2
-python3 src/mbadmin.py config ca reset                # back to the defaults
-python3 src/mbadmin.py restart ca                     # after editing gs_stub.py
-python3 src/mbadmin.py log ca -n 50
+./mb admin match ca start                 # skip the lobby countdown
+./mb admin match ca end --team pirates    # results screen -> rematch lobby
+./mb admin match ca lobby --secs 20
+./mb admin match ca next --mode ctf --level broadsides
+./mb admin score ctf gov 9                # CTF: captures; CA: carrier health %
+./mb admin pstats sad 0 kills=69
+./mb admin hp ca 1 50 | kill ca 1 | kick ca 1 afk
+./mb admin dummies ca add 3 --pattern orbit --team gov
+./mb admin say ca "restarting in 1 minute"
+./mb admin config ca                      # every setting: value, default, live/restart
+./mb admin config ca set MATCH_SECS 120 CTF_CAPTURE_LIMIT 2
+./mb admin config ca reset                # back to the defaults
+./mb admin restart ca                     # after editing gs_stub.py
+./mb admin log ca -n 50
 ```
 
 Add `--json` to any command for the raw response. From another machine, pass
@@ -85,7 +85,7 @@ mbadmin / Server Manager ──HTTP──▶ ubernet_stub :8080 /api/v1/*       
   call. `MB_CONTROL_HOST` changes the bind; `MB_CONTROL_PORT=0` turns it off.
 - **Exposure:** same rule as the game ports. Plain HTTP, LAN or VPN only; never port-forward.
 
-## CLI reference (`python3 src/mbadmin.py …`)
+## CLI reference (`./mb admin …`)
 
 | Command | What |
 |---|---|

@@ -8,7 +8,7 @@ Two user-facing programs share this package:
 import os
 
 SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))    # src/: every script + module
-ROOT = os.path.dirname(SRC)                                          # the repo checkout (data, wdbg/, docs)
+ROOT = os.path.dirname(SRC)                                          # the repo checkout (data, tools/, docs)
 VERSION = "1.1"
 # Oldest launcher that works with a server run by this code. Bump it (never VERSION alone) when a
 # change breaks older launchers; servers advertise it and older launchers warn before playing.

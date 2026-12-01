@@ -7,13 +7,13 @@ off if it misbehaves. Background and addresses: `docs/sessions/RETAIL_RULES_2026
 ## Setup
 ```sh
 git switch todo-cleanup
-./run_server.sh --kill && ./run_server.sh --bg      # restart: every item below is server-side
-./run_game.sh                                       # + ./run_game.sh --exe mb_clientb.exe for a 2nd client
-python3 src/mbadmin.py status                       # slots, modes, who is in
+./mb stop && ./mb host --bg      # restart: every item below is server-side
+./mb play                                       # + ./mb play --client 2 for a 2nd client
+./mb admin status                       # slots, modes, who is in
 ```
 - No client re-bake is needed; none of this touches the exe.
 - Flags are environment variables read when gs_stub starts, e.g.
-  `MB_TURRET_TARGET_SHOTS=0 ./run_server.sh --bg`.
+  `MB_TURRET_TARGET_SHOTS=0 ./mb host --bg`.
 - Server log: `gs_stub.log` (CA), `gs_stub_ctf.log`, `gs_stub_sad.log`. The lines to grep for are
   given per item.
 - A crash on the client is the most useful result of all — note what you had just done and keep
@@ -33,9 +33,9 @@ python3 src/mbadmin.py status                       # slots, modes, who is in
 ## 1. Level layouts (`MB_RETAIL_LEVELS`, default on)
 Change level without restarting:
 ```sh
-python3 src/mbadmin.py match ca next --level broken-moon && python3 src/mbadmin.py match ca lobby
-python3 src/mbadmin.py match ca next --level broadsides  && python3 src/mbadmin.py match ca lobby
-python3 src/mbadmin.py match ca next --level rock-field  && python3 src/mbadmin.py match ca lobby
+./mb admin match ca next --level broken-moon && ./mb admin match ca lobby
+./mb admin match ca next --level broadsides  && ./mb admin match ca lobby
+./mb admin match ca next --level rock-field  && ./mb admin match ca lobby
 ```
 Expect:
 - **Rock Field** — about 215 rocks, medium and large only, no moon; a wide slab plus a looser
@@ -109,17 +109,17 @@ remaining health per shot, then halved by the existing server scale.
 Off switch: `MB_PRIMARY_BONUS_DMG=0`.
 
 ## 6. Bounties (`MB_BOUNTIES`, default on)
-Force one without playing for it (slot numbers from `mbadmin state ca`):
+Force one without playing for it (slot numbers from `./mb admin state ca`):
 ```sh
-python3 src/mbadmin.py pstats ca 0 kills=20     # Carrier Assault: 20 kills = 500 score in one life
-python3 src/mbadmin.py pstats ca 0 kills=32     # 800  -> raised to 500
+./mb admin pstats ca 0 kills=20     # Carrier Assault: 20 kills = 500 score in one life
+./mb admin pstats ca 0 kills=32     # 800  -> raised to 500
 ```
 - [ ] Line on every HUD: "A 250CR bounty has been placed on <name>!", then "...raised to 500CR!".
 - [ ] A bounty marker / label on that player for the other client (the guide describes a yellow
       triangle). Note what, if anything, appears and where.
 - [ ] Kill that player: "<killer> has collected <victim>'s 500CR bounty!"; the marker goes away.
-- [ ] After the match, the killer's Cred includes the bounty (`mbadmin matches`, then
-      `mbadmin match <id>` — the `bounty` extra and the CRED column).
+- [ ] After the match, the killer's Cred includes the bounty (`./mb admin matches`, then
+      `./mb admin match <id>` — the `bounty` extra and the CRED column).
 - [ ] The dead player's bounty starts again from zero in their next life.
 - [ ] Any oddity in the event lines (wrong name order, raw `%0%`, missing text) — the three lines
       are sent as retail format strings for the first time.
@@ -128,7 +128,7 @@ Off switch: `MB_BOUNTIES=0`.
 
 ## 7. Flag carrier slows down (CTF)
 ```sh
-python3 src/mbadmin.py match ctf start        # or join the CTF region from the client
+./mb admin match ctf start        # or join the CTF region from the client
 ```
 - [ ] Pick up the enemy flag: your top speed drops (a Mamba from 108 to about 86). Throttle and
       afterburner should both feel capped.
@@ -139,7 +139,7 @@ python3 src/mbadmin.py match ctf start        # or join the CTF region from the 
 No off switch; if it causes trouble, say so and the one send in `_flag_tick` comes out.
 
 ## 8. Win bonus for time left (Carrier Assault)
-End a CA match early by killing a carrier. `python3 src/mbadmin.py score ca pirates 1` drops the
+End a CA match early by killing a carrier. `./mb admin score ca pirates 1` drops the
 pirate carrier to 1 % so one torpedo finishes it. (An admin `match ca end` deliberately pays no
 time bonus.)
 - [ ] Winners get an extra 100 Cred per minute left on the 15-minute clock; losers don't.
@@ -174,13 +174,13 @@ in the session doc.
 ## Results — 2026-11-29 GUI test (two clients, one machine)
 - **Testing tip:** an UNFOCUSED client window does not show HUD event lines or chat (the client
   stops updating its HUD while it has no focus; its UI also sticks). Keep the client you are
-  checking focused; trigger server-side events on a timer (`sleep 15 && mbadmin ...`).
+  checking focused; trigger server-side events on a timer (`sleep 15 && ./mb admin ...`).
 - ✅ Item 6 bounties: marker "BOUNTY nCR" on the other client, ⚠ Bounty on the holder's HUD,
   "placed" / "raised to" / "collected" lines all shown on a focused client. Server logs every
   event line as `[toast] '<text>' [args] -> [recipients]`.
 - ✅ Chat (s72 leftover): in-match chat is CMT_TeamChat (type 2) in the client — retail had no
   cross-team chat. gs_stub now relays it to both teams (`MB_CHAT_TEAM_ONLY=1` = retail) and no
-  longer doubles the sender's name (3a385e1). Player→player and `mbadmin say` shown when focused.
+  longer doubles the sender's name (3a385e1). Player→player and `./mb admin say` shown when focused.
 - ✅ Item 4 rocket remote detonation (log: `DETONATED on its trigger`).
 - ✅ Item 2 turrets shoot down torpedoes (log: `a turret SHOT DOWN torpedo_...`). Balance not judged.
 - ✅ Item 7 flag carrier slows down (speed gauge drops while carrying).
@@ -195,3 +195,14 @@ in the session doc.
 - ⬜ Not yet tested: item 1 level layouts + Broken Moon moon size, item 3 a player's gun shooting
   down a torpedo, item 5 cannon time-to-kill (balance, deferred), item 8 win bonus, rematch →
   lobby countdown → next level.
+
+## Retail carrier placement (2026-11-30, branch `retail-carriers`, flag off by default)
+Server Manager → Settings → Advanced: `MB_RETAIL_CARRIERS=1` and `MB_LEVEL=broken-moon`
+(or rock-field / broadsides), Save, restart the server. The level then stays fixed.
+- [x] Both carriers appear, turned (Broken Moon: on opposite sides of the moon), no crash on join. (2026-11-30)
+- [ ] Turrets sit on the hull, not floating; hangar turrets inside the bay.
+- [x] Launch: the ship leaves its tube along the carrier's new heading (both teams, after 631e260). (2026-11-30)
+- [ ] Torpedo into the enemy carrier hits the hull (not empty space beside it); turret LOS sane.
+- [ ] CTF: flags on the green rings of the turned carriers; capture works.
+- [x] Moon + asteroids look right at 1x, moon level with the carriers (Broken Moon, 2026-11-30). **Moon size:** fits between the carriers (rocks are 1×) or swallows them (2×)? Note which.
+- [ ] Still to check with retail placement: Rock Field + Broadsides, turrets on the hull, torpedo hits, CTF flags.

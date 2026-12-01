@@ -50,10 +50,10 @@ Patch (one site, in place, no cave):
 Input defaults to mb_server.exe so every permanent patch (send-rate, launch throw,
 Wine NOP...) carries over; the UberNet URL patch is simply never reached (no HTTP).
 Usage:
-  python3 wdbg/patch_standalone.py                      # mb_server.exe -> mb_standalone.exe
-  MB_SA_PREFIX=dev MB_SA_SERVERDIR=. python3 wdbg/patch_standalone.py
-  MB_SA_IN=mb_debug.exe.orig MB_SA_OUT=mb_sa_clean.exe python3 wdbg/patch_standalone.py
-Run:  ./run_game.sh --exe mb_standalone.exe   (stubs not needed; warnings are harmless)
+  python3 tools/re/patch_standalone.py                      # mb_server.exe -> mb_standalone.exe
+  MB_SA_PREFIX=dev MB_SA_SERVERDIR=. python3 tools/re/patch_standalone.py
+  MB_SA_IN=mb_debug.exe.orig MB_SA_OUT=mb_sa_clean.exe python3 tools/re/patch_standalone.py
+Run:  protontricks-launch --appid 208030 --cwd-app <game>/mb_standalone.exe standalone-build   (stubs not needed)
 """
 import os, shutil, struct, sys
 

@@ -64,33 +64,43 @@ class ServerDialog(tk.Toplevel):
 
 
 class LauncherApp:
-    def __init__(self, root):
-        self.root = root
+    """The player side. Standalone it owns `root`; inside the combined window (gui_shell) it builds
+    into `parent` (the PLAY page) and leaves the title, header, hosting and closing to `shell`."""
+
+    def __init__(self, root, parent=None, shell=None):
+        self.root, self.shell = root, shell
+        parent = parent or root
         self.prefs = client.load_settings()
         self.ui = Dispatcher(root)
         self.statuses = {}              # address -> ServerStatus
         self.inflight = set()
         self.local_status = None
         self._save_job = None
-        self.fonts = apply_theme(root)
-        root.title("Moon Breakers Launcher")
-        root.geometry("1000x660")
-        root.minsize(820, 560)
-        Header(root, "MOON BREAKERS", f"LAN launcher  ·  v{VERSION}", self.fonts).pack(fill="x")
-        self.nb = ttk.Notebook(root)
+        self.local_label = None
+        if shell is None:
+            self.fonts = apply_theme(root)
+            root.title("Moon Breakers Launcher")
+            root.geometry("1000x660")
+            root.minsize(820, 560)
+            Header(root, "MOON BREAKERS", f"LAN launcher  ·  v{VERSION}", self.fonts).pack(fill="x")
+        else:
+            self.fonts = shell.fonts
+        self.nb = ttk.Notebook(parent)
         self.nb.pack(fill="both", expand=True, padx=14, pady=(10, 0))
         self._build_play()
         self._build_settings()
-        self._build_host()
+        if shell is None:
+            self._build_host()           # combined window: the HOST page does this
         self._build_log()
-        self._build_footer()
+        self._build_footer(parent)
         if not steam.is_game_dir(self.prefs.get("game_dir")):
             self.detect_game_dir(quiet=True)
         self._update_game_status()
         self.render_servers()
         self.refresh_all()
         root.after(REFRESH_MS, self._periodic)
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        if shell is None:
+            root.protocol("WM_DELETE_WINDOW", self.close)
 
     # ── layout ────────────────────────────────────────────────────────────────
     def _build_play(self):
@@ -244,8 +254,8 @@ class LauncherApp:
         ttk.Button(buttons, text="Open settings folder",
                    command=lambda: open_path(settings.config_dir())).pack(side="left", padx=(8, 0))
 
-    def _build_footer(self):
-        bar = ttk.Frame(self.root, padding=(16, 12))
+    def _build_footer(self, parent):
+        bar = ttk.Frame(parent, padding=(16, 12))
         bar.pack(fill="x")
         self.play_btn = ttk.Button(bar, text="PLAY", style="Accent.TButton", command=self.play)
         self.play_btn.pack(side="right")
@@ -425,6 +435,8 @@ class LauncherApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _got_local(self, st):
+        if self.local_label is None:
+            return
         if st.online:
             name = (st.info or {}).get("name", "a server")
             self.local_label.configure(text=f"●  {name} is running on this computer.", style="PanelOk.TLabel")
@@ -605,7 +617,13 @@ class LauncherApp:
         threading.Thread(target=lambda: self.ui(self._game_exited, proc.wait(), time.time() - started),
                          daemon=True).start()
         if self.prefs.get("close_on_launch"):
-            self.root.after(1500, self.close)
+            self.root.after(1500, self._close_after_launch)
+
+    def _close_after_launch(self):
+        if self.shell is not None:
+            self.shell.close_after_launch()     # keeps a hosted server alive
+        else:
+            self.close()
 
     def _game_exited(self, code, elapsed):
         if elapsed < 20 and code != 0:
@@ -643,6 +661,9 @@ class LauncherApp:
         self.set_status(f"Copied {text}")
 
     def close(self):
+        if self.shell is not None:
+            self.shell.close()
+            return
         self._save_now()
         self.root.destroy()
 

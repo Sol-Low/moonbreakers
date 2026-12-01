@@ -1,6 +1,6 @@
 """Host-side core: server settings -> stub processes (ubernet_stub + one gs_stub per game mode),
 and a Supervisor that runs, restarts and stops them. Used by server_manager.py (GUI and
---headless); run_server.sh remains the scripted equivalent."""
+--headless); `mb host --bg` / `mb stop` are the scripted equivalent."""
 import json
 import os
 import signal
@@ -12,6 +12,8 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+
+import mbpaths  # noqa: E402  (src/ is on sys.path for every entry point)
 
 from . import MIN_LAUNCHER_VERSION, ROOT, SRC, settings, steam
 
@@ -40,7 +42,7 @@ SERVER_DEFAULTS = {
     "websocket_port": 9091,
     "modes": {m["key"]: {"enabled": True, "port": m["port"]} for m in MODES},
     "game_dir": "",              # ship/turret specs + collision meshes; "" = auto-detect
-    "data_dir": "",              # player DB, logs, status files; "" = the repo folder
+    "data_dir": "",              # player DB, logs, status files; "" = the per-user folder (mbpaths)
     "match_minutes": 15,         # 0 = no match clock
     "lobby_seconds": 120,
     "target_dummies": False,     # practice bots; off for real matches
@@ -121,7 +123,8 @@ def parse_env_lines(text):
 
 
 def data_dir(cfg):
-    return cfg.get("data_dir") or ROOT
+    """The server's data folder: the data_dir setting, else the per-user default (mbpaths)."""
+    return cfg.get("data_dir") or mbpaths.default_data_dir()
 
 
 def game_dir(cfg):
@@ -369,6 +372,9 @@ class Supervisor:
                 raise ServerError("\n".join(errors))
             specs = build_specs(self.cfg)
             data = data_dir(self.cfg)
+            moved_notes = []
+            if not self.cfg.get("data_dir"):            # one-time move from the old repo-root layout
+                mbpaths.migrate_legacy(data, log=lambda m: moved_notes.append(m.replace("[data]", "[manager]")))
             os.makedirs(os.path.join(data, "logs"), exist_ok=True)
             stop_stale(data)
             busy = [f"{s.label} ({s.port})" for s in specs if not port_free(s.port)]
@@ -376,7 +382,7 @@ class Supervisor:
                 busy.append(f"UberNet WebSocket ({self.cfg['websocket_port']})")
             if busy:
                 raise ServerError("Ports already in use: " + ", ".join(busy) +
-                                  ". Stop the other server (e.g. ./run_server.sh --kill) or change the ports.")
+                                  ". Stop the other server (e.g. ./mb stop) or change the ports.")
             try:
                 backup = backup_player_db(data)
                 note = f"[manager] player database backed up to {backup}" if backup else None
@@ -385,8 +391,8 @@ class Supervisor:
             self.procs = [ManagedProcess(s) for s in specs]
             for p in self.procs:
                 self._spawn(p)
-            if note:
-                self._emit(self.procs[0], note)
+            for line in moved_notes + ([note] if note else []):
+                self._emit(self.procs[0], line)
             self.running = True
             self._write_pidfile()
             self._stop_evt.clear()

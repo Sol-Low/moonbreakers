@@ -77,8 +77,8 @@ def main():
         print("The manager window needs tkinter (Debian/Ubuntu: sudo apt install python3-tk). "
               "Or run with --headless.", file=sys.stderr)
         return 2
-    from mblauncher.gui_server import run
-    run(args.config)
+    from mblauncher.gui_shell import run
+    run(page="host", cfg_path=args.config)
     return 0
 
 

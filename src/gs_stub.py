@@ -20,7 +20,8 @@ Replicator wire format (server → client):
 import socket, threading, struct, time, sys, os, json, glob, random, math, collections
 
 # Player DB, logs and status/ default to the repo root (this file lives in src/).
-_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import mbpaths
+_DATA_DIR = mbpaths.resolve_data_dir()   # MB_DATA_DIR, else the per-user folder (mbpaths.py)
 GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
 # Env-overridable so a 2nd instance (alt game mode on another port) logs separately.
 LOG = os.environ.get("MB_GS_LOG", os.path.join(_DATA_DIR, "gs_stub.log"))
@@ -131,18 +132,15 @@ def repl_create_skybox(net_id, name):
 
 def repl_create_carrier(net_id, team_idx=0, pos=(0.0, 0.0, 0.0),
                         orient=(0.0, 0.0, 0.0, 1.0)):
-    """Carrier create (obj_type=3). Carrier::Deserialize (retail vtable[5]=
-    FUN_00405bc0) wire format, decoded 2026-05-30:
+    """Carrier create (obj_type=3), Carrier::Deserialize FUN_0040fe10 (debug build):
       [1B dirty][zz team_idx][7x4B floats = pos(3) + orient(4)]
-      (the dirty&1 trailing field omitted since dirty=0)
-    On create it calls FUN_00405650(this, world+0xf8[team_idx], &pos, &orient)
-    -> reads world+0xf8[team_idx]. PROBE: if world+0xf8 is empty/null on the
-    client (our static analysis says nothing populates it client-side), this
-    derefs into nothing -> crash. The crash addr (logged by the game's own SEH
-    handler) confirms slots absent AND lets us read the DEBUG world+0xf8 offset
-    (retail->debug structs are ~+0x18 shifted)."""
+      (the dirty&1 health field omitted since dirty=0)
+    While fresh (carrier+0x9c == 0) it calls FUN_0040f1d0(team, &pos, &orient) with
+    team = the world's Team list (world+0x10c, FUN_00412320)[team_idx] — the same list
+    Player dirty 0x2 and the turret faction index. (Decoded 2026-05-30 on release mb.exe,
+    FUN_00405bc0 / world+0xf8; re-checked on the debug build 2026-11-30.)"""
     payload = bytes([0x00])          # dirty flags = 0
-    payload += zigzag(team_idx)       # team/slot index into world+0xf8
+    payload += zigzag(team_idx)       # index into the world's Team list (world+0x10c)
     for f in pos:
         payload += struct.pack("<f", f)
     for f in orient:
@@ -529,7 +527,8 @@ def repl_create_ship(net_id, spec_name="mamba", owner_nid=1, ship_state=0,
     """Ship create (obj_type=4) — spawn the local player's flyable ship.
     Client Ship::Deserialize (debug FUN_00533380) first-time read order:
       [VLE dirty][VLE spec_len][spec][VLE owner_nid+1][10x4B config floats]
-      (if dirty&0x10) 3x4B pos ; (if dirty&0x40) 4x4B vel ; <bind: FUN_0052f840>
+      (if dirty&0x10) 3x4B pos ; (if dirty&0x40) 4x4B orient quat (x,y,z,w; else identity)
+      ; <bind: FUN_0052f840>
       (if dirty&0x1)  1B -> ship+0xf8 (launch-state enum)
     dirty=0 skips everything past the config floats (the OLD behavior: ship is born
     inert at state 0 -> "Launching in 0" forever). ship_state!=0 sets dirty bit 0x1
@@ -907,6 +906,15 @@ def _ray_aabb_hit(origin, direction, center, half, max_range):
             return None
     return t0
 
+def _carrier_ray_span(c, origin, direction, half, max_range):
+    """_ray_aabb_span against a carrier's hull box, which is axis-aligned in the CARRIER's frame:
+    turn the ray into carrier-local coordinates first (a no-op for a yaw-0 carrier)."""
+    frame = c.get("frame")
+    if frame is None or not frame.yaw:
+        return _ray_aabb_span(origin, direction, c["pos"], half, max_range)
+    return _ray_aabb_span(frame.to_local(origin), frame.unrotate(direction), (0.0, 0.0, 0.0),
+                          half, max_range)
+
 def _ray_aabb_span(origin, direction, center, half, max_range):
     """(entry, exit) distances of the ray through the box, or None. entry is 0 when the
     origin is already inside."""
@@ -1097,13 +1105,14 @@ def player_deploy_ship(spec_idx=0, pos=(0.0, 0.0, 0.0), owner_nid=1,
       [VLE spec_idx][4B px][4B py][4B pz][zz owner_nid][zz carrier_idx][4B flag]
     Deploy fires only if player+0x46 (local, set by op0) && player+0x64 (carrier
     bind, set by localPlayerTeamAssigned — CONFIRMED fired). spec_idx→world+0x190
-    ship-spec table; owner_nid→replicator lookup; carrier_idx→world+0xf8."""
+    ship-spec table; owner_nid→replicator lookup; carrier_idx→Team list (world+0x10c in the
+    debug build; the release-build offsets above are unverified there)."""
     p = bytes([0x02])                 # opcode 2 = deploy
     p += vle(spec_idx)                # ship-spec index (world+0x190[spec_idx])
     for f in pos:
         p += struct.pack("<f", f)     # spawn transform vec3
     p += zigzag(owner_nid)            # owner player net_id
-    p += zigzag(carrier_idx)          # carrier slot in world+0xf8
+    p += zigzag(carrier_idx)          # team index
     p += struct.pack("<I", flag & 0xFFFFFFFF)
     return p
 
@@ -1204,19 +1213,20 @@ MODE_CARRIER_ASSAULT = 0
 MODE_SEARCH_AND_DESTROY = 1
 MODE_CAPTURE_THE_FLAG = 2
 # Env-overridable so two gs_stub instances (different GAMESERVER_PORT) can run as
-# different modes simultaneously — see run_server.sh + ubernet_stub region routing.
+# different modes simultaneously — see mblauncher/server.py build_specs + ubernet_stub region routing.
 GAME_MODE = int(os.environ.get("MB_GAME_MODE", str(MODE_CARRIER_ASSAULT)))
 
 # Replicator net_id assignments (direct index into objects vector, FUN_004ead90)
 NID_MCO     = 0   # MasterControlObject (world state holder)
 NID_PLAYER  = 1   # roids::Player
 NID_SKYBOX  = 2   # Skybox (zero-state visual; black→stars test)
-NID_CARRIER = 3   # Carrier (world+0xf8 probe)
+NID_CARRIER = 3   # Carrier (gov, team 0)
 NID_SHIP    = 5   # Ship (local player's flyable ship)
 NID_CARRIER2 = 4  # second (pirate) Carrier, team_idx 1
 
 # ★2026-06-03 s15: spawn the enemy PIRATE carrier (team 1). The carrier's faction
-# comes from world+0xf8[team_idx] (government=0, pirates=1 per the faction strings @0x915810/1c).
+# comes from the world's Team list [team_idx] (government=0, pirates=1 per the faction strings
+# @0x915810/1c).
 PIRATE_CARRIER     = True
 # Carriers face off on OPPOSITE horizontal sides at the SAME height. +Z is "up" in
 # this game (pirate carrier at (0,0,3000) rendered "way above"), so we separate the
@@ -1229,8 +1239,31 @@ PIRATE_CARRIER     = True
 CARRIER_SEPARATION = 5000.0   # s48: proper match spacing — far enough that enemy carrier
                               # turrets (TURRET_RANGE 2500) can't spawn-camp the other team's
                               # launch point. Was 1000 for close-range combat confirmation.
-GOV_CARRIER_POS    = (-CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 0, left
-PIRATE_CARRIER_POS = ( CARRIER_SEPARATION / 2, 0.0, 0.0)  # team 1, right
+# 2026-11-30: each carrier has a FRAME (position + yaw, carrier_frame.py); everything mounted on it
+# (turrets, tubes, hull mesh/box, Flag_Platform) is carrier-local and goes through the frame.
+# MB_RETAIL_CARRIERS=1 places them like retail's level factory for the STARTING level (MB_LEVEL key,
+# e.g. broken-moon) and pins the level for the session — moving carriers on a level swap needs a
+# carrier re-create (players hold a pointer to their carrier), not done yet. Default: gs_stub's
+# classic side-by-side placement, unchanged.
+import carrier_frame
+RETAIL_CARRIERS = os.environ.get("MB_RETAIL_CARRIERS", "0") != "0"
+_START_LEVEL_KEY = os.environ.get("MB_LEVEL", "rock-field").strip().lower().replace(" ", "-")
+_retail_frames = carrier_frame.retail_frames(_START_LEVEL_KEY) if RETAIL_CARRIERS else None
+RETAIL_CARRIERS = _retail_frames is not None          # an unknown level falls back to the default
+CARRIER_FRAMES = _retail_frames or carrier_frame.default_frames(CARRIER_SEPARATION)
+GOV_FRAME, PIRATE_FRAME = CARRIER_FRAMES
+GOV_CARRIER_POS    = GOV_FRAME.pos      # team 0
+PIRATE_CARRIER_POS = PIRATE_FRAME.pos   # team 1
+
+def _frame(team):
+    return PIRATE_FRAME if team == 1 else GOV_FRAME
+
+def _spawn_orient(cl):
+    """A ship spawned in a tube faces along its carrier: the client flings it out along its own
+    facing (state 3), so a turned carrier needs its yaw on the ship create (dirty 0x40). None for
+    an unturned carrier = identity, the classic bytes."""
+    frame = _frame(cl.carrier_idx)
+    return frame.quat if frame.yaw else None
 # s68: the two MCO bytes once taken for team factions (s17 "TEAM1/TEAM2_FACTION") are the lobby
 # veto counts W+0x13c/W+0x140 — nothing but the lobby panel and the veto tally reads them.
 
@@ -1264,7 +1297,7 @@ ASTEROID_SEED    = 1337  # deterministic layout so reconnects look identical
 # Rocks COLLIDE (confirmed 2026-06-04): level_layout.py keeps each rock's collision radius off both
 # carrier hulls and their launch corridors (s72 — the old 1200 u centre bubble let rocks clip the hull).
 
-# Experimental: replicate a Carrier after match entry to probe world+0xf8.
+# Replicate the carriers on join (named from the s15 probe; no longer experimental).
 CARRIER_PROBE = True
 # Experimental: assign local Player to the carrier (Player Deserialize bit 0x2).
 CARRIER_ASSIGN = True
@@ -1512,7 +1545,7 @@ LAUNCH_RECREATE_FLYING = False
 # ★2026-06-04 s17: spawn the ship AT a real carrier launch tube instead of origin.
 # Tubes are "spawn"-named bones in the carrier .papa, collected into carrier_spec+0x5c
 # by FUN_004e7ca0. Extracted the 12 gov-carrier tube LOCAL positions via winedbg
-# (wdbg/cmds_tubes.txt, bp 0x4e7fe2, read the vec3 at EAX). World pos = carrier world
+# (tools/re/cmds_tubes.txt, bp 0x4e7fe2, read the vec3 at EAX). World pos = carrier world
 # pos + carrier_rot * tube_local; with the carrier created at identity orientation we
 # add the local offset directly. Player is assigned a tube; world spawn = carrier + tube.
 SHIP_SPAWN_AT_CARRIER = True
@@ -1567,7 +1600,7 @@ TURRET_TYPE      = 0              # speclib->turrets[faction] index (0 = first /
 TURRET_TYPE_HEAVY  = 0
 TURRET_TYPE_HANGAR = 1
 # REAL turret bone offsets (carrier-LOCAL, same space as CARRIER_TUBES), extracted
-# 2026-06-16 via winedbg (wdbg/cmds_turrets.txt, bp 0x4e814e in FUN_004e7ca0, read
+# 2026-06-16 via winedbg (tools/re/cmds_turrets.txt, bp 0x4e814e in FUN_004e7ca0, read
 # the vec3 from FUN_004269f0; decoded big-endian). 20 turret bones per carrier. Both
 # carriers share 16; gov & pirate differ only on the 4 hangar turrets' X. World pos =
 # carrier world pos + local (carriers spawned at identity orientation). Z is "up".
@@ -1906,15 +1939,16 @@ def _build_turret_registry():
     Mirrors CARRIER_TURRETS_*/ORIENTS_*; per-bone type via _turret_is_hangar."""
     reg = {}
     nid = NID_TURRET_BASE
-    groups = [(GOV_CARRIER_POS, 0, CARRIER_TURRETS_GOV, CARRIER_TURRET_ORIENTS_GOV)]
+    groups = [(GOV_FRAME, 0, CARRIER_TURRETS_GOV, CARRIER_TURRET_ORIENTS_GOV)]
     if PIRATE_CARRIER:
-        groups.append((PIRATE_CARRIER_POS, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
-    for (cx, cy, cz), faction, offs, oris in groups:
+        groups.append((PIRATE_FRAME, 1, CARRIER_TURRETS_PIR, CARRIER_TURRET_ORIENTS_PIR))
+    for frame, faction, offs, oris in groups:
         for (ox, oy, oz), q in zip(offs, oris):
             hangar = _turret_is_hangar(oy)
-            reg[nid] = {"pos": (cx + ox, cy + oy, cz + oz), "faction": faction, "orient": q,
-                        "pivot": _turret_pivot((cx + ox, cy + oy, cz + oz), q),
-                        "world_up": _turret_world_up(ox, oz),
+            wpos, wq = frame.to_world((ox, oy, oz)), frame.orient(q)
+            reg[nid] = {"pos": wpos, "faction": faction, "orient": wq,
+                        "pivot": _turret_pivot(wpos, wq),
+                        "world_up": frame.rotate(_turret_world_up(ox, oz)),
                         "type": TURRET_TYPE_HANGAR if hangar else TURRET_TYPE_HEAVY,
                         "indestructible": hangar,
                         "dps": TURRET_DPS_HANGAR if hangar else TURRET_DPS,
@@ -1923,7 +1957,7 @@ def _build_turret_registry():
                         # engage direction + cone for the LOS gate (TURRET_LOS). Hull turrets face
                         # OUTWARD (hull-face normal); interior/hangar face INWARD toward the bay
                         # center (defend the hangar) with a wider cone.
-                        "outward": _norm((-ox, -oy, -oz)) if hangar else _turret_outward(ox, oy, oz),
+                        "outward": frame.rotate(_norm((-ox, -oy, -oz)) if hangar else _turret_outward(ox, oy, oz)),
                         "fov_cos": TURRET_FOV_COS_HANGAR if hangar else TURRET_FOV_COS}
             nid += 1
     return reg
@@ -1953,12 +1987,11 @@ def _build_flag_registry():
     """nid -> {pos(world), team}. One flag per carrier (gov team 0, pir team 1),
     positioned at that carrier's world pos + FLAG_BASE_OFFSET."""
     reg = {}
-    ox, oy, oz = FLAG_BASE_OFFSET
-    groups = [(GOV_CARRIER_POS, 0)]
+    groups = [(GOV_FRAME, 0)]
     if PIRATE_CARRIER:
-        groups.append((PIRATE_CARRIER_POS, 1))
-    for i, ((cx, cy, cz), team) in enumerate(groups):
-        reg[NID_FLAG_BASE + i] = {"pos": (cx + ox, cy + oy, cz + oz), "team": team}
+        groups.append((PIRATE_FRAME, 1))
+    for i, (frame, team) in enumerate(groups):
+        reg[NID_FLAG_BASE + i] = {"pos": frame.to_world(FLAG_BASE_OFFSET), "team": team}
     return reg
 
 FLAGS = _build_flag_registry()
@@ -2173,9 +2206,9 @@ _clients_lock = threading.Lock()
 _turret_hp = {nid: TURRET_HP for nid in TURRETS}
 _turret_lock = threading.Lock()
 # s59: shared, server-authoritative carrier HP, keyed by carrier nid; team = index into it.
-CARRIERS = {NID_CARRIER: {"team": 0, "pos": GOV_CARRIER_POS}}
+CARRIERS = {NID_CARRIER: {"team": 0, "pos": GOV_CARRIER_POS, "frame": GOV_FRAME}}
 if PIRATE_CARRIER:
-    CARRIERS[NID_CARRIER2] = {"team": 1, "pos": PIRATE_CARRIER_POS}
+    CARRIERS[NID_CARRIER2] = {"team": 1, "pos": PIRATE_CARRIER_POS, "frame": PIRATE_FRAME}
 _carrier_hp = {nid: CARRIER_MAX_HP for nid in CARRIERS}
 _carrier_lock = threading.Lock()
 
@@ -2197,7 +2230,8 @@ if CARRIER_MESH:
         import collision_mesh as _cm
         _cv, _cf = _cm.load_papa_mesh(CARRIER_COLLISION_PAPA)
         for _nid, _c in CARRIERS.items():
-            _carrier_meshes[_nid] = _cm.CollisionMesh(_cv, _cf, CARRIER_MESH_SCALE, _c["pos"])
+            _carrier_meshes[_nid] = _cm.CollisionMesh(_cv, _cf, CARRIER_MESH_SCALE, _c["pos"],
+                                                      yaw_deg=_c["frame"].yaw)
         _carrier_mesh_status = (f"carrier collision mesh: {len(_cf)} tris x{CARRIER_MESH_SCALE:g} "
                                 f"for {len(_carrier_meshes)} carriers (turret LOS "
                                 f"{'on' if TURRET_LOS_MESH else 'off'})")
@@ -2368,7 +2402,7 @@ class ClientState:
         self.name = PLAYER_NAME if self.slot == 0 else f"Player{self.slot + 1}"
         self.player_id = None
         # Opposite teams: even slots = gov carrier (team 0, -X), odd slots = pirate
-        # carrier (team 1, +X). carrier_idx -> world+0xf8[idx] drives the player's team;
+        # carrier (team 1, +X). carrier_idx = the player's Team index (player+0x4c) drives its team;
         # the spawn carrier + ship-spec UI follow it. Each client is its own player_nid 1
         # at its carrier_idx, and sees the other client on the opposite team.
         # MP_FORCE_CARRIER_IDX (debug): pin EVERY player to one team to disentangle a
@@ -2519,9 +2553,11 @@ def _spawn_target_dummies():
     if not TARGET_DUMMIES:
         return
     now = time.monotonic()
-    groups = [(1, GOV_CARRIER_POS, (1.0, 0.0, 0.0))]           # pirate targets for gov players
+    # each team's targets sit DUMMY_DISTANCE out from its own carrier, toward the enemy carrier
+    toward_pir = _norm(tuple(PIRATE_CARRIER_POS[i] - GOV_CARRIER_POS[i] for i in range(3)))
+    groups = [(1, GOV_CARRIER_POS, toward_pir)]                 # pirate targets for gov players
     if PIRATE_CARRIER:
-        groups.append((0, PIRATE_CARRIER_POS, (-1.0, 0.0, 0.0)))  # gov targets for pirates
+        groups.append((0, PIRATE_CARRIER_POS, tuple(-c for c in toward_pir)))  # gov targets for pirates
     for team, cpos, toward in groups:
         base = tuple(cpos[i] + toward[i] * DUMMY_DISTANCE for i in range(3))
         suffix = "_PIR" if team == 1 else "_GOV"
@@ -2564,7 +2600,8 @@ def _remote_ship_msg(cl):
     sequence / op2 / op3 (those are the owning client's local UI only)."""
     owner = -1 if MP_REMOTE_SHIP_OWNERLESS else cl.rplayer
     return repl_create_ship(cl.rship, spec_name=cl.spec,
-                            owner_nid=owner, ship_state=1, pos=cl.spawn_pos, cfg=_ship_cfg(cl))
+                            owner_nid=owner, ship_state=1, pos=cl.spawn_pos, cfg=_ship_cfg(cl),
+                            orient=_spawn_orient(cl))
 
 def _broadcast_others(cl, msg):
     """Send a framed message to every connected client except cl."""
@@ -2647,10 +2684,10 @@ def _combat_hit_carrier(shooter, origin, direction, dmg, arm_time, shot_nid=None
                 continue
             t = max(t, 1.0)                         # >0 so the ETA timer fires after registration
         else:
-            span = _ray_aabb_span(origin, direction, c["pos"], CARRIER_HULL_HALF, COMBAT_MAX_RANGE)
+            span = _carrier_ray_span(c, origin, direction, CARRIER_HULL_HALF, COMBAT_MAX_RANGE)
             if span is None:
                 half = tuple(h + CARRIER_HULL_PAD for h in CARRIER_HULL_HALF)
-                span = _ray_aabb_span(origin, direction, c["pos"], half, COMBAT_MAX_RANGE)
+                span = _carrier_ray_span(c, origin, direction, half, COMBAT_MAX_RANGE)
                 if span is None:
                     continue
             t_in, t_out = span
@@ -3186,7 +3223,7 @@ def _sec_carrier_hit(shot, p0, p1):
                 continue
             t = mesh.raycast(p0, d, max_t=L)
         else:
-            span = _ray_aabb_span(p0, d, c["pos"], CARRIER_HULL_HALF, L)
+            span = _carrier_ray_span(c, p0, d, CARRIER_HULL_HALF, L)
             t = None if span is None else max(span[0], 0.0)
         if t is not None and t <= L and (best is None or t / L < best[0]):
             best = (t / L, nid)
@@ -3891,14 +3928,16 @@ def _rock_layout(level_idx, base=NID_ROCK_BASE):
     if not ASTEROID_FIELD:
         return []
     key = LEVELS[level_idx]["key"] if 0 <= level_idx < len(LEVELS) else ""
-    carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
-    rocks = level_layout.retail_rock_layout(key, carriers, base) if RETAIL_LEVELS else None
+    carriers = [GOV_FRAME] + ([PIRATE_FRAME] if PIRATE_CARRIER else [])
+    native = RETAIL_CARRIERS and key == _START_LEVEL_KEY       # carriers placed for THIS level
+    rocks = (level_layout.retail_rock_layout(key, carriers, base, native=native)
+             if RETAIL_LEVELS else None)
     if rocks is not None:
         return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
                 for nid, sel, pos, quat, spin in rocks]
     params = dict(LEVEL_ROCKS.get(key, LEVEL_ROCKS["rock-field"]),
                   spin_max=ASTEROID_SPIN_MAX, moon_spin_max=MOON_SPIN_MAX)
-    carriers = [GOV_CARRIER_POS] + ([PIRATE_CARRIER_POS] if PIRATE_CARRIER else [])
+    carriers = [GOV_FRAME] + ([PIRATE_FRAME] if PIRATE_CARRIER else [])
     return [(nid, repl_create_rock(nid, spec_sel=sel, pos=pos, quat=quat, scale=spin))
             for nid, sel, pos, quat, spin in level_layout.rock_layout(params, carriers, base)]
 
@@ -3952,7 +3991,9 @@ def _apply_vote_to_world(mode, level):
     global _built, _sky_nid, _rock_base, GAME_MODE, SPAWN_FLAGS, SCORING_SPEC
     with _world_lock:
         old, old_sky, old_rocks = _built, _sky_nid, _rock_base
-        new = (mode, level if LEVEL_SWAP else old[1])
+        # MB_RETAIL_CARRIERS: the carriers are placed for the starting level and can't move yet,
+        # so the level stays put (the mode still follows the vote).
+        new = (mode, level if LEVEL_SWAP and not RETAIL_CARRIERS else old[1])
         if new == old:
             return
         if mode != GAME_MODE:
@@ -4191,7 +4232,7 @@ def _lobby_reset_empty():
 # health (CA), kills (S&D), captures (CTF) — and a tie picks a random team. Search and Destroy also
 # ends early once the kill totals differ and a team reaches SAD_KILL_LIMIT: 70, the shipped game's
 # target (community guide; this debug client build says 1000). The HUD meter divides by the
-# client's own copy, baked by wdbg/patch_url_permanent.py MB_SAD_KILLS — keep the two equal.
+# client's own copy, baked by src/patch_url_permanent.py MB_SAD_KILLS — keep the two equal.
 # S&D has no flags and no carrier damage (both are mode-gated already).
 MATCH_SECS     = float(os.environ.get("MB_MATCH_SECS", str(match_stats.MATCH_SECS)))  # 0 = no limit
 SAD_KILL_LIMIT = int(os.environ.get("MB_SAD_KILL_LIMIT", str(match_stats.SAD_KILL_LIMIT)))
@@ -4654,19 +4695,19 @@ def _interp_emitter():
         if slp > 0:
             time.sleep(slp)
 
-def spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=None):
+def spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=None, orient=None):
     """★s54: create the ship DOCKED in the launch tube (state 2 = SPAWN). No motion yet
     (Ship_DeadReckonIntegrate only moves in state 3), so the player sits in their ship in the
     tube — this is what engages the launch-wait camera + the 'Launching in N' overlay. Held in
     state 2 (the server-gated state machine never self-advances on a pure client) until
     fire_launch_tube pushes 3->1 at the wave boundary."""
     ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
-                            ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos, cfg=cfg)
+                            ship_state=LAUNCH_SEQ_CREATE, pos=spawn_pos, cfg=cfg, orient=orient)
     log(f"  [server][LAUNCH] spawn Ship nid={net_id} ({spec!r}) DOCKED "
         f"state={LAUNCH_SEQ_CREATE} pos={spawn_pos}: {ship.hex()}")
     send_msg(conn, ship)
 
-def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None):
+def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None, orient=None):
     """★s54: fire the tube — push state 2->3 (LAUNCHING) then ->1 (FLYING) after the engine's
     own tube duration. Call once the countdown has elapsed (wave boundary).
     ★s55 DIAGNOSTIC: if LAUNCH_RECREATE_FLYING, instead DESTROY the docked tube ship and
@@ -4676,7 +4717,8 @@ def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None):
         log(f"  [server][LAUNCH][s55] destroy docked tube ship nid={net_id}")
         time.sleep(0.1)
         ship = repl_create_ship(net_id, spec_name=spec, owner_nid=owner_nid,
-                                ship_state=LAUNCH_BACKSTOP_STATE, pos=spawn_pos, cfg=cfg)
+                                ship_state=LAUNCH_BACKSTOP_STATE, pos=spawn_pos, cfg=cfg,
+                                orient=orient)
         log(f"  [server][LAUNCH][s55] RE-CREATE Ship nid={net_id} FLYING(state="
             f"{LAUNCH_BACKSTOP_STATE}) at tube pos={spawn_pos}: {ship.hex()}")
         send_msg(conn, ship)
@@ -4713,12 +4755,12 @@ def fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos=None, cfg=None):
     log(f"  [server][LAUNCH] state->FLYING(1) after tube nid={net_id}: {upd.hex()}")
     send_msg(conn, upd)
 
-def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos, cfg=None):
+def send_launch_sequence(conn, net_id, spec, owner_nid, spawn_pos, cfg=None, orient=None):
     """Legacy one-shot launch (instant, no countdown): spawn docked then fire immediately.
     Used by the WAVE_SPAWN=False path."""
-    spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg)
+    spawn_ship_in_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg, orient=orient)
     time.sleep(LAUNCH_SEQ_DELAY)
-    fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg)
+    fire_launch_tube(conn, net_id, spec, owner_nid, spawn_pos, cfg=cfg, orient=orient)
 
 def handle(conn, addr):
     log(f"[CONN] {addr}")
@@ -4776,24 +4818,25 @@ def handle(conn, addr):
 
         # ---- CORRECTED ORDER 2026-05-30 (so the ship-select menu can populate) ----
         # The hangar ship-select screen is brought up by localPlayerTeamAssigned
-        # (fired by op0). That screen needs the player's carrier/team (player+0x48)
-        # ALREADY set, else it has nothing to populate (no menu). So: create the
-        # carrier FIRST (populates world+0xf8[0]), create the Player WITH the carrier
-        # assignment (Deserialize bit 0x2 -> player+0x48 = world+0xf8[0]), set Match
-        # state, and fire op0 LAST.
+        # (fired by op0). That screen needs the player's team (Deserialize bit 0x2 ->
+        # player+0x4c = Team*) ALREADY set, else it has nothing to populate (no menu). So:
+        # carriers, then the Player WITH its team, Match state, and op0 LAST.
+        # 2026-11-30 audit: bit 0x2 indexes the world's Team list, not a carrier — the
+        # carrier-first order is what has always run (kept), but not because the player
+        # points at its carrier. Retail destroys + recreates carriers every match.
 
-        # Step 4: create Carrier (obj_type=3) BEFORE the player so world+0xf8[0]
-        # exists for the player's carrier assignment. This also spawns the hangar.
+        # Step 4: create Carrier (obj_type=3) before the player. This also spawns the hangar.
         if CARRIER_PROBE:
-            car_msg = repl_create_carrier(NID_CARRIER, team_idx=0, pos=GOV_CARRIER_POS)
+            car_msg = repl_create_carrier(NID_CARRIER, team_idx=0, pos=GOV_CARRIER_POS,
+                                          orient=GOV_FRAME.quat)
             log(f"  [repl] creating Carrier net_id={NID_CARRIER} pos={GOV_CARRIER_POS}: {car_msg.hex()}")
             send_msg(conn, car_msg)
             time.sleep(0.3)
 
-        # Step 4b: enemy PIRATE carrier (team 1) at an offset position. team_idx=1
-        # indexes world+0xf8[1] (the pirate faction).
+        # Step 4b: enemy PIRATE carrier (team 1). team_idx=1 = the pirate Team.
         if PIRATE_CARRIER:
-            pcar = repl_create_carrier(NID_CARRIER2, team_idx=1, pos=PIRATE_CARRIER_POS)
+            pcar = repl_create_carrier(NID_CARRIER2, team_idx=1, pos=PIRATE_CARRIER_POS,
+                                       orient=PIRATE_FRAME.quat)
             log(f"  [repl] creating PIRATE Carrier net_id={NID_CARRIER2} "
                 f"team=1 pos={PIRATE_CARRIER_POS}: {pcar.hex()}")
             send_msg(conn, pcar)
@@ -4862,9 +4905,7 @@ def handle(conn, addr):
         # verify weapons connect. owner_nid=-1 -> owner field 0 (no player); state 1 =
         # FLYING (free in space, not docked); no velocity sent -> stationary.
         if DUMMY_TARGETS:
-            tx, ty, tz = CARRIER_TUBES[SHIP_TUBE_INDEX % len(CARRIER_TUBES)]
-            gx, gy, gz = GOV_CARRIER_POS
-            base = (gx + tx, gy + ty, gz + tz)   # the local player's launch point
+            base = GOV_FRAME.to_world(CARRIER_TUBES[SHIP_TUBE_INDEX % len(CARRIER_TUBES)])  # launch point
             for i, (ox, oy, oz) in enumerate(DUMMY_OFFSETS):
                 dpos = (base[0] + ox * DUMMY_BRACKET,
                         base[1] + oy * DUMMY_BRACKET,
@@ -4877,9 +4918,8 @@ def handle(conn, addr):
             time.sleep(0.3)
 
         # Step 5: create Player (obj_type=1, net_id=1) WITH carrier assignment.
-        # Deserialize reads [dirty][name (first-time)][bit2: zigzag carrier_idx ->
-        # player+0x48 = world+0xf8[carrier_idx]]. dirty=0x02 selects the carrier
-        # field; name_len=0. The on-carrier local setup is skipped here (player+0x46
+        # Deserialize FUN_00479c50 reads [dirty][name (first-time)][bit2: zigzag team idx ->
+        # player+0x4c = Team list[idx]]. dirty=0x02 selects the team field. The on-carrier local setup is skipped here (player+0x46
         # not yet set) and runs later when op0 sets local.
         if CARRIER_ASSIGN:
             # [1][nid][objtype=1][dirty=0x02][name_len][name][zigzag carrier_idx]
@@ -4895,7 +4935,7 @@ def handle(conn, addr):
         # state transitions. This identifies the local player so HumanUI.mPlayer is
         # set; the lobby UI (lobby_ui.cpp) asserts mPlayer when it's created, so the
         # local player MUST be known before the Lobby/Match phase builds its UI.
-        # player+0x48 (carrier) is already set from the Player+carrier create above.
+        # The player's team (player+0x4c) is already set from the create above.
         local_msg = repl_submsg(cl.player_nid, bytes([0x00]))
         log(f"  [repl] Player net_id={cl.player_nid} LOCAL-assign (opcode 0): {local_msg.hex()}")
         send_msg(conn, local_msg)
@@ -5362,9 +5402,7 @@ def handle(conn, addr):
                 cl.hp_synced = None          # s58: fresh ship = full health on every client
                 cl.last_damage_t = 0.0
                 # spawn point = this client's carrier + its assigned launch tube
-                carrier_pos = PIRATE_CARRIER_POS if cl.carrier_idx == 1 else GOV_CARRIER_POS
-                tx, ty, tz = CARRIER_TUBES[cl.tube]
-                cl.spawn_pos = (carrier_pos[0] + tx, carrier_pos[1] + ty, carrier_pos[2] + tz)
+                cl.spawn_pos = _frame(cl.carrier_idx).to_world(CARRIER_TUBES[cl.tube])
                 # s48: reset cached world pos to the (safe) spawn so the turret AI doesn't keep
                 # hitting the STALE death-spot position (which was near the enemy carrier) and
                 # instakill the player before their first post-respawn state update arrives.
@@ -5382,7 +5420,7 @@ def handle(conn, addr):
                     cl.deployed = True
                     cl.deploy_t = time.monotonic()
                     spawn_ship_in_tube(conn, cl.ship_nid, picked, cl.player_nid, cl.spawn_pos,
-                                       cfg=_ship_cfg(cl))
+                                       cfg=_ship_cfg(cl), orient=_spawn_orient(cl))
                     if MP_SHIPS:
                         _broadcast_others(cl, _remote_ship_msg(cl))
                         log(f"  [mp] broadcast remote ship rnid={cl.rship} ({cl.name!r}) to others")
@@ -5399,7 +5437,7 @@ def handle(conn, addr):
                             if gen != c.life_gen or not c.deployed:
                                 return                   # s64: a rematch reset took the ship
                             fire_launch_tube(c.conn, c.ship_nid, sp, c.player_nid, c.spawn_pos,
-                                             cfg=_ship_cfg(c))
+                                             cfg=_ship_cfg(c), orient=_spawn_orient(c))
                             log(f"  [server][WAVE] {c.name!r} TUBE FIRED (wave)")
                         except Exception as e:
                             log(f"  [server][WAVE] fire {c.name!r} failed: {e}")
@@ -5420,12 +5458,13 @@ def handle(conn, addr):
                         time.sleep(0.3)
                         if LAUNCH_SEQ:
                             send_launch_sequence(conn, cl.ship_nid, picked, cl.player_nid,
-                                                 cl.spawn_pos, cfg=_ship_cfg(cl))
+                                                 cl.spawn_pos, cfg=_ship_cfg(cl),
+                                                 orient=_spawn_orient(cl))
                         else:
                             ship = repl_create_ship(cl.ship_nid, spec_name=picked,
                                                     owner_nid=cl.player_nid,
                                                     ship_state=SHIP_STATE, pos=cl.spawn_pos,
-                                                    cfg=_ship_cfg(cl))
+                                                    cfg=_ship_cfg(cl), orient=_spawn_orient(cl))
                             log(f"  [server] spawning local Ship net_id={cl.ship_nid} "
                                 f"({picked!r}) state={SHIP_STATE}: {ship.hex()}")
                             send_msg(conn, ship)

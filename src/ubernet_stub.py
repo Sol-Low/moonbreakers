@@ -26,7 +26,8 @@ GAMESERVER_PORT = int(os.environ.get("GAMESERVER_PORT", "9090"))
 GAMESERVER_PORT_CTF = int(os.environ.get("GAMESERVER_PORT_CTF", "9092"))
 GAMESERVER_PORT_SAD = int(os.environ.get("GAMESERVER_PORT_SAD", "9093"))
 # Player DB, logs and status/ default to the repo root (this file lives in src/).
-_DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import mbpaths
+_DATA_DIR = mbpaths.resolve_data_dir()   # MB_DATA_DIR, else the per-user folder (mbpaths.py)
 
 # ── Game-mode-as-region routing ──────────────────────────────────────────────
 # The game has no client-side mode picker we can drive, but the matchmaker DOES
@@ -34,7 +35,7 @@ _DATA_DIR = os.environ.get("MB_DATA_DIR", os.path.dirname(os.path.dirname(os.pat
 # ("Region", decoded from client FUN_00788070). So we surface each game mode as
 # its own "region": the player picks a region → Matchmake returns that mode's
 # game-server port → a gs_stub running that GAME_MODE. Run one gs_stub per port
-# (see run_server.sh): CA on GAMESERVER_PORT (mode 0), Search and Destroy on
+# (see mblauncher/server.py build_specs): CA on GAMESERVER_PORT (mode 0), Search and Destroy on
 # GAMESERVER_PORT_SAD (mode 1), CTF on GAMESERVER_PORT_CTF (mode 2). Region NAME is matched
 # case-insensitively; unknown/empty → first (CA). Every server rotates modes through the lobby
 # vote (s68), so the region only picks the first match's mode.
@@ -44,7 +45,7 @@ _ALL_REGIONS = [
     {"name": "Capture the Flag",   "mode": 2, "port": GAMESERVER_PORT_CTF},
 ]
 # s71: MB_ENABLED_MODES = comma list of the mode ids this host runs a gs_stub for
-# (server_manager.py sets it); "" = all three, like run_server.sh.
+# (server_manager.py sets it); "" = all three.
 _ENABLED_MODES = {int(m) for m in os.environ.get("MB_ENABLED_MODES", "").split(",") if m.strip().isdigit()}
 GAME_REGIONS = [r for r in _ALL_REGIONS if not _ENABLED_MODES or r["mode"] in _ENABLED_MODES] or _ALL_REGIONS
 
