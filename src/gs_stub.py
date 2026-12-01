@@ -329,10 +329,8 @@ DEFAULT_CFG = [108.0, 2.5, 500.0, 30.0, 1.3, 1.0, 50.0, 1.0, 1.0, 1.0]
 # ship+0x3d8 += dt*0x43c after shipConfig+0x94 regenDelay seconds without damage (the op3
 # FX handler resets the timer ship+0x3dc). gs_stub mirrors that so server HP == HUD HP.
 SHIP_REGEN = {}
-SPECS_DIR = os.environ.get(
-    "MB_SPECS_DIR",
-    "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers/media/roids/specs/ships",
-)
+SPECS_DIR = os.environ.get("MB_SPECS_DIR") or os.path.join(
+    mbpaths.game_dir(), "media", "roids", "specs", "ships")
 
 def _load_ship_cfg(specs_dir=SPECS_DIR):
     """Scan *_government.json for config.ID + config.controlSpec, read each control

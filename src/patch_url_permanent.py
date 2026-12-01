@@ -53,7 +53,8 @@ Detour site 0x4d456f: 8b4dec 83c110 51  (MOV ECX,[EBP-0x14]; ADD ECX,0x10; PUSH 
 import os, struct, sys, tempfile
 
 # Game dir for the CLI (set MB_GAMEDIR; the launcher calls bake() directly).
-GD   = os.environ.get("MB_GAMEDIR", "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers")
+import mbpaths
+GD   = mbpaths.game_dir()
 DEFAULT_URL = "http://localhost:8080/"
 
 

@@ -18,7 +18,7 @@ case.
 
 - **Identity = SteamID64**, parsed from `AuthData.SessionTicket` in
   `POST /GC/Authenticate_v2` (byte 12, little-endian u64 in the GC-token header).
-  Verified on two logged tickets → `76561198080063520`; AppID 208030 appears further in.
+  Verified on two logged tickets → `76561198012345678`; AppID 208030 appears further in.
 - **The ticket carries no persona name.** "Display name derived from Steam" is only
   possible with the Steam Web API (`ISteamUser/GetPlayerSummaries`, free key, needs
   internet from the server box). On an offline LAN the server cannot know the name, so
@@ -71,7 +71,7 @@ numbered list of SQL strings applied when `user_version` is behind.
 -- The player. id is the UberId the client sees; never reuse.
 CREATE TABLE player (
   id             INTEGER PRIMARY KEY,
-  steam_id       TEXT    NOT NULL UNIQUE,      -- SteamID64 as text ("76561198080063520")
+  steam_id       TEXT    NOT NULL UNIQUE,      -- SteamID64 as text ("76561198012345678")
   display_name   TEXT    NOT NULL,             -- what the game shows (UberName/DisplayName)
   name_source    TEXT    NOT NULL DEFAULT 'default'
                  CHECK (name_source IN ('default','steam','manual')),
@@ -228,7 +228,7 @@ CLI (`python3 src/mbdata.py …`): `migrate-json ubernet_profile.json`, `players
 
 ```js
 // players — one document per player, _id = UberId (int)
-{ _id: 1, steamId: "76561198080063520", displayName: "Player1", nameSource: "default",
+{ _id: 1, steamId: "76561198012345678", displayName: "Player1", nameSource: "default",
   steamPersona: null, steamSyncedAt: null, createdAt: ISODate(), lastSeenAt: ISODate(),
   isAdmin: false, isBanned: false,
   wallet: { CR: 50000, H3: 5000 },

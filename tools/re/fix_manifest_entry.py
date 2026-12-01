@@ -13,7 +13,7 @@ Backs up manifest.txt to manifest.txt.orig once.
 """
 import hashlib, os, re, shutil, sys
 
-MEDIA = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers/media"
+MEDIA = os.path.join(os.environ.get("MB_GAMEDIR") or os.path.expanduser("~/.local/share/Steam/steamapps/common/Moon Breakers"), "media")
 MAN   = os.path.join(MEDIA, "manifest.txt")
 
 def main(paths):

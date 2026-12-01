@@ -57,7 +57,7 @@ Run:  protontricks-launch --appid 208030 --cwd-app <game>/mb_standalone.exe stan
 """
 import os, shutil, struct, sys
 
-GD  = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
+GD  = os.environ.get("MB_GAMEDIR") or os.path.expanduser("~/.local/share/Steam/steamapps/common/Moon Breakers")
 IN  = os.path.join(GD, os.environ.get("MB_SA_IN",  "mb_server.exe"))
 OUT = os.path.join(GD, os.environ.get("MB_SA_OUT", "mb_standalone.exe"))
 

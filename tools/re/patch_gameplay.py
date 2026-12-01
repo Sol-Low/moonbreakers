@@ -10,7 +10,7 @@ Resets from clean .orig, then applies all patches. VA<->file(.text)=VA-0x400c00.
 """
 import shutil, os, sys
 
-GD   = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
+GD   = os.environ.get("MB_GAMEDIR") or os.path.expanduser("~/.local/share/Steam/steamapps/common/Moon Breakers")
 EXE  = os.path.join(GD, "mb_server.exe")
 ORIG = os.path.join(GD, "mb_debug.exe.orig")
 

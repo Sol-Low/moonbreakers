@@ -6,7 +6,7 @@ currency) and every gs_stub.py instance (match results). Design + rationale:
 docs/design/PLAYER_DATA.md.
 
     store = Store(os.path.join(MB_DATA_DIR, "moonbreakers.db"))   # migrates on open
-    p = store.player_for_steam("76561198080063520", ip="192.168.1.20")
+    p = store.player_for_steam("76561198012345678", ip="192.168.1.20")
     tok = store.new_session(p.id, "game", ttl_s=86400, ip="192.168.1.20")
     store.session(tok, "game")                                   # -> Player
     store.grant(p.id, "CR", 500, "match_win", match_id=7)

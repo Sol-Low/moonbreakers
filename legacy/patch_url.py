@@ -16,7 +16,7 @@ VA<->file: .text file = VA-0xc00 ; .data file = VA-0x401600
 """
 import sys, shutil, os
 
-GD = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
+GD = os.path.expanduser("~/.local/share/Steam/steamapps/common/Moon Breakers")
 EXE = os.path.join(GD, "mb_server.exe")
 ORIG = os.path.join(GD, "mb_debug.exe.orig")
 

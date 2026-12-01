@@ -1,7 +1,7 @@
 # Route B (force-server) — debug-build re-anchoring, 2026-05-31
 
 ## ⚠ CORRECTION to prior handoff
-- The Ghidra project `/home/sol/Ghidra/Moonbreakers.gpr` has **two programs**:
+- The Ghidra project `~/Ghidra/Moonbreakers.gpr` has **two programs**:
   `mb.exe` (retail, 11849 fns) and `mb_debug.exe` (debug, 47389 fns = the build that
   actually runs as `mb_server.exe`).
 - **Switch programs with `ghidra-cli program open mb_debug.exe`** (NOT `program set-current`,

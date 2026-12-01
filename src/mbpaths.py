@@ -37,6 +37,23 @@ def data_dir():
     return os.environ.get("MB_DATA_DIR") or default_data_dir()
 
 
+def game_dir():
+    """The Moon Breakers install: MB_GAMEDIR, else the first Steam library that has it, else
+    the default Steam path (which may not exist)."""
+    env = os.environ.get("MB_GAMEDIR")
+    if env:
+        return env
+    try:
+        from mblauncher import steam
+        found = steam.find_game_dirs()
+        if found:
+            return found[0]
+    except Exception:
+        pass
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "Steam", "steamapps",
+                        "common", "Moon Breakers")
+
+
 def _manager_alive(legacy):
     """A server manager recorded in the old folder's pidfile and still running."""
     import json

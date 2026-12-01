@@ -8,8 +8,8 @@
 #   exe_winpath : windows path to debug target (default: m:\mb_server.exe)
 set -u
 
-GAMEDIR="/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
-PFX="/home/sol/.local/share/Steam/steamapps/compatdata/208030/pfx"
+GAMEDIR="$HOME/.local/share/Steam/steamapps/common/Moon Breakers"
+PFX="$HOME/.local/share/Steam/steamapps/compatdata/208030/pfx"
 # winedbg.exe is copied INTO the gamedir so --cwd-app makes CWD=gamedir
 # (needed for steam_appid.txt + media/ asset loading relative to CWD).
 WINEDBG_EXE="$GAMEDIR/winedbg.exe"

@@ -21,7 +21,7 @@
 set -uo pipefail
 SCRIPTDIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPTDIR"
-GAMEDIR="/home/sol/.local/share/Steam/steamapps/common/Moon Breakers"
+GAMEDIR="$HOME/.local/share/Steam/steamapps/common/Moon Breakers"
 LOG="$SCRIPTDIR/logs/selfhost.log"
 
 WITH_GS=0

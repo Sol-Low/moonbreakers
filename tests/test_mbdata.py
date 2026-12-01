@@ -11,13 +11,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import mbdata  # noqa: E402
 from mbdata import Store, InsufficientFunds, NotFound, MbDataError  # noqa: E402
 
-# Two real tickets from logs/ (same dev box, different launches). Truncated after
+# Two real tickets from logs/ (same dev box, different launches), SteamID bytes replaced
+# with a placeholder. Truncated after
 # the ownership header — enough for the fields we parse.
-TICKET_A = ("1400000020433c32e01de7f420f8230701001001d5521c6a1800000001000000020000006aa38997"
-            "fdb82285fa3ec10204000000b2000000320000000400000020f82307010010019e2c0300")
-TICKET_B = ("140000001357120045d2b6d920f8230701001001ff9e306a180000000100000002000000af91ddec"
-            "2e6650e062b7880604000000b2000000320000000400000020f82307010010019e2c0300")
-SID = "76561198080063520"
+TICKET_A = ("1400000020433c32e01de7f44ead1a0301001001d5521c6a1800000001000000020000006aa38997"
+            "fdb82285fa3ec10204000000b200000032000000040000004ead1a03010010019e2c0300")
+TICKET_B = ("140000001357120045d2b6d94ead1a0301001001ff9e306a180000000100000002000000af91ddec"
+            "2e6650e062b7880604000000b200000032000000040000004ead1a03010010019e2c0300")
+SID = "76561198012345678"
 
 
 class FakeClock:

@@ -16,7 +16,7 @@ Usage: python3 tools/re/make_standalone_catalog.py   (then launch mb_standalone.
 import json, os, subprocess, sys
 
 HERE  = os.path.dirname(os.path.abspath(__file__))
-MEDIA = "/home/sol/.local/share/Steam/steamapps/common/Moon Breakers/media"
+MEDIA = os.path.join(os.environ.get("MB_GAMEDIR") or os.path.expanduser("~/.local/share/Steam/steamapps/common/Moon Breakers"), "media")
 OUT   = os.path.join(MEDIA, "roids/standalone/catalog.json")
 
 # (id, class, display name) — same 18 as ubernet_stub.py's _SHIPS (not imported:
